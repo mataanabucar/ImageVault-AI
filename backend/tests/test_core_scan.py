@@ -9,11 +9,13 @@ import pytest
 from PIL import Image
 
 from imagevault import safety
+from imagevault.api.routes.sources import _register_source
 from imagevault.config import Settings, get_settings, set_settings
 from imagevault.db.database import connect, init_db, utcnow
 from imagevault.jobs.context import NullJobContext
 from imagevault.media.decode import DecodeError, decode_image, sniff_format
-from imagevault.scanner import pipeline
+from imagevault.scanner import discovery, pipeline
+from imagevault.scanner.identity import source_snapshot
 
 
 @pytest.fixture
@@ -26,8 +28,8 @@ def library(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     with closing(connect(settings.db_path)) as conn:
-        conn.execute("INSERT INTO sources(path,drive_type,created_at) VALUES (?,?,?)",
-                     (str(source), "ssd", utcnow()))
+        row, _ = _register_source(conn, str(source), None, False, settings.data_dir, [])
+        conn.execute("UPDATE sources SET drive_type='ssd' WHERE id=?", (row["id"],))
     try:
         yield settings, source
     finally:
@@ -41,7 +43,9 @@ def _png(path, color="red", size=(64, 40)):
 
 
 def _scan(settings, job_id):
-    ctx = NullJobContext(settings.db_path, {"run_dedup": False})
+    with closing(connect(settings.db_path)) as conn:
+        targets = source_snapshot(conn, None)
+    ctx = NullJobContext(settings.db_path, {"sources": targets, "run_dedup": False})
     ctx.job_id = job_id
     pipeline.run_scan(ctx)
     return ctx
@@ -61,7 +65,7 @@ def test_scan_incremental_and_read_only(library, monkeypatch):
     protected = _png(source / "exported" / "app.png")
     with closing(connect(settings.db_path)) as conn:
         conn.execute("INSERT INTO exports(dest_root,layout,state,created_at) VALUES (?,?,?,?)",
-                     (str(protected.parent), "original", "planned", utcnow()))
+                     (str(protected.parent), "original", "completed", utcnow()))
     settings.prefs.thumbnail_size = 32
 
     calls = []
@@ -147,6 +151,155 @@ def test_links_are_not_followed(library):
         assert [row[0] for row in conn.execute("SELECT name FROM files")] == ["safe.png"]
 
 
+def test_registered_root_junction_swap_is_rejected(library):
+    settings, source = library
+    other = source.parent / "outside"
+    _png(other / "external.png")
+    source.rename(source.with_name("original"))
+    if os.name == "nt":
+        result = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(source), str(other)],
+                                capture_output=True)
+        if result.returncode:
+            pytest.skip("Directory junctions unavailable")
+    else:
+        source.symlink_to(other, target_is_directory=True)
+    ctx = _scan(settings, 1)
+    assert ctx.errors == [(str(source), "discovery", "Source is error")]
+    with closing(connect(settings.db_path)) as conn:
+        assert conn.execute("SELECT status FROM sources").fetchone()[0] == "error"
+        assert conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory and file handles")
+def test_windows_scan_pins_directories_and_files(library, monkeypatch):
+    settings, source = library
+    photo = _png(source / "nested" / "kept.png")
+    real_scandir, real_open = discovery.os.scandir, safety.open_source_readonly
+    checked = set()
+
+    def scandir(path):
+        if path == str(photo.parent):
+            for pinned in (source, photo.parent):
+                with pytest.raises(PermissionError):
+                    pinned.rename(pinned.with_name("moved"))
+            checked.add("directories")
+        return real_scandir(path)
+
+    def open_file(path):
+        with pytest.raises(PermissionError):
+            photo.rename(photo.with_name("moved.png"))
+        checked.add("file")
+        return real_open(path)
+
+    monkeypatch.setattr(discovery.os, "scandir", scandir)
+    monkeypatch.setattr(safety, "open_source_readonly", open_file)
+    assert _scan(settings, 1).errors == []
+    assert checked == {"directories", "file"}
+
+
+def test_registered_root_directory_replacement_is_rejected(library):
+    settings, source = library
+    source.rename(source.with_name("original"))
+    _png(source / "replacement.png")
+    ctx = _scan(settings, 1)
+    assert ctx.errors == [(str(source), "discovery", "Registered directory identity changed")]
+    with closing(connect(settings.db_path)) as conn:
+        assert conn.execute("SELECT status FROM sources").fetchone()[0] == "error"
+        assert conn.execute("SELECT count(*) FROM files").fetchone()[0] == 0
+
+
+def test_walk_prunes_directory_by_export_identity(library, monkeypatch):
+    settings, source = library
+    protected = _png(source / "output" / "protected.png")
+    kept = _png(source / "kept.png")
+    alias = source.parent / "export-alias"
+    alias.mkdir()
+    with closing(connect(settings.db_path)) as conn:
+        conn.execute("INSERT INTO exports(dest_root,layout,state,created_at) VALUES (?,?,?,?)",
+                     (str(alias), "original", "completed", utcnow()))
+
+    real_identity = discovery.directory_identity
+
+    def identify(path):
+        if safety.norm(path) == safety.norm(alias):
+            return real_identity(protected.parent)
+        return real_identity(path)
+
+    monkeypatch.setattr(discovery, "directory_identity", identify)
+    real_scandir = discovery.os.scandir
+
+    def scandir(path):
+        assert safety.norm(path) != safety.norm(protected.parent)
+        return real_scandir(path)
+
+    monkeypatch.setattr(discovery.os, "scandir", scandir)
+    assert _scan(settings, 1).errors == []
+    with closing(connect(settings.db_path)) as conn:
+        assert [row[0] for row in conn.execute("SELECT path FROM files")] == [str(kept)]
+        assert tuple(conn.execute("SELECT path,rule_id FROM excluded_dirs").fetchone()) == (
+            str(protected.parent), "safety.forbidden",
+        )
+
+
+@pytest.mark.parametrize("failure", ["offline_then_online", "root_scandir", "root_iteration"])
+def test_incomplete_root_walk_preserves_unvisited_index(library, monkeypatch, failure):
+    settings, source = library
+    old = _png(source / "old.png")
+    assert _scan(settings, 1).errors == []
+    old.rename(source.parent / "moved.png")
+    safe = _png(source / "safe.png")
+
+    if failure == "offline_then_online":
+        states = iter(("idle", "offline", "idle"))
+        monkeypatch.setattr(pipeline, "_source_state", lambda root: next(states, "idle"))
+    else:
+        real_scandir = discovery.os.scandir
+
+        class LostListing:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def __next__(self):
+                raise PermissionError("Root listing failed")
+
+        def scandir(path):
+            if path != str(source):
+                return real_scandir(path)
+            if failure == "root_iteration":
+                return LostListing()
+            raise PermissionError("Root listing failed")
+
+        monkeypatch.setattr(discovery.os, "scandir", scandir)
+
+    ctx = _scan(settings, 2)
+    assert any("Incomplete scan coverage" in error for _, _, error in ctx.errors)
+    with closing(connect(settings.db_path)) as conn:
+        assert conn.execute("SELECT status FROM files WHERE path=?", (str(old),)).fetchone()[0] == "analyzed"
+        assert conn.execute("SELECT 1 FROM files WHERE path=?", (str(safe),)).fetchone() is None
+
+
+def test_retry_does_not_start_after_deadline(library, monkeypatch):
+    settings, source = library
+    bad = _png(source / "bad.png")
+    attempts = []
+
+    now = [0.0]
+
+    def open_denied(path):
+        assert path == str(bad)
+        attempts.append(path)
+        now[0] = 5.1
+        raise PermissionError("Fixture denied")
+
+    monkeypatch.setattr(pipeline, "time", type("ScanClock", (), {"monotonic": staticmethod(lambda: now[0])}))
+    monkeypatch.setattr(safety, "open_source_readonly", open_denied)
+    assert _scan(settings, 1).errors == [(str(bad), "read", "Fixture denied")]
+    assert len(attempts) == 1
+
+
 def test_rule_overrides_bridge_pruned_ancestor(library):
     settings, source = library
     keep = _png(source / "Windows" / "Pictures" / "keep.png")
@@ -190,8 +343,9 @@ def test_read_retries_are_bounded_and_other_files_continue(library, monkeypatch)
         return original(path)
 
     monkeypatch.setattr(safety, "open_source_readonly", sometimes_denied)
+    settings.prefs.read_retry_limit = 100_000
     ctx = _scan(settings, 1)
-    assert len(attempts) == 1 + settings.prefs.read_retry_limit
+    assert len(attempts) == 2
     assert ctx.errors == [(str(broken), "read", "Fixture denied")]
     with closing(connect(settings.db_path)) as conn:
         assert dict(conn.execute("SELECT path,status FROM files")) == {

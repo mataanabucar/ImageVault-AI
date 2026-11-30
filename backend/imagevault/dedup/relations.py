@@ -4,11 +4,73 @@ from __future__ import annotations
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
+import os
+import stat
 
 import cv2
 import numpy as np
+from PIL import Image
 
-from ..safety import is_within, open_source_readonly
+from ..media.decode import decode_stream
+from ..safety import SafetyError, file_final_path, is_within, open_source_readonly
+
+# Export refuses to use automatic confirmations from older thumbnail-only runs.
+LOCAL_VERIFICATION_VERSION = "ws-b-2"
+
+
+def local_pixel_verifier(conn, settings, report_error, check):
+    @lru_cache(maxsize=8)
+    def pixels(key):
+        rows = conn.execute("""
+            SELECT f.path,f.size,f.mtime_ns,s.path AS root FROM files f
+            JOIN sources s ON s.id=f.source_id WHERE f.content_id=? AND f.excluded=0
+            AND f.status NOT IN ('missing','error') ORDER BY f.id LIMIT 8
+        """, (key,))
+        for row in rows:
+            check()
+            try:
+                root = Path(row["root"]).absolute()
+                with open_source_readonly(row["path"]) as handle:
+                    info = os.fstat(handle.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_size != row["size"]
+                            or info.st_mtime_ns != row["mtime_ns"]
+                            or not is_within(file_final_path(handle), root)):
+                        raise ValueError("Source changed since indexing")
+                    decoded = decode_stream(handle, Path(row["path"]).suffix,
+                                            max_pixels=min(settings.prefs.max_decode_pixels, 45_000_000))
+                    after = os.fstat(handle.fileno())
+                    if (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                        raise ValueError("Source changed during visual verification")
+                image = decoded.image
+                image.thumbnail((768, 768), Image.Resampling.LANCZOS)
+                return np.asarray(image.convert("RGBA"))
+            except (OSError, ValueError, SafetyError) as exc:
+                report_error(row["path"], "verify", str(exc))
+        return None
+
+    def compare(a, b, *, upscaled):
+        first, second = pixels(a["id"]), pixels(b["id"])
+        if first is None or second is None:
+            return None
+        # Align the same full-frame geometry at the smaller native resolution.
+        h, w = min((first.shape[:2], second.shape[:2]), key=lambda dims: dims[0] * dims[1])
+        if min(h, w) < 64:
+            return None
+        aa, bb = (cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA) for image in (first, second))
+        # Suppress codec ringing and resampler phase differences. An
+        # upscaled file has less native detail than its dimensions imply.
+        sigma = max(0.8, max(h, w) / 256) if upscaled else 0.8
+        aa, bb = (cv2.GaussianBlur(image, (0, 0), sigma) for image in (aa, bb))
+        delta = cv2.absdiff(aa, bb)
+        # Overlap tiles so a change at a tile boundary receives equal scrutiny.
+        tile = min(h, w, max(8, round(max(h, w) / 24)))
+        ys = np.array([*range(0, h - tile, tile // 2), h - tile])[:, None]
+        xs = np.array([*range(0, w - tile, tile // 2), w - tile])
+        sums = cv2.integral(delta, sdepth=cv2.CV_32S)
+        tile_sums = sums[ys + tile, xs + tile] - sums[ys + tile, xs] - sums[ys, xs + tile] + sums[ys, xs]
+        return float(tile_sums.max()) / (tile * tile), (11 if upscaled or max(h, w) < 512 else 8)
+
+    return compare
 
 
 class Relation(StrEnum):
@@ -142,9 +204,6 @@ class ThumbnailVerifier:
         self.features = features
 
     def verify(self, a, b):
-        if raw_jpeg(a, b):
-            return Relation.SIMILAR, 0.97, None, {"raw_jpeg": True}
-
         ta, tb = self.thumbnail(a["thumb_path"]), self.thumbnail(b["thumb_path"])
         if ta is None or tb is None:
             return None
@@ -175,7 +234,9 @@ class ThumbnailVerifier:
         if (aspect_delta <= 0.04 and ssim >= 0.965 and mae < 2.8
                 and changed < 0.018 and color_delta < 4 and alpha_delta < 1.5):
             if {a["format"], b["format"]} == {"raw", "jpeg"}:
-                return Relation.SIMILAR, 0.92, ssim, details | {"raw_jpeg": True}
+                if raw_jpeg(a, b):
+                    return Relation.SIMILAR, 0.97, ssim, details | {"raw_jpeg": True}
+                return Relation.SIMILAR, 0.60, ssim, details
             if a["format"] != b["format"]:
                 relation = Relation.FORMAT_CONVERTED
             elif (a["width"], a["height"]) != (b["width"], b["height"]):

@@ -5,6 +5,7 @@ import time
 from contextlib import closing
 from threading import Event
 
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -71,6 +72,88 @@ def test_jobs_pause_cancel_and_restart_checkpoint(tmp_path):
         second.shutdown()
 
 
+@pytest.fixture
+def api(tmp_path):
+    previous = get_settings()
+    settings = Settings(data_dir=tmp_path / "data", port=8899)
+    set_settings(settings)
+    try:
+        yield create_app()
+    finally:
+        set_settings(previous)
+
+
+def test_api_requires_loopback_client_and_matching_mutation_origin(api):
+    with TestClient(api, client=("192.0.2.10", 50000)) as remote:
+        assert remote.get("/api/health").status_code == 403
+        assert remote.put("/api/settings", json={}, headers={"Origin": "http://localhost:8899"}).status_code == 403
+    with TestClient(api, client=("::1", 50000)) as client:
+        assert client.get("/api/health", headers={"Origin": "https://example.test"}).status_code == 200
+        assert client.get("/api/settings").json()["theme"] == "dark"
+        for method, path in (("POST", "/api/scan"), ("PUT", "/api/settings"),
+                             ("PATCH", "/api/sources/1"), ("DELETE", "/api/sources/1")):
+            assert client.request(method, path, headers={"Origin": "https://example.test"}).status_code == 403
+        for origin in ("null", "", "http://localhost:8898", "http://localhost:8899.example.test",
+                       "http://[::1]:8899", "https://127.0.0.1:8899"):
+            assert client.put("/api/settings", json={"theme": "light"}, headers={"Origin": origin}).status_code == 403
+        assert client.get("/api/settings").json()["theme"] == "dark"
+        for host in ("localhost", "127.0.0.1"):
+            for port in (5173, 8899):
+                response = client.put("/api/settings", json={"theme": "light"},
+                                      headers={"Origin": f"http://{host}:{port}"})
+                assert response.status_code == 200
+        assert client.put("/api/settings", json={"theme": "dark"}).status_code == 200
+
+
+def test_settings_clamp_read_retries(api):
+    with TestClient(api, client=("127.0.0.1", 50000)) as client:
+        for requested, expected in ((100_000, 1), (-100_000, 0)):
+            response = client.put("/api/settings", json={"prefs": {"read_retry_limit": requested}})
+            assert response.status_code == 200
+            assert response.json()["prefs"]["read_retry_limit"] == expected
+            assert client.get("/api/settings").json()["prefs"]["read_retry_limit"] == expected
+
+
+@pytest.mark.parametrize("reuse_path", [False, True])
+def test_queued_scan_rejects_reused_source_id(api, tmp_path, reuse_path):
+    original = tmp_path / "source"
+    original.mkdir()
+    replacement = original if reuse_path else tmp_path / "replacement"
+    with TestClient(api, client=("127.0.0.1", 50000)) as client:
+        registered = client.post("/api/sources", json={"path": str(original)}).json()
+        entered, release = Event(), Event()
+
+        @register("core-test-scan-barrier")
+        def handler(ctx):
+            entered.set()
+            while not release.wait(0.02):
+                ctx.check()
+
+        from imagevault.jobs.runner import get_runner
+
+        get_runner().submit("core-test-scan-barrier")
+        try:
+            assert entered.wait(5)
+            scan = client.post("/api/scan", json={"run_dedup": False}).json()
+            snapshot, = scan["params"]["sources"]
+            assert snapshot["path"] == str(original)
+            assert snapshot["identity"]
+            assert client.delete(f"/api/sources/{registered['id']}").status_code == 200
+            if reuse_path:
+                original.rename(tmp_path / "former-source")
+            replacement.mkdir()
+            Image.new("RGB", (52, 36), "red").save(replacement / "photo.png")
+            new_source = client.post("/api/sources", json={"path": str(replacement)}).json()
+            assert new_source["id"] == registered["id"]
+        finally:
+            release.set()
+        url = f"/api/jobs/{scan['id']}"
+        _wait(lambda: client.get(url).json()["state"] == "completed")
+        error, = client.get(f"{url}/errors").json()
+        assert "no longer matches" in error["error"]
+        assert client.get("/api/stats").json()["files_discovered"] == 0
+
+
 def test_api_scan_filters_overrides_and_previews(tmp_path, monkeypatch):
     from imagevault.scanner import pipeline
     previous = get_settings()
@@ -91,7 +174,7 @@ def test_api_scan_filters_overrides_and_previews(tmp_path, monkeypatch):
     excluded = source / "Thumbs.db"
     excluded.write_bytes(good.read_bytes())
     try:
-        with TestClient(create_app()) as client:
+        with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
             assert client.get("/api/health").json()["status"] == "ok"
             assert client.get("/api/system").status_code == 200
             assert client.get("/api/settings").status_code == 200
@@ -190,7 +273,7 @@ def test_api_scan_filters_overrides_and_previews(tmp_path, monkeypatch):
             assert client.get("/api/sources").json() == []
             assert good.read_bytes() == before_delete
         set_settings(Settings(data_dir=settings.data_dir))
-        with TestClient(create_app()) as restarted:
+        with TestClient(create_app(), client=("127.0.0.1", 50000)) as restarted:
             assert restarted.get("/api/settings").json()["theme"] == "light"
             assert restarted.get(job_url).json()["state"] == "completed"
     finally:

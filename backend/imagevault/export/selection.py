@@ -3,6 +3,12 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
+import stat
+from pathlib import Path
+
+from ..dedup.relations import LOCAL_VERIFICATION_VERSION
+from ..safety import SafetyError, file_final_path, is_within, open_source_readonly
 
 from ..quality.recommend import file_preference
 
@@ -87,36 +93,34 @@ def matching_files(conn, query):
     conn.execute("DROP TABLE IF EXISTS ws_b_export_selection")
     conn.execute(f"""
         CREATE TEMP TABLE ws_b_export_selection AS
-        SELECT content_id,id AS file_id,0 AS keep,0 AS suppress FROM (
-            SELECT c.id AS content_id,f.id,
-                   row_number() OVER (PARTITION BY c.id ORDER BY {file_preference()}) AS rank
-            FROM contents c JOIN files f ON f.content_id=c.id WHERE {' AND '.join(terms)}
-        ) WHERE rank=1
+        SELECT c.id AS content_id,f.id AS file_id,0 AS keep,0 AS suppress,
+               row_number() OVER (PARTITION BY c.id ORDER BY
+                 CASE WHEN EXISTS(
+                    SELECT 1 FROM dup_members m JOIN dup_groups g ON g.id=m.group_id
+                    WHERE m.content_id=c.id AND g.kind='exact' AND g.status='reviewed'
+                    AND g.recommended_file_id=f.id
+                 ) THEN 0 ELSE 1 END, {file_preference()}) AS copy_rank
+        FROM contents c JOIN files f ON f.content_id=c.id WHERE {' AND '.join(terms)}
     """, args)
-    conn.execute("CREATE UNIQUE INDEX ws_b_export_content ON ws_b_export_selection(content_id)")
+    conn.execute("CREATE INDEX ws_b_export_content ON ws_b_export_selection(content_id,copy_rank)")
+    conn.execute("CREATE UNIQUE INDEX ws_b_export_file ON ws_b_export_selection(file_id)")
 
 
-def group_policy(group, members, include_uncertain=True):
+def group_policy(group, members):
     """Return kept and suppressible member IDs, relative to candidate availability."""
-    explicit = json.loads(group["user_keep_json"]) if group["user_keep_json"] else None
     all_ids = {row["content_id"] for row in members}
+    if (group["status"] != "reviewed"
+            and (group["status"] != "confirmed" or group["algo_version"] != LOCAL_VERIFICATION_VERSION)):
+        return all_ids, set()
+    explicit = json.loads(group["user_keep_json"]) if group["user_keep_json"] else None
+    if explicit is not None:
+        kept = all_ids.intersection(explicit)
+        return (kept, all_ids - kept) if kept else (all_ids, set())
     variants = {row["content_id"] for row in members if row["role"] == "variant"}
     originals = all_ids - variants
-    recommended = group["recommended_content_id"]
-    if group["status"] == "dismissed":
-        return all_ids, set()
-    if explicit is not None and all_ids.intersection(explicit):
-        kept = all_ids.intersection(explicit)
-        return kept, all_ids - kept
-    if explicit is not None:
-        return all_ids, set()
     if not originals:
         return all_ids, set()
-    if group["status"] == "uncertain" and include_uncertain:
-        kept = variants | {r["content_id"] for r in members if r["role"] in {"keep", "candidate"}}
-        if not kept.intersection(originals):
-            return all_ids, set()
-        return kept, all_ids - kept
+    recommended = group["recommended_content_id"]
     if recommended not in originals:
         scores = json.loads(group["recommendation_json"] or "{}").get("scores", {})
         recommended = max(originals, key=lambda key: (scores.get(str(key), 0), -key))
@@ -124,17 +128,48 @@ def group_policy(group, members, include_uncertain=True):
     return kept, all_ids - kept
 
 
-def apply_groups(conn, include_uncertain):
+def apply_groups(conn):
     for group in conn.execute("SELECT * FROM dup_groups WHERE kind='visual' ORDER BY id"):
         members = conn.execute("""
             SELECT m.content_id,m.role FROM dup_members m
-            JOIN ws_b_export_selection s ON s.content_id=m.content_id WHERE m.group_id=?
+            JOIN ws_b_export_selection s ON s.content_id=m.content_id AND s.copy_rank=1 WHERE m.group_id=?
         """, (group["id"],)).fetchall()
-        keeps, suppresses = group_policy(group, members, include_uncertain)
+        keeps, suppresses = group_policy(group, members)
         # A keep from any overlapping review or variant takes precedence.
         conn.executemany("UPDATE ws_b_export_selection SET keep=1 WHERE content_id=?", ((key,) for key in keeps))
         conn.executemany("UPDATE ws_b_export_selection SET suppress=1 WHERE content_id=?",
                          ((key,) for key in suppresses))
+
+
+
+def selection_rows(conn):
+    return conn.execute("""
+        SELECT f.*,c.blake3,c.capture_time,c.format,c.size AS byte_size,src.path AS source_root,
+               (sel.keep=0 AND sel.suppress=1 AND NOT EXISTS(
+                   SELECT 1 FROM dup_members m JOIN dup_groups g ON g.id=m.group_id
+                   WHERE m.content_id=f.content_id AND g.kind='exact' AND g.status='dismissed'
+               )) AS visual_omit,
+               (sel.copy_rank>1 AND NOT EXISTS(
+                   SELECT 1 FROM dup_members m JOIN dup_groups g ON g.id=m.group_id
+                   WHERE m.content_id=f.content_id AND g.kind='exact' AND g.status='dismissed'
+               )) AS exact_omit
+        FROM ws_b_export_selection sel JOIN files f ON f.id=sel.file_id
+        JOIN contents c ON c.id=sel.content_id JOIN sources src ON src.id=f.source_id
+        ORDER BY c.id,sel.copy_rank
+    """)
+
+
+def check_indexed_file(row):
+    try:
+        with open_source_readonly(row["path"]) as handle:
+            info = os.fstat(handle.fileno())
+            if (stat.S_ISREG(info.st_mode) and info.st_size == row["size"] and info.st_mtime_ns == row["mtime_ns"]
+                    and file_final_path(handle) == Path(row["path"])
+                    and is_within(row["path"], Path(row["source_root"]).absolute())):
+                return not info.st_size or bool(handle.read(1))
+    except (OSError, SafetyError):
+        pass
+    return False
 
 
 def categories(conn, key):

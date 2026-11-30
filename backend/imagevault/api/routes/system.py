@@ -14,6 +14,7 @@ import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ...config import get_settings, set_settings
+from ...scanner.pipeline import MAX_READ_RETRIES
 from ..deps import get_conn, settings_dep
 from ..schemas import ActivityEntry, GpuInfo, Health, Stats, SystemMetrics
 
@@ -115,6 +116,7 @@ def restore_settings(conn, settings):
     row = conn.execute("SELECT value_json FROM settings WHERE key='preferences'").fetchone()
     if row:
         settings.apply_update(json.loads(row[0]))
+        settings.prefs.read_retry_limit = max(0, min(MAX_READ_RETRIES, settings.prefs.read_retry_limit))
 
 
 @router.get("/settings")
@@ -128,11 +130,12 @@ def update_settings(patch: dict, conn=Depends(get_conn)):
         settings = deepcopy(get_settings())
         try:
             settings.apply_update(patch)
+            settings.prefs.read_retry_limit = max(0, min(MAX_READ_RETRIES, settings.prefs.read_retry_limit))
             for section in (settings.limits, settings.prefs):
                 for field, value in vars(section).items():
                     if type(value) in (float, int):
                         minimum = 0 if field in ("read_retry_limit", "dedup_phash_radius", "dedup_pdq_radius",
-                                                  "thumbnail_quality") else 1
+                                                 "thumbnail_quality") else 1
                         invalid = value <= 0 if type(value) is float else value < minimum
                         if not math.isfinite(value) or invalid:
                             raise ValueError(f"Invalid value for {field}")

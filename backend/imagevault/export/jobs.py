@@ -13,3 +13,5 @@ def run(ctx):
         result = execute_export(conn, int(ctx.params["export_id"]), ctx, get_settings())
     ctx.log("info", "Export finished", export_id=result["id"], verified=result["files_verified"],
             errors=result["errors"])
+    if result["state"] != "completed":
+        raise RuntimeError(f"Export incomplete: {result['errors']} items failed")

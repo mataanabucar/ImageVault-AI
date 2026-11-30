@@ -1,10 +1,11 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from imagevault import safety
 from imagevault.api.app import create_app
 from imagevault.api.routes import sources
 from imagevault.api.routes.images import items_for_content_ids
@@ -13,6 +14,8 @@ from imagevault.config import Settings, get_settings, set_settings
 from imagevault.db.database import connect, init_db, utcnow
 from imagevault.jobs.context import NullJobContext
 from imagevault.scanner import pipeline
+from imagevault.scanner import discovery
+from imagevault.scanner.identity import directory_identity, source_snapshot
 from imagevault.scanner.volumes import VolumeInfo
 
 
@@ -28,7 +31,9 @@ def library(tmp_path):
 
 
 def _scan(settings, job_id, *source_ids):
-    ctx = NullJobContext(settings.db_path, {"source_ids": list(source_ids), "run_dedup": False})
+    with closing(connect(settings.db_path)) as conn:
+        targets = source_snapshot(conn, source_ids)
+    ctx = NullJobContext(settings.db_path, {"sources": targets, "run_dedup": False})
     ctx.job_id = job_id
     pipeline.run_scan(ctx)
     return ctx
@@ -38,7 +43,7 @@ def test_overlap_rejected_for_single_and_batch(tmp_path, library):
     parent = tmp_path / "Photos"
     child = parent / "2024"
     child.mkdir(parents=True)
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
         response = client.post("/api/sources", json={"path": str(parent), "label": "Archive"})
         assert response.json()["label"] == "Archive"
         response = client.post("/api/sources", json={"path": str(child)})
@@ -52,6 +57,45 @@ def test_overlap_rejected_for_single_and_batch(tmp_path, library):
         }
 
 
+def test_registration_rejects_alias_overlaps_and_unverified_identity(tmp_path, library, monkeypatch):
+    original = tmp_path / "Original"
+    alias = tmp_path / "Alias"
+    denied = tmp_path / "Denied"
+    for path in (original / "nested", alias / "nested", denied):
+        path.mkdir(parents=True)
+    real_pin = sources.pin_chain
+
+    @contextmanager
+    def pin(path):
+        if safety.norm(path) == safety.norm(denied):
+            raise PermissionError("Identity is unavailable")
+        with real_pin(path) as chain:
+            if str(alias) in chain:
+                chain[str(alias)] = directory_identity(original)
+            yield chain
+
+    monkeypatch.setattr(sources, "pin_chain", pin)
+
+    def identify(path):
+        if safety.norm(path) == safety.norm(alias):
+            return directory_identity(original)
+        return directory_identity(path)
+
+    monkeypatch.setattr(discovery, "directory_identity", identify)
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client, closing(connect(library.db_path)) as conn:
+        conn.execute("INSERT INTO exports(dest_root,layout,state,created_at) VALUES (?,?,?,?)",
+                     (str(alias), "original", "completed", utcnow()))
+        response = client.post("/api/sources", json={"path": str(original / "nested")})
+        assert response.status_code == 409 and "overlaps export destination" in response.json()["detail"]
+        conn.execute("DELETE FROM exports")
+        response = client.post("/api/sources", json={"path": str(original)})
+        assert response.status_code == 200
+        response = client.post("/api/sources", json={"path": str(alias / "nested")})
+        assert response.status_code == 409 and "already covered" in response.json()["detail"]
+        response = client.post("/api/sources", json={"path": str(denied)})
+        assert response.status_code == 409 and "Cannot verify directory identity" in response.json()["detail"]
+
+
 def test_batch_add_mixed_paths_and_drive_confirmation(tmp_path, library, monkeypatch):
     folders = [tmp_path / "Camera", tmp_path / "Scans"]
     for folder in folders:
@@ -62,7 +106,7 @@ def test_batch_add_mixed_paths_and_drive_confirmation(tmp_path, library, monkeyp
     monkeypatch.setattr(sources, "_online", lambda path: True)
     monkeypatch.setattr(sources, "volume_info", lambda path: VolumeInfo("X:", "Photos", "DEADBEEF", "removable"))
 
-    with TestClient(create_app()) as client:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
         missing = str(tmp_path / "missing")
         result = client.post("/api/sources/batch", json={"paths": [
             str(folders[0]), missing, root, str(folders[1]),
@@ -97,7 +141,7 @@ def test_parent_absorbs_files_without_rehashing(tmp_path, library, monkeypatch):
     photo = child / "photo.png"
     Image.new("RGB", (64, 48), "blue").save(photo)
     Image.new("RGB", (64, 48), "red").save(blocked / "private.png")
-    with TestClient(create_app()) as client, closing(connect(library.db_path)) as conn:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client, closing(connect(library.db_path)) as conn:
         child_id = client.post("/api/sources", json={"path": str(child)}).json()["id"]
         response = client.post("/api/overrides", json={"path": str(blocked), "action": "exclude"})
         assert response.status_code == 200
@@ -137,7 +181,7 @@ def test_legacy_sources_migration_and_native_router(library, tmp_path, monkeypat
         conn.execute("INSERT INTO sources(path,created_at) VALUES (?,?)", (str(tmp_path), utcnow()))
     monkeypatch.setattr(native_dialog, "pick_folders", lambda multiple, initial: [str(tmp_path)])
     for _ in range(2):
-        with TestClient(create_app()) as client:
+        with TestClient(create_app(), client=("127.0.0.1", 50000)) as client:
             source, = client.get("/api/sources").json()
             assert source["path"] == str(tmp_path)
             assert source["drive_letter"] is None and source["volume_label"] is None
@@ -152,7 +196,7 @@ def test_scan_selection_and_volume_remap(tmp_path, library, monkeypatch):
     for folder in (original, other):
         folder.mkdir()
         Image.new("RGB", (64, 48), "blue").save(folder / "photo.png")
-    with TestClient(create_app()) as client, closing(connect(library.db_path)) as conn:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client, closing(connect(library.db_path)) as conn:
         selected, untouched = client.post("/api/sources/batch", json={
             "paths": [str(original), str(other)],
         }).json()["added"]
@@ -180,7 +224,7 @@ def test_image_queries_apply_semantic_hits_and_filters(tmp_path, library, monkey
     folder.mkdir()
     for name, color in (("alpha", "red"), ("beta", "blue"), ("gamma", "green")):
         Image.new("RGB", (64, 48), color).save(folder / f"{name}.png")
-    with TestClient(create_app()) as client, closing(connect(library.db_path)) as conn:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as client, closing(connect(library.db_path)) as conn:
         source = client.post("/api/sources", json={"path": str(folder)}).json()
         assert _scan(library, 1, source["id"]).errors == []
         ids = dict(conn.execute("SELECT name,content_id FROM files"))

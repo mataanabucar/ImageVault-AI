@@ -10,7 +10,8 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime
-from threading import Lock, Semaphore
+from pathlib import Path
+from threading import Event, Lock, Semaphore
 
 from blake3 import blake3
 
@@ -21,13 +22,18 @@ from ..jobs.registry import get_handler, register
 from ..media import analysis
 from ..media.decode import DecodeError, EXTENSIONS, IMAGE_EXTENSIONS, decode_stream, sniff_format
 from ..media.thumbs import write_thumbnail
-from .discovery import UnsafePath, canonical_path, checked_stat, forbidden, forbidden_roots, walk
+from .discovery import boundary_identities, checked_stat, forbidden, forbidden_roots, walk
+from .identity import UnsafePath, directory_identity, identity_key, is_reparse, pin_chain, pin_file
 from .rules import RuleEngine, seed_rules
-from .volumes import remapped_paths, volume_serial
+from .volumes import remapped_paths
 
 _MEMORY_LIMIT = 256 * 1024 * 1024
 _DECODE_SLOTS = Semaphore(2)
 _BATCH_LIMIT = 32
+MAX_READ_RETRIES = 1
+_RETRY_WINDOW = 5.0
+_RETRY_BACKOFF = 0.15
+_OFFLINE_WINERRORS = {15, 21, 53, 55, 59, 64, 67, 1112, 1167, 1231, 1232, 2250}
 
 
 @dataclass
@@ -112,60 +118,85 @@ def _fingerprint(info):
     return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
 
 
-def _read_file(item, ext, root, roots, settings, ctx, claim):
+def _read_file(item, ext, root, identity, roots, blocked, settings, ctx, claim, observe_error):
     path, expected = item.path, item.info
-    retries = max(0, settings.prefs.read_retry_limit)
+    retries = max(0, min(MAX_READ_RETRIES, settings.prefs.read_retry_limit))
+    deadline = time.monotonic() + _RETRY_WINDOW
     for attempt in range(retries + 1):
         ctx.check()
         try:
-            if forbidden(path, roots):
-                raise UnsafePath("File is inside a forbidden scan root")
-            current = checked_stat(path)
-            # Windows DirEntry.stat() intentionally leaves device and inode at zero.
-            if _fingerprint(current)[:2] != _fingerprint(expected)[:2] or not stat.S_ISREG(current.st_mode):
-                raise OSError("File changed since discovery")
-            with safety.open_source_readonly(path) as stream:
-                if _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
-                    raise OSError("File changed while opening")
-                header = stream.read(4096)
-                fmt = sniff_format(header, ext)
-                if fmt is None and ext not in IMAGE_EXTENSIONS:
-                    return Outcome(bytes_read=len(header))
-                digest = blake3(header)
-                memory = io.BytesIO(header) if expected.st_size <= _MEMORY_LIMIT and fmt else None
-                if memory is not None:
-                    memory.seek(0, io.SEEK_END)
-                length = len(header)
-                chunk_bytes = max(1, min(settings.prefs.hash_chunk_bytes, 16 * 1024 * 1024))
-                while chunk := stream.read(chunk_bytes):
-                    length += len(chunk)
-                    if length > expected.st_size:
-                        raise OSError("File grew during hashing")
-                    digest.update(chunk)
-                    if memory is not None:
-                        memory.write(chunk)
-                    ctx.check()
-                if length != expected.st_size or _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
-                    raise OSError("File changed during hashing")
-                hexdigest = digest.hexdigest()
-                content = None
-                if claim(hexdigest):
-                    if fmt:
-                        decode_input = memory if memory is not None else stream
-                        content = _decode(decode_input, fmt, ext, hexdigest, settings, ctx)
-                        if memory is None and _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
-                            return Outcome(fmt=fmt, bytes_read=length, error="File changed while decoding")
-                    else:
-                        content = {"decode_status": "corrupt", "decode_error": "Unrecognized image signature"}
-                return Outcome(hexdigest, fmt, length, content)
+            with pin_chain(Path(path).parent) as chain:
+                if chain.get(root) != identity:
+                    raise UnsafePath("Registered directory identity changed")
+                if forbidden(path, roots) or blocked.intersection(chain.values()):
+                    raise UnsafePath("File is inside a forbidden scan root")
+                with pin_file(path):
+                    return _read_once(path, expected, ext, settings, ctx, claim, deadline)
         except OSError as exc:
-            if isinstance(exc, UnsafePath) or attempt >= retries or _source_state(root) != "idle":
+            online = observe_error(exc)
+            remaining = deadline - time.monotonic()
+            if isinstance(exc, UnsafePath) or attempt >= retries or not online or remaining <= _RETRY_BACKOFF:
                 return Outcome(error=str(exc))
-            until = time.monotonic() + min(1.0, 0.15 * (2 ** min(attempt, 5)))
-            while time.monotonic() < until:
-                ctx.check()
-                time.sleep(0.05)
+            time.sleep(_RETRY_BACKOFF)
+            ctx.check()
+            if time.monotonic() >= deadline:
+                return Outcome(error=str(exc))
     raise AssertionError("Unreachable retry state")
+
+
+def _read_once(path, expected, ext, settings, ctx, claim, deadline):
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise OSError("Read deadline reached")
+
+    check_deadline()
+    current = os.lstat(path)
+    if is_reparse(current):
+        raise UnsafePath(f"Reparse point: {path}")
+    # Windows DirEntry.stat() intentionally leaves device and inode at zero.
+    if _fingerprint(current)[:2] != _fingerprint(expected)[:2] or not stat.S_ISREG(current.st_mode):
+        raise OSError("File changed since discovery")
+    with safety.open_source_readonly(path) as stream:
+        if _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
+            raise OSError("File changed while opening")
+        check_deadline()
+        header = stream.read(4096)
+        check_deadline()
+        fmt = sniff_format(header, ext)
+        if fmt is None and ext not in IMAGE_EXTENSIONS:
+            return Outcome(bytes_read=len(header))
+        digest = blake3(header)
+        memory = io.BytesIO(header) if expected.st_size <= _MEMORY_LIMIT and fmt else None
+        if memory is not None:
+            memory.seek(0, io.SEEK_END)
+        length = len(header)
+        chunk_bytes = max(1, min(settings.prefs.hash_chunk_bytes, 16 * 1024 * 1024))
+        while True:
+            check_deadline()
+            chunk = stream.read(chunk_bytes)
+            if not chunk:
+                break
+            length += len(chunk)
+            if length > expected.st_size:
+                raise OSError("File grew during hashing")
+            digest.update(chunk)
+            if memory is not None:
+                memory.write(chunk)
+            ctx.check()
+        check_deadline()
+        if length != expected.st_size or _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
+            raise OSError("File changed during hashing")
+        hexdigest = digest.hexdigest()
+        content = None
+        if claim(hexdigest):
+            if fmt:
+                decode_input = memory if memory is not None else stream
+                content = _decode(decode_input, fmt, ext, hexdigest, settings, ctx)
+                if memory is None and _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
+                    return Outcome(fmt=fmt, bytes_read=length, error="File changed while decoding")
+            else:
+                content = {"decode_status": "corrupt", "decode_error": "Unrecognized image signature"}
+        return Outcome(hexdigest, fmt, length, content)
 
 
 def _evaluation(engine, item, override, content, root):
@@ -252,8 +283,9 @@ def _wait(future, ctx):
                 return future.result()
 
 
-def _scan_batch(conn, lookup, pool, entries, source_id, root, engine, settings, ctx, mode):
+def _scan_batch(conn, lookup, pool, entries, source_id, root, identity, engine, settings, ctx, mode, observe_error):
     roots = forbidden_roots(conn, settings.data_dir)
+    blocked = boundary_identities(roots)
     checked = set()
     claim_lock = Lock()
 
@@ -276,7 +308,7 @@ def _scan_batch(conn, lookup, pool, entries, source_id, root, engine, settings, 
                      and previous["status"] != "error"
                      and previous["size"] == item.info.st_size and previous["mtime_ns"] == item.info.st_mtime_ns)
         future = None if evaluation.excluded or unchanged else pool.submit(
-            _read_file, item, ext, root, roots, settings, ctx, claim,
+            _read_file, item, ext, root, identity, roots, blocked, settings, ctx, claim, observe_error,
         )
         work.append((item, ext, future))
 
@@ -302,54 +334,111 @@ def _scan_batch(conn, lookup, pool, entries, source_id, root, engine, settings, 
         ctx.progress(add_done=int(bool(outcome.digest or outcome.error)), add_bytes=outcome.bytes_read)
 
 
+def _disconnected(exc):
+    return getattr(exc, "winerror", None) in _OFFLINE_WINERRORS
+
+
 def _source_state(root):
     try:
-        return "idle" if stat.S_ISDIR(checked_stat(root).st_mode) else "offline"
-    except (FileNotFoundError, NotADirectoryError):
+        return "idle" if stat.S_ISDIR(checked_stat(root).st_mode) else "error"
+    except FileNotFoundError:
         return "offline"
     except OSError as exc:
         # Windows can return invalid-drive, not-ready or no-media errors for a disconnected volume.
-        return "offline" if getattr(exc, "winerror", None) in (15, 21, 1112) else "error"
+        return "offline" if _disconnected(exc) else "error"
 
 
-def _scan_source(conn, source, engine, settings, ctx, mode):
-    source_id, root = source["id"], source["path"]
-    state = _source_state(root)
-    serial = source["volume_serial"]
-    current_serial = volume_serial(root) if serial and state == "idle" else None
-    if current_serial is not None and current_serial != serial:
-        state = "offline"
-    if state != "idle":
-        alternatives = remapped_paths(root, serial) if serial and state == "offline" else []
-        message = f"Source is {state}"
-        if alternatives:
-            message += ": matching volume serial mounted at " + ", ".join(alternatives)
-        elif current_serial is not None:
-            message += ": a different volume is mounted at the registered drive letter"
-        ctx.error(root, "discovery", message)
-        conn.execute("UPDATE sources SET status=? WHERE id=? AND path=?", (state, source_id, root))
+def _scan_source(conn, target, engine, settings, ctx, mode):
+    source_id, root, identity = target["id"], target["path"], target["identity"]
+    with transaction(conn):
+        source = conn.execute(
+            """SELECT sources.*,value_json FROM sources
+               LEFT JOIN settings ON key=? WHERE id=?""", (identity_key(source_id), source_id),
+        ).fetchone()
+        current = json.loads(source["value_json"])["identity"] if source and source["value_json"] else None
+        matches = source and source["path"] == root and current == identity
+        if matches and source["enabled"]:
+            conn.execute("UPDATE sources SET status='scanning' WHERE id=?", (source_id,))
+    if not matches:
+        ctx.error(root, "discovery", "Queued source path or identity no longer matches the registration")
+        return
+    if not source["enabled"]:
         return
 
-    root = canonical_path(root)
+    state = "error"
+    try:
+        if identity is None:
+            ctx.error(root, "discovery", "Source has no recorded directory identity. Remove and re-add it to scan.")
+            return
+        state = _source_state(root)
+        if state != "idle":
+            alternatives = remapped_paths(root, source["volume_serial"]) if (
+                state == "offline" and source["volume_serial"]
+            ) else []
+            message = f"Source is {state}"
+            if alternatives:
+                message += ": matching volume serial mounted at " + ", ".join(alternatives)
+            ctx.error(root, "discovery", message)
+            return
+        state = "error"
+        with pin_chain(root) as root_chain:
+            if root_chain.get(root) != identity:
+                raise UnsafePath("Registered directory identity changed")
+            state = _scan_tree(conn, source, root_chain, engine, settings, ctx, mode)
+    except OSError as exc:
+        state = "offline" if _disconnected(exc) else "error"
+        ctx.error(root, "discovery", str(exc))
+    finally:
+        conn.execute("UPDATE sources SET status=? WHERE id=?", (state, source_id))
+
+
+def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode):
+    source_id, root = source["id"], source["path"]
+    identity = root_chain[root]
     roots = forbidden_roots(conn, settings.data_dir)
-    other_roots = [canonical_path(row["path"]) for row in conn.execute(
-        "SELECT path FROM sources WHERE id<>? AND enabled=1", (source_id,)
-    )]
-    nested = [path for path in other_roots if safety.norm(path) != safety.norm(root) and safety.is_within(path, root)]
+    blocked = boundary_identities(roots)
+    if forbidden(root, roots) or blocked.intersection(root_chain.values()):
+        raise UnsafePath("Source is inside an application data or export directory")
+
+    nested, nested_ids = [], set()
+    for row in conn.execute(
+        """SELECT path,value_json FROM sources
+           LEFT JOIN settings ON key='source-directory:' || id WHERE id<>?""", (source_id,)
+    ):
+        nested.append(row["path"])
+        if row["value_json"]:
+            nested_ids.add(json.loads(row["value_json"])["identity"])
+        else:
+            nested_ids.update(boundary_identities([row["path"]]))
+    if forbidden(root, nested) or nested_ids.intersection(root_chain.values()):
+        raise UnsafePath("Source is covered by another source")
+
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS scan_skipped(prefix TEXT PRIMARY KEY, rule_id TEXT, reason TEXT)")
     conn.execute("DELETE FROM scan_skipped")
     with transaction(conn):
-        if not conn.execute(
-            "UPDATE sources SET status='scanning' WHERE id=? AND path=? AND enabled=1",
-            (source_id, source["path"]),
-        ).rowcount:
-            return
         conn.execute("UPDATE files SET last_scan_job=NULL WHERE source_id=? AND last_scan_job=?",
                      (source_id, ctx.job_id))
         conn.execute("DELETE FROM excluded_dirs WHERE source_id=?", (source_id,))
     ctx.progress(stage="scan", message=root)
     pruned = []
     skipped = []
+    incomplete = Event()
+
+    def source_state():
+        state = _source_state(root)
+        if state == "idle":
+            try:
+                if directory_identity(root) != identity:
+                    return "error"
+            except OSError as exc:
+                return "offline" if _disconnected(exc) or isinstance(exc, FileNotFoundError) else "error"
+        return state
+
+    def observe_error(exc):
+        online = not _disconnected(exc) and source_state() == "idle"
+        if not online or isinstance(exc, FileNotFoundError):
+            incomplete.set()
+        return online
 
     def flush_coverage():
         with transaction(conn):
@@ -371,11 +460,11 @@ def _scan_source(conn, source, engine, settings, ctx, mode):
         if len(skipped) >= _BATCH_LIMIT:
             flush_coverage()
 
-    def should_prune(path):
-        if forbidden(path, roots):
+    def should_prune(path, ancestors):
+        if forbidden(path, roots) or blocked.intersection(ancestors):
             skip(path, "safety.forbidden", "Application data or export destination")
             return True
-        if forbidden(path, nested):
+        if forbidden(path, nested) or nested_ids.intersection(ancestors):
             # Preserve previous parent assignments until the nested source scans.
             skip(path)
             return True
@@ -388,6 +477,8 @@ def _scan_source(conn, source, engine, settings, ctx, mode):
         return False
 
     def log_error(path, exc):
+        # A failed listing or stat can be the only evidence of a brief disconnect.
+        incomplete.set()
         skip(path)
         # An error can refer to a directory or a single file.
         conn.execute("UPDATE files SET last_scan_job=? WHERE path=? AND source_id=?",
@@ -396,50 +487,57 @@ def _scan_source(conn, source, engine, settings, ctx, mode):
 
     workers = settings.limits.ssd_scan_workers if source["drive_type"] == "ssd" else settings.limits.hdd_scan_workers
     workers = max(1, min(_BATCH_LIMIT, workers))
-    try:
-        with closing(connect(ctx.db_path, readonly=True)) as lookup, ThreadPoolExecutor(max_workers=workers) as pool:
-            batch = []
-            with closing(walk(root, ctx, should_prune, log_error)) as entries:
-                for item in entries:
-                    batch.append(item)
-                    if len(batch) >= min(_BATCH_LIMIT, workers * 2):
-                        _scan_batch(conn, lookup, pool, batch, source_id, root, engine, settings, ctx, mode)
-                        batch.clear()
-                        if _source_state(root) != "idle":
-                            break
-                if batch and _source_state(root) == "idle":
-                    _scan_batch(conn, lookup, pool, batch, source_id, root, engine, settings, ctx, mode)
-        flush_coverage()
-        state = _source_state(root)
-        ctx.check()
-        if state != "idle":
-            ctx.error(root, "discovery", f"Source became {state} during scan")
-            return
-        with transaction(conn):
-            conn.execute(
-                """UPDATE files AS f SET excluded=1,
-                       exclusion_rule=(SELECT rule_id FROM scan_skipped s
-                           WHERE s.rule_id IS NOT NULL AND substr(f.path_lc,1,length(s.prefix))=s.prefix
-                           ORDER BY length(s.prefix) DESC LIMIT 1)
-                   WHERE source_id=? AND EXISTS (SELECT 1 FROM scan_skipped s
-                       WHERE s.rule_id IS NOT NULL AND substr(f.path_lc,1,length(s.prefix))=s.prefix)""",
-                (source_id,),
-            )
-            conn.execute(
-                """UPDATE files AS f SET status='missing' WHERE source_id=? AND last_scan_job IS NOT ?
-                   AND NOT EXISTS (SELECT 1 FROM scan_skipped s
-                                   WHERE substr(f.path_lc,1,length(s.prefix))=s.prefix)""",
-                (source_id, ctx.job_id),
-            )
-            conn.execute(
-                """UPDATE sources SET last_scan_at=?,
-                   file_count=(SELECT count(*) FROM files WHERE source_id=? AND status<>'missing'),
-                   total_bytes=(SELECT coalesce(sum(size),0) FROM files WHERE source_id=? AND status<>'missing')
-                   WHERE id=?""",
-                (utcnow(), source_id, source_id, source_id),
-            )
-    finally:
-        conn.execute("UPDATE sources SET status=? WHERE id=?", (_source_state(root), source_id))
+    with closing(connect(ctx.db_path, readonly=True)) as lookup, ThreadPoolExecutor(max_workers=workers) as pool:
+        batch = []
+        with closing(walk(root, ctx, should_prune, log_error, root_chain)) as entries:
+            for item in entries:
+                batch.append(item)
+                if len(batch) >= min(_BATCH_LIMIT, workers * 2):
+                    if source_state() != "idle":
+                        incomplete.set()
+                        break
+                    _scan_batch(conn, lookup, pool, batch, source_id, root, identity,
+                                engine, settings, ctx, mode, observe_error)
+                    batch.clear()
+                    if incomplete.is_set() or source_state() != "idle":
+                        incomplete.set()
+                        break
+            if batch and not incomplete.is_set():
+                if source_state() == "idle":
+                    _scan_batch(conn, lookup, pool, batch, source_id, root, identity,
+                                engine, settings, ctx, mode, observe_error)
+                else:
+                    incomplete.set()
+    flush_coverage()
+    state = source_state()
+    ctx.check()
+    if incomplete.is_set() or state != "idle":
+        ctx.error(root, "discovery", "Incomplete scan coverage. Missing-file reconciliation skipped.")
+        return state if state != "idle" else "error"
+    with transaction(conn):
+        conn.execute(
+            """UPDATE files AS f SET excluded=1,
+                   exclusion_rule=(SELECT rule_id FROM scan_skipped s
+                       WHERE s.rule_id IS NOT NULL AND substr(f.path_lc,1,length(s.prefix))=s.prefix
+                       ORDER BY length(s.prefix) DESC LIMIT 1)
+               WHERE source_id=? AND EXISTS (SELECT 1 FROM scan_skipped s
+                   WHERE s.rule_id IS NOT NULL AND substr(f.path_lc,1,length(s.prefix))=s.prefix)""",
+            (source_id,),
+        )
+        conn.execute(
+            """UPDATE files AS f SET status='missing' WHERE source_id=? AND last_scan_job IS NOT ?
+               AND NOT EXISTS (SELECT 1 FROM scan_skipped s
+                               WHERE substr(f.path_lc,1,length(s.prefix))=s.prefix)""",
+            (source_id, ctx.job_id),
+        )
+        conn.execute(
+            """UPDATE sources SET last_scan_at=?,
+               file_count=(SELECT count(*) FROM files WHERE source_id=? AND status<>'missing'),
+               total_bytes=(SELECT coalesce(sum(size),0) FROM files WHERE source_id=? AND status<>'missing')
+               WHERE id=?""",
+            (utcnow(), source_id, source_id, source_id),
+        )
+    return state
 
 
 @register("scan")
@@ -448,24 +546,28 @@ def run_scan(ctx):
     params = ctx.params
     state = ctx.get_checkpoint() or {}
     done = set(state.get("completed_sources", ()))
-    selected_ids = params.get("source_ids")
-    selected = None if selected_ids is None else set(selected_ids)
+    targets = params.get("sources")
+    if targets is None:
+        ctx.error(None, "discovery", "Queued scan has no source identities. Submit a new scan.")
+        return
     with closing(connect(ctx.db_path)) as conn:
         with transaction(conn):
             seed_rules(conn)
         engine = RuleEngine(conn, settings.prefs.min_image_dimension)
-        sources = [source for source in conn.execute(
-            "SELECT * FROM sources WHERE enabled=1 ORDER BY length(path) DESC,id"
-        ) if selected is None or source["id"] in selected]
         # Use the previous scan to estimate the total without repeating discovery.
-        if sources and all(source["last_scan_at"] for source in sources):
-            ctx.progress(total=sum(source["file_count"] for source in sources))
-        for source in sources:
+        sources = {row["id"]: row for row in conn.execute(
+            "SELECT id,path,last_scan_at,file_count FROM sources WHERE enabled=1"
+        )}
+        estimates = [sources.get(target["id"]) for target in targets]
+        if estimates and all(source and source["path"] == target["path"] and source["last_scan_at"]
+                             for source, target in zip(estimates, targets)):
+            ctx.progress(total=sum(source["file_count"] for source in estimates))
+        for target in targets:
             ctx.check()
-            if source["id"] in done:
+            if target["id"] in done:
                 continue
-            _scan_source(conn, source, engine, settings, ctx, params.get("mode", "incremental"))
-            done.add(source["id"])
+            _scan_source(conn, target, engine, settings, ctx, params.get("mode", "incremental"))
+            done.add(target["id"])
             ctx.checkpoint({"completed_sources": sorted(done)})
         if params.get("run_dedup", True):
             ctx.check()

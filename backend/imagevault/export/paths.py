@@ -4,11 +4,38 @@ from __future__ import annotations
 import os
 import re
 import stat
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from string import Formatter
 
-from ..safety import SafetyError, is_within, validate_destination_root
+from ..safety import (SafetyError, directory_identity, is_reparse, is_within, pin_directory,
+                      validate_destination_root)
+
+
+def _identity_chain(path):
+    identities = {}
+    for part in (*reversed(path.parents), path):
+        try:
+            identities[part] = directory_identity(part)
+        except FileNotFoundError:
+            if not identities:
+                raise
+            break
+    return identities
+
+
+def check_alias_overlap(root, others):
+    destination = _identity_chain(root)
+    for other in others:
+        ancestry = _identity_chain(other)
+        if destination.get(root) in ancestry.values() or ancestry.get(other) in destination.values():
+            raise SafetyError(f"Export directory overlaps {other} through a filesystem alias")
+        shared = set(destination.values()) & set(ancestry.values())
+        if os.name == "nt" and not shared and (root.drive.startswith("\\\\") or other.drive.startswith("\\\\")):
+            if next(reversed(destination.values()))[0] == next(reversed(ancestry.values()))[0]:
+                raise SafetyError(f"Cannot establish separation from {other} across network shares")
+
 
 
 def validate_root(conn, root: Path, settings) -> Path:
@@ -26,7 +53,10 @@ def validate_root(conn, root: Path, settings) -> Path:
         for source in roots:
             if is_within(destination, source):
                 raise SafetyError(f"Export destination {destination} is inside source {source}")
-    return root
+    check_alias_overlap(canonical, [settings.data_dir.resolve(), *(p.resolve() for p in sources)])
+    # Long-form canonical path (8.3 short names expanded; reparse points in the chain were
+    # rejected by check_parents) so handle final-path checks compare like with like.
+    return canonical
 
 
 def check_parents(folder: Path) -> None:
@@ -36,10 +66,25 @@ def check_parents(folder: Path) -> None:
             info = parent.lstat()
         except FileNotFoundError:
             continue
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                or not stat.S_ISDIR(info.st_mode)):
+        if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
             raise SafetyError(f"Export folder is a link or is not a directory: {parent}")
+
+
+@contextmanager
+def guarded_directory(folder: Path, *, create=False):
+    with ExitStack() as pins:
+        for parent in (*reversed(folder.parents), folder):
+            try:
+                pins.enter_context(pin_directory(parent))
+            except FileNotFoundError:
+                if not create or parent == Path(parent.anchor):
+                    raise
+                try:
+                    parent.mkdir()
+                except FileExistsError:
+                    pass
+                pins.enter_context(pin_directory(parent))
+        yield
 
 
 def _component(text: str) -> str:

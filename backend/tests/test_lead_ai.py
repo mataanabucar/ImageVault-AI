@@ -44,7 +44,7 @@ def test_category_crud_and_bulk(env):
     conn = connect(env.db_path)
     for i in (1, 2):
         _content(conn, i)
-    with TestClient(create_app()) as c:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c:
         cats = c.get("/api/categories").json()
         names = {x["name"] for x in cats}
         assert {"People", "Screenshots", "Uncategorized", "Needs review"} <= names
@@ -69,7 +69,7 @@ def test_people_routes_and_rename(env):
     cid = conn.execute("INSERT INTO face_clusters(name, face_count, created_at) VALUES (NULL,1,?)", (utcnow(),)).lastrowid
     fid = conn.execute("INSERT INTO faces(content_id, bbox_json, score, cluster_id) VALUES (1,?,0.9,?)",
                        (json.dumps([0.2, 0.2, 0.5, 0.6]), cid)).lastrowid
-    with TestClient(create_app()) as c:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c:
         assert c.get("/api/people/clusters").json()[0]["face_count"] == 1
         assert c.patch(f"/api/people/clusters/{cid}", json={"name": "Alex"}).json()["name"] == "Alex"
         assert c.get(f"/api/faces/{fid}/crop").headers["content-type"] == "image/jpeg"
@@ -84,7 +84,7 @@ def test_pick_folders_unavailable_is_501(env, monkeypatch):
     def boom(*a, **k):
         raise native_dialog.PickerUnavailable("no desktop")
     monkeypatch.setattr(native_dialog, "pick_folders", boom)
-    with TestClient(create_app()) as c:
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c:
         r = c.post("/api/fs/pick-folders", json={"multiple": True})
         assert r.status_code == 501
 
@@ -123,3 +123,42 @@ def test_gpu_siglip_inference_and_category_assignment(env):
     hits = service.search_text(conn, "a document with text", limit=2)
     assert hits[0][0] == 2 and -1.0 <= hits[0][1] <= 1.0
     manager().unload_all()
+
+
+def test_origin_guard_same_origin_any_port_but_not_rebinding(env):
+    from imagevault.api.app import create_app
+    with TestClient(create_app(), client=("127.0.0.1", 50000)) as c:
+        ok = c.post("/api/images/query", json={"limit": 1},
+                    headers={"host": "127.0.0.1:8795", "origin": "http://127.0.0.1:8795"})
+        assert ok.status_code == 200
+        evil = c.post("/api/images/query", json={"limit": 1},
+                      headers={"host": "evil.example:8795", "origin": "http://evil.example:8795"})
+        assert evil.status_code == 403
+        cross = c.post("/api/images/query", json={"limit": 1},
+                       headers={"host": "127.0.0.1:8795", "origin": "http://evil.example"})
+        assert cross.status_code == 403
+
+
+def test_data_dir_short_name_is_canonicalized(tmp_path):
+    import ctypes
+    import os
+    buf = ctypes.create_unicode_buffer(1024)
+    if os.name != "nt" or not ctypes.windll.kernel32.GetShortPathNameW(str(tmp_path), buf, 1024):
+        pytest.skip("no 8.3 names")
+    s = Settings(data_dir=buf.value)
+    assert os.path.normcase(str(s.data_dir)) == os.path.normcase(os.path.realpath(tmp_path))
+
+
+def test_export_root_short_name_canonicalized(env, tmp_path):
+    import ctypes
+    import os
+    from pathlib import Path
+    from imagevault.export.paths import validate_root
+    dest = tmp_path / "Long Destination Folder"
+    dest.mkdir()
+    buf = ctypes.create_unicode_buffer(1024)
+    if os.name != "nt" or not ctypes.windll.kernel32.GetShortPathNameW(str(dest), buf, 1024) or buf.value == str(dest):
+        pytest.skip("no 8.3 names")
+    conn = connect(env.db_path)
+    got = validate_root(conn, Path(buf.value), env)
+    assert os.path.normcase(str(got)) == os.path.normcase(os.path.realpath(dest))

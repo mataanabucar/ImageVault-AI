@@ -11,6 +11,7 @@ from threading import Event, Lock, Thread
 from ..api.schemas import Job
 from ..config import get_settings
 from ..db.database import connect, init_db, log_activity, transaction, utcnow
+from ..scanner.identity import source_snapshot
 from .context import JobCancelled, JobContext
 from .handlers import load_all
 from .registry import get_handler
@@ -120,8 +121,12 @@ class JobRunner:
         with self._lock, closing(connect(self.db_path)) as conn:
             if self._stopping:
                 raise InvalidJobState("Job runner is shutting down")
-            job_id = conn.execute("INSERT INTO jobs(kind,state,params_json,created_at) VALUES (?,?,?,?)",
-                                  (kind, "queued", json.dumps(params or {}), utcnow())).lastrowid
+            params = dict(params or {})
+            with transaction(conn):
+                if kind == "scan":
+                    params["sources"] = source_snapshot(conn, params.get("source_ids"))
+                job_id = conn.execute("INSERT INTO jobs(kind,state,params_json,created_at) VALUES (?,?,?,?)",
+                                      (kind, "queued", json.dumps(params), utcnow())).lastrowid
             self._queue.put(job_id)
             return job_id
 

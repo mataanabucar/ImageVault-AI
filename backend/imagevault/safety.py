@@ -4,18 +4,211 @@ Every module that touches the filesystem MUST go through these helpers:
 - Reading source files: ``open_source_readonly``.
 - Writing anything outside the app data dir: only ``export`` via ``create_new_file``.
 - Never call os.remove / unlink / shutil.rmtree / os.replace on any path that is not
-  inside the app data dir. ``assert_app_owned`` enforces that for cleanup of
-  app-owned temp files.
+  inside the app data dir, except for export staging files owned by this
+  process or identified by the export recovery journal.
 """
 from __future__ import annotations
 
 import os
+import stat
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterable
 
 
 class SafetyError(RuntimeError):
     """Raised when an operation would violate a mandatory safety requirement."""
+
+if os.name == "nt":
+    import ctypes as ct
+    from ctypes import wintypes as win
+    import msvcrt
+
+    _kernel = ct.WinDLL("kernel32", use_last_error=True)
+
+    def _win_api(name, result, *args):
+        function = getattr(_kernel, name)
+        function.restype = result
+        function.argtypes = args
+        return function
+
+    _create = _win_api("CreateFileW", win.HANDLE, win.LPCWSTR, win.DWORD, win.DWORD,
+                       win.LPVOID, win.DWORD, win.DWORD, win.HANDLE)
+    _close = _win_api("CloseHandle", win.BOOL, win.HANDLE)
+    _final_path = _win_api("GetFinalPathNameByHandleW", win.DWORD, win.HANDLE,
+                           win.LPWSTR, win.DWORD, win.DWORD)
+    _get_info = _win_api("GetFileInformationByHandleEx", win.BOOL, win.HANDLE,
+                         ct.c_int, win.LPVOID, win.DWORD)
+    _set_info = _win_api("SetFileInformationByHandle", win.BOOL, win.HANDLE,
+                         ct.c_int, win.LPVOID, win.DWORD)
+
+    _READ = 0x80000000
+    _WRITE = 0x40000000
+    _DELETE = 0x00010000
+    _READ_ATTRIBUTES = 0x80
+    _APPEND_DATA = 0x04
+    _SHARE_READ = 1
+    _SHARE_ALL = 7
+    _CREATE_NEW = 1
+    _OPEN_EXISTING = 3
+    _OPEN_REPARSE_POINT = 0x00200000
+    _BACKUP_SEMANTICS = 0x02000000
+
+    class _FileId(ct.Structure):
+        _fields_ = [("volume", ct.c_uint64), ("identifier", ct.c_ubyte * 16)]
+
+    def _open_windows(path, access, share, disposition, flags):
+        handle = _create(os.fspath(path), access, share, None, disposition, flags, None)
+        if handle == ct.c_void_p(-1).value:
+            error = ct.get_last_error()
+            if error in (80, 183):
+                raise FileExistsError(path)
+            raise ct.WinError(error)
+        return handle
+
+    def _windows_stream(path, access, share, disposition, mode, flags):
+        handle = _open_windows(path, access, share, disposition, _OPEN_REPARSE_POINT)
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_BINARY | flags)
+        except BaseException:
+            _close(handle)
+            raise
+        try:
+            return os.fdopen(fd, mode, buffering=0)
+        except BaseException:
+            os.close(fd)
+            raise
+
+
+def file_final_path(handle: BinaryIO) -> Path:
+    if os.name != "nt":
+        return Path(f"/proc/self/fd/{handle.fileno()}").resolve(strict=True)
+    raw = msvcrt.get_osfhandle(handle.fileno())
+    size = _final_path(raw, None, 0, 0)
+    if not size:
+        raise ct.WinError(ct.get_last_error())
+    buffer = ct.create_unicode_buffer(size)
+    length = _final_path(raw, buffer, size, 0)
+    if not length:
+        raise ct.WinError(ct.get_last_error())
+    if length >= size:
+        raise SafetyError("Open file changed paths during verification")
+    path = buffer.value
+    if path.startswith("\\\\?\\UNC\\"):
+        path = "\\\\" + path[8:]
+    elif path.startswith("\\\\?\\"):
+        path = path[4:]
+    return Path(path)
+
+
+def is_reparse(info) -> bool:
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def file_identity(handle: BinaryIO) -> tuple[int, int]:
+    if os.name == "nt":
+        return _windows_identity(msvcrt.get_osfhandle(handle.fileno()))
+    info = os.fstat(handle.fileno())
+    if not info.st_ino:
+        raise SafetyError("Cannot establish file identity")
+    return info.st_dev, info.st_ino
+
+
+def _windows_identity(handle):
+    info = _FileId()
+    if not _get_info(handle, 18, ct.byref(info), ct.sizeof(info)):  # FileIdInfo
+        raise ct.WinError(ct.get_last_error())
+    identifier = int.from_bytes(bytes(info.identifier), "little")
+    if not identifier:
+        raise SafetyError("Cannot establish file identity")
+    return info.volume, identifier
+
+
+def directory_identity(path) -> tuple[int, int]:
+    """Identify a directory even when its UNC path differs from another alias."""
+    if os.name == "nt":
+        handle = _open_windows(path, _READ_ATTRIBUTES, _SHARE_ALL, _OPEN_EXISTING, _BACKUP_SEMANTICS)
+        try:
+            return _windows_identity(handle)
+        finally:
+            _close(handle)
+    info = Path(path).stat()
+    if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        raise SafetyError(f"Cannot establish directory identity: {path}")
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def pin_directory(path):
+    """Hold a Windows directory in place and deny changes to its reparse data."""
+    handle = None
+    if os.name == "nt":
+        handle = _open_windows(path, _READ_ATTRIBUTES, _SHARE_READ, _OPEN_EXISTING,
+                               _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT)
+    try:
+        info = Path(path).lstat()
+        if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+            raise SafetyError(f"Unsafe directory: {path}")
+        yield
+    finally:
+        if handle is not None:
+            _close(handle)
+
+
+def open_manifest_file(path, *, append: bool) -> BinaryIO:
+    if os.name == "nt":
+        return _windows_stream(path, _READ | (_APPEND_DATA if append else _WRITE), _SHARE_READ,
+                               _OPEN_EXISTING if append else _CREATE_NEW,
+                               "a+b" if append else "r+b", os.O_APPEND if append else os.O_RDWR)
+    flags = os.O_APPEND if append else os.O_CREAT | os.O_EXCL
+    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | flags, 0o600)
+    return os.fdopen(fd, "a+b" if append else "r+b", buffering=0)
+
+
+def open_export_stage(path) -> BinaryIO:
+    if os.name == "nt":
+        return _windows_stream(path, _READ | _DELETE, 0, _OPEN_EXISTING, "rb", os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return os.fdopen(fd, "rb", buffering=0)
+
+
+def remove_export_stage(handle: BinaryIO, path, *, published_link=False) -> None:
+    """Remove a single app-created stage by its handle on Windows."""
+    info = os.fstat(handle.fileno())
+    if (not stat.S_ISREG(info.st_mode) or is_reparse(info)
+            or info.st_nlink != (2 if published_link else 1) or file_final_path(handle) != path):
+        raise SafetyError(f"Export staging file changed: {path}")
+    if os.name == "nt":
+        delete = ct.c_ubyte(1)
+        if not _set_info(msvcrt.get_osfhandle(handle.fileno()), 4, ct.byref(delete), ct.sizeof(delete)):
+            raise ct.WinError(ct.get_last_error())
+    else:
+        if not os.path.samestat(info, path.lstat()):
+            raise SafetyError(f"Export staging file changed: {path}")
+        path.unlink()
+
+
+def publish_export_stage(handle: BinaryIO, stage: Path, destination: Path) -> None:
+    """Publish the verified staging file without replacing an existing name."""
+    if os.name != "nt":
+        if not os.path.samestat(os.fstat(handle.fileno()), stage.lstat()):
+            raise SafetyError(f"Export staging file changed: {stage}")
+        os.link(stage, destination, follow_symlinks=False)
+        remove_export_stage(handle, stage, published_link=True)
+        return
+
+    class RenameInfo(ct.Structure):
+        _fields_ = [("flags", win.DWORD), ("root", win.HANDLE), ("length", win.DWORD),
+                    ("name", win.WCHAR * (len(str(destination).encode("utf-16-le")) // 2 + 1))]
+
+    name = str(destination)
+    rename = RenameInfo(0, None, len(name.encode("utf-16-le")), name)
+    if not _set_info(msvcrt.get_osfhandle(handle.fileno()), 3, ct.byref(rename), ct.sizeof(rename)):
+        error = ct.get_last_error()
+        if error in (80, 183):
+            raise FileExistsError(destination)
+        raise ct.WinError(error)
 
 
 def norm(p: str | os.PathLike) -> str:
@@ -67,15 +260,23 @@ def forbidden_scan_roots(conn, data_dir: str | os.PathLike) -> list[str]:
     """Directories the scanner must never descend into: app data dir + every export root."""
     roots = [norm(data_dir)]
     try:
-        for (d,) in conn.execute("SELECT DISTINCT dest_root FROM exports"):
-            roots.append(norm(d))
+        roots.extend(norm(d) for d in reserved_export_roots(conn))
     except Exception:  # table may not exist in exotic test setups
         pass
     return roots
 
 
-def create_new_file(path: str | os.PathLike) -> BinaryIO:
+def reserved_export_roots(conn) -> list[str]:
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT dest_root FROM exports WHERE state <> 'planned'")]
+
+
+def create_new_file(path: str | os.PathLike, *, staged=False) -> BinaryIO:
     """S-6: exclusive-create. Raises FileExistsError instead of overwriting."""
+    if staged:
+        if os.name == "nt":
+            return _windows_stream(path, _READ | _WRITE | _DELETE, 0, _CREATE_NEW, "r+b", os.O_RDWR)
+        return open(path, "x+b", buffering=0)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     return open(path, "xb")
 

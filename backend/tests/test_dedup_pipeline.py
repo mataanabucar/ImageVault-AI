@@ -7,14 +7,14 @@ from pathlib import Path
 import runpy
 
 from blake3 import blake3
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 
 from imagevault.config import Settings
 from imagevault.db.database import connect, init_db, to_signed64, transaction, utcnow
 from imagevault.dedup.candidates import embedding_proposals
 from imagevault.dedup.engine import _clusters, _stage_contents, run_dedup
-from imagevault.dedup.relations import DUPLICATE_RELATIONS
+from imagevault.dedup.relations import DUPLICATE_RELATIONS, ThumbnailVerifier
 from imagevault.jobs.context import NullJobContext
 from imagevault.media.analysis import analyze
 from imagevault.media.types import DecodedImage
@@ -24,9 +24,11 @@ make_fixtures = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tools/
 
 
 @pytest.fixture
-def library(tmp_path):
+def library(tmp_path, request):
     root = tmp_path / "sources"
     expected = make_fixtures(root)
+    if getattr(request, "param", None) == "local":
+        _add_local_changes(root, expected)
     settings = Settings(data_dir=tmp_path / "data")
     settings.ensure_dirs()
     init_db(settings.db_path)
@@ -86,6 +88,71 @@ def library(tmp_path):
         yield conn, settings, root, expected, ids
     finally:
         conn.close()
+
+
+
+def _add_local_changes(root, expected):
+    with open_source_readonly(root / expected["recommended_original"]) as handle:
+        with Image.open(handle) as original:
+            exif = original.getexif()
+            frame = original.copy()
+    tweak = frame.copy()
+    x, y = 470, 90
+    changed = tweak.crop((x, y, x + 28, y + 28)).point(lambda value: min(255, value + 56))
+    tweak.paste(changed, (x, y))
+    tweak.save(root / "Pictures/local-retouch.jpg", quality=95)
+    for name, shift in (("local-burst-a", 0), ("local-burst-b", 28)):
+        shot = frame.copy()
+        draw = ImageDraw.Draw(shot)
+        draw.ellipse((850 + shift, 255, 876 + shift, 277), fill=(45, 53, 60))
+        shot.save(root / f"Pictures/{name}.jpg", quality=95, exif=exif)
+
+
+@pytest.mark.parametrize("library", ["local"], indirect=True)
+def test_local_variations_pass_thumbnail_but_cannot_confirm(library):
+    conn, settings, _, expected, ids = library
+    context = NullJobContext()
+    run_dedup(conn, context, settings)
+    assert not context.errors
+    verifier = ThumbnailVerifier(settings.data_dir, context.error)
+    cases = [
+        (expected["recommended_original"], "Pictures/local-retouch.jpg", "edited"),
+        ("Pictures/local-burst-a.jpg", "Pictures/local-burst-b.jpg", "similar"),
+    ]
+    for left, right, relation in cases:
+        a, b = sorted((ids[left], ids[right]))
+        images = [conn.execute("SELECT * FROM contents WHERE id=?", (key,)).fetchone() for key in (a, b)]
+        thumbnail = verifier.verify(*images)
+        assert thumbnail and thumbnail[0] in DUPLICATE_RELATIONS
+        pair = conn.execute("SELECT relation,details_json FROM dup_pairs WHERE a_id=? AND b_id=?", (a, b)).fetchone()
+        assert pair["relation"] == relation
+        assert json.loads(pair["details_json"])["max_tile_mae"] > 8
+        assert not conn.execute("""
+            SELECT 1 FROM dup_groups g JOIN dup_members a ON a.group_id=g.id
+            JOIN dup_members b ON b.group_id=g.id
+            WHERE g.status='confirmed' AND a.content_id=? AND b.content_id=?
+            AND a.role<>'variant' AND b.role<>'variant'
+        """, (a, b)).fetchone()
+
+
+def test_raw_and_jpeg_need_pixel_evidence(library):
+    conn, settings, _, expected, ids = library
+    raw, true_jpeg = (ids[p] for p in expected["raw_jpeg"])
+    other_jpeg = ids[expected["burst"][-1]]
+    conn.execute("""
+        UPDATE contents SET (capture_time,camera_model,camera_make)=(
+            SELECT capture_time,camera_model,camera_make FROM contents WHERE id=?
+        ) WHERE id=?
+    """, (raw, other_jpeg))
+    run_dedup(conn, NullJobContext(), settings)
+    for jpeg, valid in [(true_jpeg, True), (other_jpeg, False)]:
+        pair = conn.execute("SELECT ssim,details_json FROM dup_pairs WHERE a_id=? AND b_id=?",
+                            sorted((raw, jpeg))).fetchone()
+        if valid:
+            assert json.loads(pair["details_json"])["raw_jpeg"]
+            assert pair["ssim"] >= 0.965
+        else:
+            assert pair is None or not json.loads(pair["details_json"]).get("raw_jpeg")
 
 
 def test_fixture_precision_recall_and_variants(library):

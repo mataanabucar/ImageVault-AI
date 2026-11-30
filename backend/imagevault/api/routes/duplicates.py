@@ -8,13 +8,16 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ...db.database import transaction, utcnow
+from ...dedup.relations import LOCAL_VERIFICATION_VERSION
 from ..deps import get_conn
 from ..schemas import DupDecision, DupGroup, DupGroupPage, DupSummary, Job
 
 router = APIRouter()
 
-_COUNTS = """
-    SELECT g.*,
+_STATUS = ("CASE WHEN kind='visual' AND status='confirmed' AND algo_version<>"
+           f"'{LOCAL_VERIFICATION_VERSION}' THEN 'uncertain' ELSE status END")
+_COUNTS = f"""
+    SELECT g.*, ({_STATUS}) AS effective_status,
         (SELECT count(*) FROM dup_members WHERE group_id=g.id) AS member_count,
         (SELECT count(*) FROM dup_members m JOIN files f ON f.content_id=m.content_id
             WHERE m.group_id=g.id AND f.excluded=0 AND f.status NOT IN ('missing','error')) AS file_count,
@@ -31,7 +34,7 @@ _SIZES = f"""
     SELECT d.*, CASE WHEN status='dismissed' THEN 0
         WHEN kind='exact' THEN max(0,file_count-1) *
             coalesce((SELECT size FROM contents WHERE id=d.anchor_content_id),0)
-        WHEN status IN ('confirmed','reviewed') AND EXISTS(
+        WHEN effective_status IN ('confirmed','reviewed') AND EXISTS(
              SELECT 1 FROM dup_members m JOIN files f ON m.content_id=f.content_id
              WHERE m.group_id=d.id AND f.excluded=0 AND f.status NOT IN ('missing','error')
              AND (CASE WHEN d.user_keep_json IS NULL THEN m.role='keep'
@@ -50,6 +53,7 @@ def _file(row):
 
 def _group(conn, row, expand=False):
     data = dict(row)
+    data["status"] = row["effective_status"]
     data["recommendation"] = json.loads(row["recommendation_json"] or "{}")
     if expand:
         explicit = set(json.loads(row["user_keep_json"])) if row["user_keep_json"] else None
@@ -88,8 +92,8 @@ def summary(conn=Depends(get_conn)):
             sum(kind='exact') AS exact_groups,
             sum(CASE WHEN kind='exact' AND status<>'dismissed' THEN max(file_count-1,0) ELSE 0 END)
                 AS exact_redundant_files,
-            sum(kind='visual' AND status='confirmed') AS visual_confirmed,
-            sum(kind='visual' AND status='uncertain') AS visual_uncertain,
+            sum(kind='visual' AND effective_status='confirmed') AS visual_confirmed,
+            sum(kind='visual' AND effective_status='uncertain') AS visual_uncertain,
             sum(status='reviewed') AS reviewed, sum(status='dismissed') AS dismissed,
             sum(CASE WHEN kind='exact' THEN recoverable_bytes ELSE 0 END) AS recoverable_bytes_exact,
             sum(CASE WHEN kind='visual' THEN recoverable_bytes ELSE 0 END) AS recoverable_bytes_visual
@@ -104,12 +108,14 @@ def list_groups(kind: Literal["exact", "visual"] | None = None,
                 offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=1000),
                 expand: bool = False, conn=Depends(get_conn)):
     terms, args = [], []
-    for column, value in (("kind", kind), ("status", status)):
+    for column, value in (("kind", kind), ("effective_status", status)):
         if value is not None:
             terms.append(f"{column}=?")
             args.append(value)
     where = " WHERE " + " AND ".join(terms) if terms else ""
-    total = conn.execute(f"SELECT count(*) FROM dup_groups{where}", args).fetchone()[0]
+    total = conn.execute(f"""
+        SELECT count(*) FROM (SELECT kind,({_STATUS}) AS effective_status FROM dup_groups){where}
+    """, args).fetchone()[0]
     rows = conn.execute(f"""
         SELECT * FROM ({_SIZES}){where} ORDER BY confidence DESC,id LIMIT ? OFFSET ?
     """, (*args, limit, offset))
@@ -149,7 +155,8 @@ def decide(group_id: int, decision: DupDecision, conn=Depends(get_conn)):
             status = "dismissed"
         else:
             recommendation = json.loads(group["recommendation_json"] or "{}")
-            status = "confirmed" if recommendation.get("confident") else "uncertain"
+            verified = group["kind"] == "exact" or group["algo_version"] == LOCAL_VERIFICATION_VERSION
+            status = "confirmed" if verified and recommendation.get("confident") else "uncertain"
             reviewed = None
         conn.execute("UPDATE dup_groups SET status=?,user_keep_json=?,reviewed_at=? WHERE id=?",
                      (status, explicit, reviewed, group_id))

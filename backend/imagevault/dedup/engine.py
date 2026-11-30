@@ -7,9 +7,10 @@ from collections import defaultdict
 from ..db.database import transaction, utcnow
 from ..quality.recommend import file_preference, recommend
 from .candidates import HashIndex, embedding_proposals, signatures
-from .relations import DUPLICATE_RELATIONS, Relation, ThumbnailVerifier, distance
+from .relations import (DUPLICATE_RELATIONS, LOCAL_VERIFICATION_VERSION, Relation,
+                        ThumbnailVerifier, distance, local_pixel_verifier)
 
-ALGO_VERSION = "ws-b-1"
+ALGO_VERSION = LOCAL_VERIFICATION_VERSION
 _GROUP_LIMIT = 64
 _ELIGIBLE_FILE = "f.excluded=0 AND f.status NOT IN ('missing','error')"
 
@@ -49,12 +50,22 @@ def _pair(conn, a, b):
 def _verify_pairs(conn, ctx, settings):
     index = HashIndex(conn, settings.prefs)
     verifier = ThumbnailVerifier(settings.data_dir, ctx.error)
+    compare_pixels = local_pixel_verifier(conn, settings, ctx.error, ctx.check)
 
     def verify(a, b):
         result = verifier.verify(a, b)
         if result is None:
             return
         relation, confidence, ssim, details = result
+        if relation in DUPLICATE_RELATIONS:
+            tile_delta = compare_pixels(a, b, upscaled=relation == Relation.UPSCALED or
+                                        max(a["upscale_score"] or 0, b["upscale_score"] or 0) >= 0.48)
+            details["max_tile_mae"] = tile_delta[0] if tile_delta else None
+            if tile_delta is None:
+                relation, confidence = Relation.SIMILAR, 0.80
+            elif tile_delta[0] > tile_delta[1]:
+                same_second = a["capture_time"] and a["capture_time"] == b["capture_time"]
+                relation, confidence = (Relation.SIMILAR if same_second else Relation.EDITED), 0.86
         pa, da = signatures(a)
         pb, db = signatures(b)
         conn.execute("INSERT OR IGNORE INTO ws_b_pairs VALUES (?,?,?,?,?,?,?,?)",

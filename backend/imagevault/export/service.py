@@ -1,23 +1,30 @@
 """Plan and execute exclusive, checksum-verified copies with a durable journal."""
 from __future__ import annotations
 
+from functools import lru_cache
 from itertools import chain
 import json
 import os
 from pathlib import Path
 import stat
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from blake3 import blake3
 
-from ..api.schemas import ImageQuery, QuarantinePlan
+from ..api.schemas import ExportRequest, ImageQuery, QuarantinePlan
 from ..db.database import transaction, utcnow
 from ..jobs.context import JobCancelled
-from ..safety import SafetyError, create_new_file, is_within, open_source_readonly
-from .paths import check_parents, numbered, relative_destination, validate_root, validate_template
-from .selection import apply_groups, categories, matching_files, person
+from ..safety import (SafetyError, create_new_file, file_final_path, file_identity, is_reparse, is_within,
+                      open_export_stage, open_manifest_file, open_source_readonly, publish_export_stage,
+                      remove_export_stage)
+from .paths import (check_alias_overlap, check_parents, guarded_directory, numbered, relative_destination,
+                    validate_root, validate_template)
+from .selection import (apply_groups, categories, check_indexed_file, group_policy, matching_files,
+                        person, selection_rows)
 
 _COLLISION = "Collision with filename: "
+_CHANGED = "changed since scan"
+_PENDING = ("planned", "conflict", "copied", "copying", "error")
 _ACTIVE_JOBS = {"queued", "running", "paused", "cancelling", "interrupted"}
 
 
@@ -40,7 +47,7 @@ def plan_export(conn, req, settings) -> int:
     with transaction(conn):
         root = validate_root(conn, Path(req.dest_root), settings)
         matching_files(conn, req.filter)
-        apply_groups(conn, req.include_uncertain_duplicates)
+        apply_groups(conn)
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS ws_b_export_names(path TEXT PRIMARY KEY) WITHOUT ROWID")
         conn.execute("DELETE FROM ws_b_export_names")
         export_id = conn.execute("""
@@ -52,51 +59,160 @@ def plan_export(conn, req, settings) -> int:
             return os.path.lexists(path) or conn.execute(
                 "SELECT 1 FROM ws_b_export_names WHERE path=?", (_case_key(path),)).fetchone()
 
-        rows = conn.execute("""
-            SELECT f.*,c.blake3,c.capture_time,c.format,c.size AS byte_size FROM ws_b_export_selection sel
-            JOIN files f ON f.id=sel.file_id JOIN contents c ON c.id=sel.content_id
-            WHERE sel.keep=1 OR sel.suppress=0 ORDER BY c.id
-        """)
-        count = total = conflicts = 0
-        for row in rows:
-            key = row["content_id"]
-            labels = categories(conn, key) if req.layout in {"category", "custom"} else []
-            primary = labels[0] if labels else "Uncategorized"
-            who = person(conn, key) if req.layout in {"person", "custom"} else "Unknown person"
-            desired = root / relative_destination(req, row, primary, who)
-            check_parents(desired.parent)
-            dest, collision = _new_name(desired, occupied)
-            conn.execute("INSERT INTO ws_b_export_names VALUES (?)", (_case_key(dest),))
-            conn.execute("""
-                INSERT INTO export_items(export_id,content_id,file_id,src_path,dest_path,blake3,size,status,note)
-                VALUES(?,?,?,?,?,?,?,'planned',?)
-            """, (export_id, key, row["id"], row["path"], str(dest), row["blake3"], row["byte_size"],
-                  _COLLISION + desired.name if collision else None))
-            count += 1
-            total += row["byte_size"]
-            conflicts += int(bool(collision))
-        conn.execute("UPDATE exports SET files_planned=?,bytes_planned=?,conflicts=? WHERE id=?",
-                     (count, total, conflicts, export_id))
+        for row in selection_rows(conn):
+            omitted = bool(row["exact_omit"] or row["visual_omit"])
+            dest = _plan_item(conn, req, export_id, root, row, occupied, omitted=omitted)
+            if not omitted:
+                conn.execute("INSERT INTO ws_b_export_names VALUES (?)", (_case_key(dest),))
+        conn.execute("UPDATE exports SET filter_json=json_set(filter_json,'$.tracks_omissions',1) WHERE id=?",
+                     (export_id,))
+        _refresh_plan_totals(conn, export_id)
     return export_id
 
 
+def _plan_item(conn, req, export_id, root, row, occupied, *, omitted=False, changed=False):
+    key = row["content_id"]
+    labels = categories(conn, key) if req.layout in {"category", "custom"} else []
+    primary = labels[0] if labels else "Uncategorized"
+    who = person(conn, key) if req.layout in {"person", "custom"} else "Unknown person"
+    desired = root / relative_destination(req, row, primary, who)
+    if not (omitted or changed):
+        check_parents(desired.parent)
+    dest, collision = (desired, 0) if omitted else _new_name(desired, occupied)
+    note = _COLLISION + desired.name if collision else None
+    if changed:
+        note = f"{_CHANGED} | {note}" if note else _CHANGED
+    conn.execute("""
+        INSERT INTO export_items(export_id,content_id,file_id,src_path,dest_path,blake3,size,status,note)
+        VALUES(?,?,?,?,?,?,?,?,?)
+    """, (export_id, key, row["id"], row["path"], str(dest), row["blake3"], row["byte_size"], "omitted" if omitted else "planned", note))
+    if collision:
+        conn.execute("UPDATE exports SET conflicts=conflicts+1 WHERE id=?", (export_id,))
+    return dest
+
+
+def _refresh_plan_totals(conn, export_id):
+    conn.execute("""
+        UPDATE exports SET (files_planned,bytes_planned)=(
+            SELECT count(*),coalesce(sum(size),0) FROM export_items WHERE export_id=?
+            AND status NOT IN ('omitted','skipped_duplicate')
+        ) WHERE id=?
+    """, (export_id, export_id))
+
+
+def _recheck_omissions(conn, ctx, export, root):
+    if conn.execute("PRAGMA temp_store").fetchone()[0] != 1:
+        conn.execute("PRAGMA temp_store=FILE")
+    try:
+        req = ExportRequest.model_validate_json(export["filter_json"])
+    except ValueError:
+        # Older records can contain just the filter or the default empty object.
+        options = json.loads(export["filter_json"])
+        req = ExportRequest(dest_root=str(root), layout=export["layout"], template=export["template"],
+                            filter=options.get("filter", options))
+    matching_files(conn, req.filter)
+    apply_groups(conn)
+
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS ws_b_export_names(path TEXT PRIMARY KEY) WITHOUT ROWID")
+    conn.execute("DELETE FROM ws_b_export_names")
+    conn.executemany("INSERT OR IGNORE INTO ws_b_export_names VALUES (?)",
+                     ((_case_key(row[0]),) for row in conn.execute(
+                         """SELECT dest_path FROM export_items WHERE export_id=?
+                         AND status NOT IN ('omitted','skipped_duplicate')""", (export["id"],))))
+
+    def occupied(path):
+        return os.path.lexists(path) or conn.execute(
+            "SELECT 1 FROM ws_b_export_names WHERE path=?", (_case_key(path),)).fetchone()
+
+    if json.loads(export["filter_json"]).get("tracks_omissions"):
+        _promote_omissions(conn, ctx, export["id"], occupied)
+    else:
+        # Old previews stored only selected paths. Rebuild their omitted set
+        # from the current index, using the current confirmation policy.
+        conn.execute("""
+            DELETE FROM ws_b_export_selection WHERE file_id IN (
+                SELECT file_id FROM export_items WHERE export_id=?
+            )
+        """, (export["id"],))
+        for row in selection_rows(conn):
+            ctx.check()
+            suppressed = row["exact_omit"] or row["visual_omit"]
+            changed = not check_indexed_file(row)
+            if changed or not suppressed:
+                with transaction(conn):
+                    dest = _plan_item(conn, req, export["id"], root, row, occupied, changed=changed)
+                    conn.execute("INSERT INTO ws_b_export_names VALUES (?)", (_case_key(dest),))
+    with transaction(conn):
+        _refresh_plan_totals(conn, export["id"])
+
+
+
+def _promote_omissions(conn, ctx, export_id, occupied):
+    conn.execute("DROP TABLE IF EXISTS ws_b_recheck_policy")
+    conn.execute("CREATE TEMP TABLE ws_b_recheck_policy(id INTEGER PRIMARY KEY, suppressed INTEGER)")
+    conn.executemany("INSERT INTO ws_b_recheck_policy VALUES (?,?)",
+                     ((row["id"], row["exact_omit"] or row["visual_omit"]) for row in selection_rows(conn)))
+    last = 0
+    while True:
+        rows = conn.execute("""
+            SELECT i.*,f.path,f.mtime_ns,f.status AS file_status,f.content_id AS current_content,
+                   s.path AS source_root,policy.suppressed
+            FROM export_items i JOIN files f ON f.id=i.file_id JOIN sources s ON s.id=f.source_id
+            LEFT JOIN ws_b_recheck_policy policy ON policy.id=f.id
+            WHERE i.export_id=? AND i.id>? AND i.status IN ('omitted','skipped_duplicate')
+            ORDER BY i.id LIMIT 64
+        """, (export_id, last)).fetchall()
+        if not rows:
+            return
+        checked = []
+        for row in rows:
+            ctx.check()
+            changed = (row["path"] != row["src_path"] or row["current_content"] != row["content_id"]
+                       or row["file_status"] in {"missing", "error"} or not check_indexed_file(row))
+            checked.append((row, changed))
+        with transaction(conn):
+            for row, changed in checked:
+                last = row["id"]
+                if not changed and row["suppressed"] != 0:
+                    conn.execute("UPDATE export_items SET status='skipped_duplicate' WHERE id=?", (last,))
+                    continue
+                wanted = Path(row["dest_path"])
+                dest, collision = _new_name(wanted, occupied)
+                note = _COLLISION + wanted.name if collision else None
+                if changed:
+                    note = f"{_CHANGED} | {note}" if note else _CHANGED
+                conn.execute("""
+                    UPDATE export_items SET status='planned',dest_path=?,note=?,content_id=? WHERE id=?
+                """, (str(dest), note, row["current_content"] or row["content_id"], last))
+                if collision:
+                    conn.execute("UPDATE exports SET conflicts=conflicts+1 WHERE id=?", (export_id,))
+                conn.execute("INSERT INTO ws_b_export_names VALUES (?)", (_case_key(dest),))
+
+
 def _journal(handle, event):
-    handle.write(json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n")
+    record = json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n"
+    if handle.write(record) != len(record):
+        raise OSError("Incomplete write to export manifest")
     handle.flush()
     os.fsync(handle.fileno())
 
 
-def _open_manifest(path, *, allow_append):
+def _open_manifest(path, directory, *, allow_append):
     try:
-        return create_new_file(path)
+        handle = open_manifest_file(path, append=False)
     except FileExistsError:
         if not allow_append:
             raise
-    info = path.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-        raise SafetyError("Export manifest is not an application-owned regular file")
-    return path.open("ab")
+        handle = open_manifest_file(path, append=True)
+    try:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or is_reparse(info)
+                or not is_within(file_final_path(handle), directory)):
+            raise SafetyError("Export manifest is not an application-owned regular file")
+        return handle
+    except BaseException:
+        handle.close()
+        raise
 
 
 def _mtime_owned(handle, metadata):
@@ -125,145 +241,220 @@ def _mark(conn, key, status, dest, note, error=None):
                      (status, str(dest), note, error, key))
 
 
-def _claim_name(conn, root, wanted, item, handle, event):
+def _safe_destination(path, root, sources):
+    if path == root or not is_within(path, root) or any(is_within(path, source) for source in sources):
+        raise SafetyError("Destination resolves outside the export directory or into a source")
+
+
+def _publish(conn, root, sources, wanted, item, journal, event, dst, stage, note):
     base = wanted
-    prior_note = item["note"] or ""
+    prior_note = (note or "").removeprefix(_CHANGED + " | ")
     if prior_note.startswith(_COLLISION):
         base = wanted.with_name(prior_note.removeprefix(_COLLISION))
     alternatives = (numbered(base, index) for index in range(1, 10_000))
     for candidate in chain((wanted,), (path for path in alternatives if path != wanted)):
-        if candidate != wanted and (os.path.lexists(candidate) or conn.execute("""
-            SELECT 1 FROM export_items WHERE export_id=? AND id<>? AND dest_path=? COLLATE NOCASE LIMIT 1
-        """, (item["export_id"], item["id"], str(candidate))).fetchone()):
+        if candidate != wanted and conn.execute("""
+            SELECT 1 FROM export_items WHERE export_id=? AND id<>? AND dest_path=? COLLATE NOCASE
+            AND status NOT IN ('omitted','skipped_duplicate') LIMIT 1
+        """, (item["export_id"], item["id"], str(candidate))).fetchone():
             continue
-        if not is_within(candidate, root) or candidate == root:
-            raise SafetyError("Planned destination is outside the export directory")
-        check_parents(candidate.parent)
-        _journal(handle, event | {"event": "intent", "dest_path": str(candidate)})
-        try:
-            if os.path.lexists(candidate):
-                raise FileExistsError(candidate)
-            dst = create_new_file(candidate)
-        except FileExistsError:
+        if candidate.parent != stage.parent:
+            raise SafetyError("Published file must be in the staging directory")
+        _safe_destination(candidate, root, sources)
+        if candidate != wanted:
             note = _COLLISION + base.name
-            _journal(handle, event | {"event": "conflict", "dest_path": str(candidate)})
+            if (item["note"] or "").startswith(_CHANGED):
+                note = _CHANGED + " | " + note
+        _mark(conn, item["id"], "copying", candidate, note)
+        _journal(journal, event | {"event": "publish", "dest_path": str(candidate)})
+        try:
+            check_parents(candidate.parent)
+            publish_export_stage(dst, stage, candidate)
+        except FileExistsError:
+            _journal(journal, event | {"event": "conflict", "dest_path": str(candidate)})
             with transaction(conn):
-                conn.execute("UPDATE export_items SET status='conflict',dest_path=?,note=? WHERE id=?",
-                             (str(candidate), note, item["id"]))
                 conn.execute("UPDATE exports SET conflicts=conflicts+1 WHERE id=?", (item["export_id"],))
         else:
-            return candidate, dst, (_COLLISION + base.name if candidate != wanted else item["note"])
+            return candidate, note
     raise FileExistsError(f"No available filename for {base}")
 
 
-def _verify_file(ctx, dest, size, checksum, chunk, created_info=None):
+def _verify_file(ctx, handle, size, checksum, chunk):
     digest = blake3()
     remaining = size
-    with open_source_readonly(dest) as reread:
-        info = os.fstat(reread.fileno())
-        if created_info is not None and not os.path.samestat(info, created_info):
-            raise OSError("Destination file changed before verification")
-        while remaining:
-            ctx.check()
-            data = reread.read(min(remaining, chunk))
-            if not data:
-                raise OSError("Destination ended sooner than expected")
-            digest.update(data)
-            remaining -= len(data)
-        if reread.read(1) or digest.hexdigest() != checksum:
-            raise OSError("Destination checksum verification failed")
-    return info
+    handle.seek(0)
+    while remaining:
+        ctx.check()
+        data = handle.read(min(remaining, chunk))
+        if not data:
+            raise OSError("Destination ended sooner than expected")
+        digest.update(data)
+        remaining -= len(data)
+    if handle.read(1) or digest.hexdigest() != checksum:
+        raise OSError("Destination checksum verification failed")
 
 
-def _recover_verified(conn, export_id, ctx, root, manifest):
-    # A crash can happen between the journal fsync and the SQLite update.
+def _records(journal, ctx):
+    journal.seek(0)
+    for line in journal:
+        ctx.check()
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeError):
+            event = None
+        yield line, event if isinstance(event, dict) else {}
+
+
+def _recover(conn, export_id, ctx, root, sources, journal):
     terminated = True
-    with open_source_readonly(manifest) as records:
-        for line in records:
-            terminated = line.endswith(b"\n")
-            ctx.check()
-            try:
-                event = json.loads(line)
-            except (ValueError, UnicodeError):
-                continue
-            if not isinstance(event, dict) or event.get("event") != "verified":
-                continue
-            item = conn.execute("""
-                SELECT dest_path,blake3,size,note FROM export_items
-                WHERE id=? AND export_id=? AND status IN ('planned','copied','conflict')
-            """, (event.get("item_id"), export_id)).fetchone()
-            if item is None or any(event.get(key) != item[key] for key in ("dest_path", "size", "blake3")):
-                continue
-            path = Path(item["dest_path"])
-            if not is_within(path, root):
-                continue
-            try:
-                check_parents(path.parent)
-                if not is_within(path.resolve(), root):
+    for line, event in _records(journal, ctx):
+        terminated = line.endswith(b"\n")
+        if (event.get("event") not in ("publish", "verified")
+                or not isinstance(event.get("item_id"), int) or not isinstance(event.get("mtime_ns"), int)):
+            continue
+        item = conn.execute("""
+            SELECT * FROM export_items WHERE id=? AND export_id=? AND status IN (?,?,?,?,?)
+        """, (event.get("item_id"), export_id, *_PENDING)).fetchone()
+        if item is None or any(event.get(key) != item[key] for key in ("dest_path", "size", "blake3")):
+            continue
+        path = Path(item["dest_path"])
+        try:
+            _safe_destination(path, root, sources)
+            with guarded_directory(path.parent), open_source_readonly(path) as handle:
+                info = os.fstat(handle.fileno())
+                if file_final_path(handle) != path or not stat.S_ISREG(info.st_mode) or is_reparse(info):
                     continue
-                info = _verify_file(ctx, path, item["size"], item["blake3"], 1024 * 1024)
-            except (OSError, RuntimeError):
-                continue
-            if abs(info.st_mtime_ns - event.get("mtime_ns", -1)) < 1000:
-                _mark(conn, event["item_id"], "verified", path, item["note"])
-    return terminated
+                if event["event"] == "publish" and list(file_identity(handle)) != event.get("identity"):
+                    continue
+                if abs(info.st_mtime_ns - event["mtime_ns"]) >= 1000:
+                    continue
+                _verify_file(ctx, handle, item["size"], item["blake3"], 1024 * 1024)
+        except (OSError, SafetyError):
+            continue
+        _mark(conn, item["id"], "verified", path, item["note"])
+
+    for _, event in _records(journal, ctx):
+        if (event.get("event") != "staged" or not isinstance(event.get("item_id"), int)
+                or not isinstance(event.get("stage_path"), str)):
+            continue
+        item = conn.execute("SELECT * FROM export_items WHERE export_id=? AND id=?",
+                            (export_id, event.get("item_id"))).fetchone()
+        if item is None:
+            continue
+        stage = Path(event["stage_path"])
+        try:
+            identifier = UUID(hex=stage.name.removeprefix(".ivpart-"))
+        except ValueError:
+            continue
+        if stage.name != f".ivpart-{identifier.hex}" or stage.parent != Path(item["dest_path"]).parent:
+            continue
+        _safe_destination(stage, root, sources)
+        try:
+            with guarded_directory(stage.parent), open_export_stage(stage) as handle:
+                if list(file_identity(handle)) != event.get("identity"):
+                    continue
+                published_link = False
+                if os.name != "nt" and os.fstat(handle.fileno()).st_nlink == 2 and item["status"] == "verified":
+                    with open_source_readonly(item["dest_path"]) as final:
+                        published_link = (file_final_path(final) == Path(item["dest_path"])
+                                          and file_identity(final) == file_identity(handle))
+                remove_export_stage(handle, stage, published_link=published_link)
+        except FileNotFoundError:
+            continue
+    journal.seek(0, os.SEEK_END)
+    if not terminated:
+        # Keep a torn final line available for inspection.
+        journal.write(b"\n")
 
 
-def _copy_item(conn, ctx, settings, root, item, journal):
+def _stage_bytes(conn, ctx, item, src, dst, source_info, chunk, changed):
+    checksum = blake3()
+    remaining = source_info.st_size
+    while remaining:
+        ctx.check()
+        data = src.read(min(remaining, chunk))
+        if not data:
+            raise OSError("Source ended sooner than expected")
+        checksum.update(data)
+        if dst.write(data) != len(data):
+            raise OSError("Incomplete write to export staging file")
+        remaining -= len(data)
+    after = os.fstat(src.fileno())
+    if src.read(1) or (after.st_size, after.st_mtime_ns) != (source_info.st_size, source_info.st_mtime_ns):
+        raise OSError("Source changed during the copy")
+    digest = checksum.hexdigest()
+    if not changed and digest != item["blake3"]:
+        raise OSError("Source bytes differ from the planned checksum")
+    dst.flush()
+    os.fsync(dst.fileno())
+    _verify_file(ctx, dst, source_info.st_size, digest, chunk)
+    _mtime_owned(dst, source_info)
+    os.fsync(dst.fileno())
+    if changed:
+        with transaction(conn):
+            conn.execute("UPDATE export_items SET size=?,blake3=? WHERE id=?",
+                         (source_info.st_size, digest, item["id"]))
+    return digest
+
+
+def _copy_item(conn, ctx, settings, root, sources, item, journal):
     src_path = Path(item["src_path"])
     dest = Path(item["dest_path"])
     note = item["note"]
+    changed = (note or "").startswith(_CHANGED)
     event = {"item_id": item["id"], "src_path": str(src_path), "blake3": item["blake3"],
              "size": item["size"], "capture_time": item["capture_time"],
-             "categories": categories(conn, item["content_id"])}
+             "categories": categories(conn, item["content_id"]), "note": note}
     chunk = max(64 * 1024, min(8 * 1024 * 1024, settings.prefs.hash_chunk_bytes))
-    created = copied = False
     try:
         if not item["source_root"] or item["current_content"] != item["content_id"] or item["current_path"] != str(src_path):
             raise OSError("Source is no longer indexed at its planned path")
-        actual_src = src_path.resolve(strict=True)
-        if not is_within(actual_src, Path(item["source_root"]).resolve()) or is_within(actual_src, root):
-            raise SafetyError("Source file resolves outside its registered source or into the destination")
-        with open_source_readonly(actual_src) as src:
+        with open_source_readonly(src_path) as src:
+            actual_src = file_final_path(src)
+            if (actual_src != src_path or not is_within(actual_src, Path(item["source_root"]).absolute())
+                    or is_within(actual_src, root)):
+                raise SafetyError("Source file resolves outside its registered path or into the destination")
             source_info = os.fstat(src.fileno())
-            if source_info.st_size != item["size"] or source_info.st_mtime_ns != item["mtime_ns"]:
+            if not stat.S_ISREG(source_info.st_mode):
+                raise SafetyError("Source is not a regular file")
+            if not changed and (source_info.st_size, source_info.st_mtime_ns) != (item["size"], item["mtime_ns"]):
                 raise OSError("Source size or modification time changed since indexing")
             ctx.check()
-            dest, dst, note = _claim_name(conn, root, dest, item, journal, event)
-            created = True
-            with dst:
-                created_info = os.fstat(dst.fileno())
-                _journal(journal, event | {"event": "created", "dest_path": str(dest)})
-                _mark(conn, item["id"], "planned", dest, note)
-                digest = blake3()
-                remaining = item["size"]
-                while remaining:
-                    ctx.check()
-                    data = src.read(min(remaining, chunk))
-                    if not data:
-                        raise OSError("Source ended sooner than expected")
-                    digest.update(data)
-                    dst.write(data)
-                    remaining -= len(data)
-                if src.read(1) or digest.hexdigest() != item["blake3"]:
-                    raise OSError("Source bytes differ from the planned checksum")
-                dst.flush()
-                os.fsync(dst.fileno())
-                copied = True
-                _journal(journal, event | {"event": "copied", "dest_path": str(dest)})
-                _mark(conn, item["id"], "copied", dest, note)
-                _verify_file(ctx, dest, item["size"], item["blake3"], chunk, created_info)
-                _mtime_owned(dst, source_info)
-                os.fsync(dst.fileno())
-        _journal(journal, event | {"event": "verified", "dest_path": str(dest), "mtime_ns": source_info.st_mtime_ns})
+            _safe_destination(dest, root, sources)
+            with guarded_directory(dest.parent, create=True):
+                check_alias_overlap(dest.parent, sources)
+                stage = dest.with_name(f".ivpart-{uuid4().hex}")
+                _mark(conn, item["id"], "copying", dest, note)
+                _journal(journal, event | {"event": "intent", "dest_path": str(dest), "stage_path": str(stage)})
+                check_parents(stage.parent)
+                with create_new_file(stage, staged=True) as dst:
+                    actual_stage = file_final_path(dst)
+                    try:
+                        _safe_destination(actual_stage, root, sources)
+                        if actual_stage != stage:
+                            raise SafetyError("Export staging file resolved to an unexpected location")
+                    except SafetyError:
+                        if os.fstat(dst.fileno()).st_size == 0:
+                            remove_export_stage(dst, actual_stage)
+                        raise
+                    try:
+                        event["identity"] = list(file_identity(dst))
+                        _journal(journal, event | {"event": "staged", "stage_path": str(stage)})
+                    except (OSError, SafetyError):
+                        remove_export_stage(dst, stage)
+                        raise
+                    digest = _stage_bytes(conn, ctx, item, src, dst, source_info, chunk, changed)
+                    event |= {"size": source_info.st_size, "blake3": digest, "mtime_ns": source_info.st_mtime_ns}
+                    dest, note = _publish(conn, root, sources, dest, item, journal, event, dst, stage, note)
+        _journal(journal, event | {"event": "verified", "dest_path": str(dest)})
         _mark(conn, item["id"], "verified", dest, note)
-        return item["size"]
+        return event["size"]
     except (OSError, SafetyError, JobCancelled) as exc:
         message = str(exc) or "Export cancelled"
+        stored = conn.execute("SELECT dest_path,note FROM export_items WHERE id=?", (item["id"],)).fetchone()
         _journal(journal, event | {"event": "cancelled" if isinstance(exc, JobCancelled) else "error",
-                                   "dest_path": str(dest), "created": created, "copied": copied, "error": message})
-        if not isinstance(exc, JobCancelled) or created:
-            _mark(conn, item["id"], "error", dest, note, message)
+                                   "dest_path": stored["dest_path"], "error": message})
+        _mark(conn, item["id"], "error", stored["dest_path"], stored["note"], message)
         if isinstance(exc, JobCancelled):
             raise
         ctx.error(str(src_path), "copy", message)
@@ -285,6 +476,7 @@ def executable_export(conn, export_id):
 
 def _finish(conn, export_id, state):
     with transaction(conn):
+        _refresh_plan_totals(conn, export_id)
         totals = conn.execute("""
             SELECT sum(status IN ('verified','copied')),sum(status='verified'),sum(status='error')
             FROM export_items WHERE export_id=?
@@ -303,30 +495,31 @@ def execute_export(conn, export_id, ctx, settings) -> dict:
             raise SafetyError("A dry-run export must be explicitly confirmed")
         if export["state"] == "completed":
             return dict(export)
+        if export["state"] == "running" and not ctx.job_id:
+            raise ValueError("Export already running")
         if export["job_id"] != ctx.job_id:
             executable_export(conn, export_id)
-        elif export["state"] == "running" and not ctx.job_id:
-            raise ValueError("Export already running")
         root = validate_root(conn, Path(export["dest_root"]), settings)
         stored_path = export["manifest_path"]
-        directory = settings.manifests_dir.resolve()
+        directory = settings.manifests_dir.absolute()
         manifest = Path(stored_path) if stored_path else directory / f"export-{export_id}-{uuid4().hex}.jsonl"
         if manifest.parent != directory or manifest.suffix != ".jsonl":
             raise SafetyError("Unexpected stored export manifest path")
         conn.execute("UPDATE exports SET state='running',job_id=?,manifest_path=?,finished_at=NULL WHERE id=?",
                      (ctx.job_id or None, str(manifest), export_id))
+        sources = [Path(row[0]).resolve() for row in conn.execute("SELECT path FROM sources")]
 
     state = "failed"
     try:
-        check_parents(settings.manifests_dir.absolute())
-        pending = ("planned", "conflict", "copied")
-        with _open_manifest(manifest, allow_append=bool(stored_path)) as journal:
-            if stored_path and not _recover_verified(conn, export_id, ctx, root, manifest):
-                # A torn last line stays in the journal for inspection.
-                journal.write(b"\n")
-            done = conn.execute("SELECT count(*) FROM export_items WHERE export_id=? AND status IN ('verified','error')",
-                                (export_id,)).fetchone()[0]
-            ctx.progress(done=done, total=export["files_planned"], stage="copy")
+        with guarded_directory(directory), _open_manifest(manifest, directory, allow_append=bool(stored_path)) as journal:
+            if stored_path:
+                _recover(conn, export_id, ctx, root, sources, journal)
+            _recheck_omissions(conn, ctx, export, root)
+            done, total = conn.execute("""
+                SELECT coalesce(sum(status IN ('verified','skipped_exists')),0),count(*)
+                FROM export_items WHERE export_id=? AND status NOT IN ('omitted','skipped_duplicate')
+            """, (export_id,)).fetchone()
+            ctx.progress(done=done, total=total, stage="copy")
             _journal(journal, {"event": "run", "export_id": export_id, "dest_root": str(root),
                                "job_id": ctx.job_id or None, "at": utcnow()})
             last = 0
@@ -336,18 +529,22 @@ def execute_export(conn, export_id, ctx, settings) -> dict:
                            f.content_id AS current_content,s.path AS source_root
                     FROM export_items i JOIN contents c ON c.id=i.content_id
                     LEFT JOIN files f ON f.id=i.file_id LEFT JOIN sources s ON s.id=f.source_id
-                    WHERE i.export_id=? AND i.id>? AND i.status IN (?,?,?) ORDER BY i.id LIMIT 32
-                """, (export_id, last, *pending)).fetchall()
+                    WHERE i.export_id=? AND i.id>? AND i.status IN (?,?,?,?,?) ORDER BY i.id LIMIT 32
+                """, (export_id, last, *_PENDING)).fetchall()
                 if not rows:
                     break
                 for item in rows:
                     ctx.check()
-                    size = _copy_item(conn, ctx, settings, root, item, journal)
+                    size = _copy_item(conn, ctx, settings, root, sources, item, journal)
                     last = item["id"]
                     ctx.progress(add_done=1, add_bytes=size, stage="copy")
                 ctx.checkpoint({"export_id": export_id, "through_item_id": last})
-            _journal(journal, {"event": "complete", "export_id": export_id, "at": utcnow()})
-        state = "completed"
+            unfinished = conn.execute("""
+                SELECT 1 FROM export_items WHERE export_id=? AND status NOT IN ('verified','skipped_exists','skipped_duplicate') LIMIT 1
+            """, (export_id,)).fetchone()
+            if not unfinished:
+                _journal(journal, {"event": "complete", "export_id": export_id, "at": utcnow()})
+                state = "completed"
     except JobCancelled:
         state = "cancelled"
         raise
@@ -356,38 +553,72 @@ def execute_export(conn, export_id, ctx, settings) -> dict:
     return dict(conn.execute("SELECT * FROM exports WHERE id=?", (export_id,)).fetchone())
 
 
+
+def _quarantine_checks(conn):
+    @lru_cache(maxsize=64)
+    def kept_copy_is_current(content_id):
+        row = conn.execute("""
+            SELECT f.path,f.size,f.mtime_ns,src.path AS source_root
+            FROM ws_b_export_selection sel JOIN files f ON f.id=sel.file_id
+            JOIN sources src ON src.id=f.source_id
+            WHERE sel.content_id=? AND sel.copy_rank=1
+        """, (content_id,)).fetchone()
+        return row is not None and check_indexed_file(row)
+
+    @lru_cache(maxsize=32)
+    def has_current_keeper(group_id):
+        group = conn.execute("SELECT * FROM dup_groups WHERE id=?", (group_id,)).fetchone()
+        if group["kind"] == "exact":
+            return kept_copy_is_current(group["anchor_content_id"])
+        members = conn.execute("""
+            SELECT m.content_id,m.role FROM dup_members m JOIN ws_b_export_selection sel
+            ON sel.content_id=m.content_id AND sel.copy_rank=1 WHERE m.group_id=?
+        """, (group_id,)).fetchall()
+        kept, _ = group_policy(group, members)
+        if group["user_keep_json"] is None:
+            kept.difference_update(row["content_id"] for row in members if row["role"] == "variant")
+        return any(kept_copy_is_current(key) for key in kept)
+
+    return has_current_keeper
+
+
 def plan_quarantine(conn, settings) -> QuarantinePlan:
     generated = utcnow()
-    check_parents(settings.manifests_dir.absolute())
-    manifest = settings.manifests_dir / f"quarantine-{uuid4().hex}.json"
+    directory = settings.manifests_dir.absolute()
+    manifest = directory / f"quarantine-{uuid4().hex}.json"
     if conn.execute("PRAGMA temp_store").fetchone()[0] != 1:
         conn.execute("PRAGMA temp_store=FILE")
     # A read snapshot keeps the list consistent with the same recommendation and source state.
     conn.execute("BEGIN")
     try:
         matching_files(conn, ImageQuery())
-        apply_groups(conn, include_uncertain=True)
-        rows = conn.execute("""
-            WITH eligible AS (
-                SELECT f.id,f.content_id,f.path,f.size,s.file_id,s.keep,s.suppress
-                FROM files f JOIN ws_b_export_selection s ON s.content_id=f.content_id
-                WHERE f.excluded=0 AND f.origin<>'system' AND f.status NOT IN ('missing','error')
-            ), proposed AS (
-                SELECT f.path,f.size,f.content_id,
-                      CASE WHEN keep=0 AND suppress=1 THEN
-                        (SELECT min(g.id) FROM dup_groups g JOIN dup_members m ON m.group_id=g.id
-                         WHERE g.kind='visual' AND g.status<>'dismissed' AND m.content_id=f.content_id
-                         AND (m.role='duplicate' OR g.user_keep_json IS NOT NULL))
-                      WHEN f.id<>f.file_id THEN
-                        (SELECT min(g.id) FROM dup_groups g WHERE g.kind='exact'
-                         AND g.status<>'dismissed' AND g.anchor_content_id=f.content_id)
-                      END AS group_id
-                FROM eligible f
-            ) SELECT * FROM proposed WHERE group_id IS NOT NULL ORDER BY group_id,path
-        """)
+        apply_groups(conn)
+        has_current_keeper = _quarantine_checks(conn)
         groups = files = bytes_total = 0
         last_group = None
-        with create_new_file(manifest) as out:
+        conn.execute("DROP TABLE IF EXISTS ws_b_quarantine")
+        conn.execute("CREATE TEMP TABLE ws_b_quarantine(group_id INTEGER,path TEXT,size INTEGER,content_id INTEGER)")
+        for row in selection_rows(conn):
+            if not (row["visual_omit"] or row["exact_omit"]):
+                continue
+            if not check_indexed_file(row):
+                continue
+            if row["visual_omit"]:
+                group = conn.execute("""
+                    SELECT min(g.id) FROM dup_groups g JOIN dup_members m ON m.group_id=g.id
+                    WHERE g.kind='visual' AND g.status IN ('reviewed','confirmed') AND m.content_id=?
+                    AND (m.role='duplicate' OR g.user_keep_json IS NOT NULL)
+                """, (row["content_id"],)).fetchone()[0]
+            else:
+                group = conn.execute("""
+                    SELECT min(id) FROM dup_groups WHERE kind='exact' AND status IN ('reviewed','confirmed')
+                    AND anchor_content_id=?
+                """, (row["content_id"],)).fetchone()[0]
+            if group is not None and has_current_keeper(group):
+                conn.execute("INSERT INTO ws_b_quarantine VALUES (?,?,?,?)",
+                             (group, row["path"], row["size"], row["content_id"]))
+        rows = conn.execute("SELECT * FROM ws_b_quarantine ORDER BY group_id,path")
+        with guarded_directory(directory), _open_manifest(manifest, directory, allow_append=False) as out:
             out.write(b'{"dry_run":true,"generated_at":' + json.dumps(generated).encode() + b',"files":[')
             for row in rows:
                 group = row["group_id"]

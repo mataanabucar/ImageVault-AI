@@ -51,6 +51,11 @@ class Settings:
     prefs: ProcessingPrefs = field(default_factory=ProcessingPrefs)
     theme: str = "dark"
 
+    def __post_init__(self) -> None:
+        # Canonical long-form path (expands 8.3 short names like ICEBER~1). Handle-based safety
+        # checks compare against GetFinalPathNameByHandle output, which is always long-form.
+        self.data_dir = Path(os.path.realpath(os.path.abspath(self.data_dir)))
+
     @property
     def db_path(self) -> Path:
         return self.data_dir / "imagevault.db"

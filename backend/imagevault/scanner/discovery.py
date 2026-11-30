@@ -8,16 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import safety
-
-
-class UnsafePath(OSError):
-    pass
-
-
-def is_reparse(info):
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
+from .identity import UnsafePath, directory_identity, is_reparse, open_directory
 
 
 def checked_stat(path):
@@ -47,44 +38,81 @@ def forbidden(path, roots):
     return any(safety.is_within(path, root) for root in roots)
 
 
+def boundary_chain(path):
+    """Collect existing ancestor identities, including the directory if present."""
+    path = os.fspath(path)
+    if os.name == "nt" and os.path.splitdrive(path) == (path, ""):
+        path += os.sep
+    leaf = Path(path)
+    chain = {}
+    for part in (leaf, *leaf.parents):
+        try:
+            chain[part] = directory_identity(part)
+        except FileNotFoundError:
+            # A planned destination can have components that do not exist yet.
+            continue
+    return chain.get(leaf), set(chain.values())
+
+
+def boundary_identities(roots):
+    identities = set()
+    for root in roots:
+        try:
+            identities.add(directory_identity(root))
+        except FileNotFoundError:
+            continue
+    return identities
+
+
 @dataclass(frozen=True)
 class DiscoveredFile:
     path: str
     info: os.stat_result
 
 
-def walk(root, ctx, should_prune, on_error):
+def walk(root, ctx, should_prune, on_error, root_chain):
     # One open iterator per depth avoids storing every sibling in wide directories.
     with ExitStack() as cleanup:
         stack = []
 
-        def enter(path):
+        def enter(path, ancestors):
+            resources = ExitStack()
             try:
-                if should_prune(path):
+                identities = ancestors
+                if path != root:
+                    identity = resources.enter_context(open_directory(path, pin=True))
+                    identities = ancestors | {identity}
+                if should_prune(path, identities):
+                    resources.close()
                     return
-                info = os.lstat(path)
-                if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
-                    return
-                iterator = os.scandir(path)
+                iterator = resources.enter_context(os.scandir(path))
             except OSError as exc:
+                resources.close()
                 on_error(path, exc)
                 return
-            stack.append((path, iterator))
+            except BaseException:
+                resources.close()
+                raise
+            stack.append((path, iterator, identities, resources))
 
-        cleanup.callback(lambda: [iterator.close() for _, iterator in stack])
-        enter(root)
+        def close_remaining():
+            while stack:
+                stack.pop()[3].close()
+
+        cleanup.callback(close_remaining)
+        enter(root, set(root_chain.values()))
         while stack:
             ctx.check()
-            directory, iterator = stack[-1]
+            directory, iterator, identities, resources = stack[-1]
             try:
                 entry = next(iterator)
             except StopIteration:
-                iterator.close()
+                resources.close()
                 stack.pop()
                 continue
             except OSError as exc:
                 on_error(directory, exc)
-                iterator.close()
+                resources.close()
                 stack.pop()
                 continue
             try:
@@ -97,6 +125,6 @@ def walk(root, ctx, should_prune, on_error):
                 on_error(entry.path, exc)
                 continue
             if stat.S_ISDIR(info.st_mode):
-                enter(entry.path)
+                enter(entry.path, identities)
             elif stat.S_ISREG(info.st_mode):
                 yield DiscoveredFile(entry.path, info)

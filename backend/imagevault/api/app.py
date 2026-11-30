@@ -14,6 +14,7 @@ from ..db.database import connect, init_db, transaction
 from ..jobs.runner import get_runner, stop_runner
 from ..safety import SafetyError
 from ..scanner.rules import seed_rules
+from .deps import origin_allowed
 from .routes import ai, categories, duplicates, exclusions, exports, images, jobs, native, people, sources, system
 
 
@@ -43,6 +44,16 @@ def create_app() -> FastAPI:
         CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
         allow_methods=["*"], allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def local_requests(request: Request, call_next):
+        if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+            return JSONResponse(status_code=403, content={"detail": "Loopback clients only"})
+        path = request.url.path
+        if (path == "/api" or path.startswith("/api/")) and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+            if not origin_allowed(request):
+                return JSONResponse(status_code=403, content={"detail": "Origin is not allowed"})
+        return await call_next(request)
 
     @app.exception_handler(SafetyError)
     async def safety_refusal(request: Request, exc: SafetyError):
