@@ -1,0 +1,127 @@
+import type * as T from "./types";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+  get safety() { return this.message.startsWith("SAFETY:"); }
+  get missing() { return this.status === 404 || this.status === 405 || this.status === 501 || this.status === 0; }
+}
+
+const BASE = "/api";
+
+async function req<R>(method: string, path: string, body?: unknown, form?: FormData): Promise<R> {
+  let res: Response;
+  try {
+    res = await fetch(BASE + path, {
+      method,
+      headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+      body: form ?? (body !== undefined ? JSON.stringify(body) : undefined),
+    });
+  } catch {
+    throw new ApiError(0, "Backend unreachable (is it running on port 8765?)");
+  }
+  if (!res.ok) {
+    let msg = res.statusText || `HTTP ${res.status}`;
+    try {
+      const j = await res.json();
+      if (typeof j?.detail === "string") msg = j.detail;
+      else if (j?.detail) msg = JSON.stringify(j.detail);
+    } catch { /* ignore */ }
+    throw new ApiError(res.status, msg);
+  }
+  if (res.status === 204) return undefined as R;
+  const ct = res.headers.get("content-type") ?? "";
+  if (!ct.includes("json")) return undefined as R;
+  return (await res.json()) as R;
+}
+
+const qs = (o: Record<string, unknown>) => {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(o)) if (v !== undefined && v !== null && v !== "") p.set(k, String(v));
+  const s = p.toString();
+  return s ? "?" + s : "";
+};
+const get = <R,>(p: string) => req<R>("GET", p);
+const post = <R,>(p: string, b?: unknown) => req<R>("POST", p, b ?? {});
+const patch = <R,>(p: string, b: unknown) => req<R>("PATCH", p, b);
+const put = <R,>(p: string, b: unknown) => req<R>("PUT", p, b);
+const del = <R,>(p: string) => req<R>("DELETE", p);
+
+export const api = {
+  health: () => get<T.Health>("/health"),
+  system: () => get<T.SystemMetrics>("/system"),
+  settings: () => get<T.SettingsMap>("/settings"),
+  putSettings: (s: T.SettingsMap) => put<T.SettingsMap>("/settings", s),
+  stats: () => get<T.Stats>("/stats"),
+  activity: (level?: string, limit = 200) => get<T.ActivityEntry[]>("/activity" + qs({ level, limit })),
+
+  sources: () => get<T.Source[]>("/sources"),
+  addSource: (b: T.SourceIn) => post<T.Source>("/sources", b),
+  patchSource: (id: number, b: T.SourcePatch) => patch<T.Source>(`/sources/${id}`, b),
+  deleteSource: (id: number) => del<void>(`/sources/${id}`),
+  pickFolders: (b: T.PickFoldersRequest) => post<T.PickFoldersResponse>("/fs/pick-folders", b),
+  addSourcesBatch: (b: T.SourceBatchRequest) => post<T.SourceBatchResponse>("/sources/batch", b),
+  browse: (path?: string | null) => get<T.FsBrowse>("/fs/browse" + qs({ path })),
+
+  scan: (b: T.ScanRequest) => post<T.Job>("/scan", b),
+  jobs: (limit = 50) => get<T.Job[]>("/jobs" + qs({ limit })),
+  job: (id: number) => get<T.Job>(`/jobs/${id}`),
+  jobErrors: (id: number) => get<T.JobError[]>(`/jobs/${id}/errors`),
+  jobAction: (id: number, a: "pause" | "resume" | "cancel") => post<T.Job>(`/jobs/${id}/${a}`),
+
+  queryImages: (q: T.ImageQuery) => post<T.ImagePage>("/images/query", q),
+  content: (id: number) => get<T.ImageDetail>(`/contents/${id}`),
+  override: (b: T.OverrideRequest) => post<{ updated: number }>("/files/override", b),
+
+  rules: () => get<T.Rule[]>("/rules"),
+  addRule: (b: T.RuleIn) => post<T.Rule>("/rules", b),
+  patchRule: (id: string, b: T.RulePatch) => patch<T.Rule>(`/rules/${encodeURIComponent(id)}`, b),
+  deleteRule: (id: string) => del<void>(`/rules/${encodeURIComponent(id)}`),
+  testRule: (path: string) => post<T.RuleTestResult>("/rules/test", { path }),
+  overrides: () => get<T.FolderOverride[]>("/overrides"),
+  addOverride: (b: T.FolderOverrideIn) => post<T.FolderOverride>("/overrides", b),
+  deleteOverride: (id: number) => del<void>(`/overrides/${id}`),
+  excludedDirs: (offset = 0, limit = 200) => get<{ items: T.ExcludedDir[]; total: number }>("/exclusions/dirs" + qs({ offset, limit })),
+  excludedFiles: (offset = 0, limit = 200) => get<T.ImagePage>("/exclusions/files" + qs({ offset, limit })),
+
+  dupSummary: () => get<T.DupSummary>("/duplicates/summary"),
+  dupGroups: (p: { kind?: string; status?: string; offset?: number; limit?: number; expand?: boolean }) =>
+    get<T.DupGroupPage>("/duplicates/groups" + qs({ ...p, expand: p.expand ? 1 : undefined })),
+  dupGroup: (id: number) => get<T.DupGroup>(`/duplicates/groups/${id}`),
+  dupDecision: (id: number, b: T.DupDecision) => post<T.DupGroup>(`/duplicates/groups/${id}/decision`, b),
+  runDedup: () => post<T.Job>("/dedup/run"),
+
+  planExport: (b: T.ExportRequest) => post<T.Export>("/exports/plan", b),
+  exports: () => get<T.Export[]>("/exports"),
+  exportById: (id: number) => get<T.Export>(`/exports/${id}`),
+  exportItems: (id: number, status?: string, offset = 0, limit = 200) =>
+    get<{ items: T.ExportItem[]; total: number }>(`/exports/${id}/items` + qs({ status, offset, limit })),
+  executeExport: (id: number, confirm = false) => post<T.Job>(`/exports/${id}/execute` + qs({ confirm: confirm ? 1 : undefined })),
+  quarantinePlan: () => post<T.QuarantinePlan>("/exports/quarantine-plan"),
+
+  categories: () => get<T.Category[]>("/categories"),
+  addCategory: (b: T.CategoryIn) => post<T.Category>("/categories", b),
+  patchCategory: (id: number, b: T.CategoryPatch) => patch<T.Category>(`/categories/${id}`, b),
+  deleteCategory: (id: number) => del<void>(`/categories/${id}`),
+  bulkCategory: (b: T.BulkCategoryRequest) => post<{ updated: number }>("/categories/bulk", b),
+  aiStatus: () => get<T.AiStatus>("/ai/status"),
+  aiRun: () => post<T.Job>("/ai/run"),
+  searchSemantic: (query: string, filter?: T.ImageQuery, limit = 200) =>
+    post<{ items: T.ImageItem[] }>("/search/semantic", { query, filter, limit }),
+  searchImageById: (content_id: number, filter?: T.ImageQuery, limit = 200) =>
+    post<{ items: T.ImageItem[] }>("/search/image", { content_id, filter, limit }),
+  searchImageFile: (file: File, limit = 200) => {
+    const f = new FormData();
+    f.append("file", file);
+    f.append("limit", String(limit));
+    return req<{ items: T.ImageItem[] }>("POST", "/search/image", undefined, f);
+  },
+  clusters: () => get<T.FaceCluster[]>("/people/clusters"),
+  renameCluster: (id: number, name: string) => patch<T.FaceCluster>(`/people/clusters/${id}`, { name }),
+  clusterFaces: (id: number) => get<T.Face[]>(`/people/clusters/${id}/faces`),
+  assignFace: (faceId: number, cluster_id: number) => post<T.Face>(`/people/faces/${faceId}/assign`, { cluster_id }),
+};
+
+export const thumbUrl = (contentId: number) => `${BASE}/thumbs/${contentId}`;
+export const previewUrl = (contentId: number, max = 2048) => `${BASE}/contents/${contentId}/preview?max=${max}`;
+export const faceCropUrl = (faceId: number) => `${BASE}/faces/${faceId}/crop`;

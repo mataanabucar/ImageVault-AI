@@ -1,0 +1,145 @@
+// Mirrors backend/imagevault/api/schemas.py. Keep in sync.
+export type JobState = "queued" | "running" | "paused" | "cancelling" | "cancelled" | "completed" | "failed" | "interrupted";
+export type Origin = "user" | "uncertain" | "system" | "unknown";
+export type DupStatus = "unique" | "duplicate" | "any" | "in_group" | "exact_dup" | "visual_dup";
+export type SortKey = "capture_desc" | "capture_asc" | "size_desc" | "size_asc" | "name_asc" | "quality_desc" | "resolution_desc" | "relevance" | "added_desc";
+export type DriveType = "ssd" | "hdd" | "removable" | "network" | "unknown";
+export type RuleKind = "dir_name" | "path_glob" | "path_regex" | "name_regex" | "ext" | "min_dimension";
+export type RuleAction = "prune" | "exclude" | "uncertain" | "include" | "boost" | "penalize";
+
+export interface GpuInfo {
+  name: string | null; vram_total_mb: number | null; vram_used_mb: number | null; utilization_pct: number | null;
+  driver: string | null; cuda_available: boolean; torch_version: string | null;
+}
+export interface SystemMetrics {
+  cpu_pct: number; cpu_count: number; ram_total_mb: number; ram_used_mb: number; process_rss_mb: number;
+  disk_read_mb_s: number; disk_write_mb_s: number; gpu: GpuInfo; images_per_sec: number;
+  active_job_id: number | null; loaded_models: string[];
+}
+export interface Health { status: "ok"; version: string; data_dir: string; db_path: string }
+export interface Stats {
+  sources: number; files_discovered: number; files_included: number; unique_contents: number;
+  exact_duplicate_files: number; visual_groups_confirmed: number; visual_groups_uncertain: number;
+  excluded_files: number; excluded_dirs: number; uncertain_origin: number; corrupt_files: number; errors: number;
+  total_bytes: number; recoverable_bytes_exact: number; recoverable_bytes_visual: number;
+  formats: Record<string, number>; ai_done: number; ai_pending: number; last_scan_at: string | null;
+}
+export interface SourceIn { path: string; label?: string | null }
+export interface SourcePatch { label?: string | null; enabled?: boolean; drive_type?: DriveType }
+export interface Source {
+  id: number; path: string; label: string | null; kind: string; drive_type: string; enabled: boolean;
+  status: string; online: boolean; created_at: string; last_scan_at: string | null; file_count: number; total_bytes: number;
+  drive_letter?: string | null; volume_label?: string | null; volume_serial?: string | null;
+}
+export interface FsEntry { name: string; path: string; kind: "drive" | "dir"; free_bytes: number | null; total_bytes: number | null }
+export interface FsBrowse { path: string | null; parent: string | null; entries: FsEntry[] }
+export interface ScanRequest { source_ids?: number[] | null; mode?: "incremental" | "full"; run_dedup?: boolean; run_ai?: boolean }
+export interface Job {
+  id: number; kind: string; state: JobState; stage: string | null; progress_done: number; progress_total: number | null;
+  bytes_done: number; rate: number | null; eta_seconds: number | null; error_count: number; message: string | null;
+  params: Record<string, unknown>; created_at: string; started_at: string | null; finished_at: string | null;
+}
+export interface JobError { id: number; job_id: number; path: string | null; stage: string | null; error: string; created_at: string }
+
+export interface ImageQuery {
+  text?: string | null; semantic?: string | null; similar_to_content_id?: number | null;
+  source_ids?: number[] | null; path_prefix?: string | null; formats?: string[] | null;
+  date_from?: string | null; date_to?: string | null;
+  min_width?: number | null; min_height?: number | null; max_width?: number | null; max_height?: number | null;
+  min_quality?: number | null; people_min?: number | null; people_max?: number | null;
+  origin?: Origin[] | null; min_origin_score?: number | null;
+  include_excluded?: boolean; excluded_only?: boolean; dup_status?: DupStatus;
+  categories_all?: number[] | null; categories_any?: number[] | null; categories_none?: number[] | null;
+  face_cluster_ids?: number[] | null; decode_status?: string[] | null;
+  sort?: SortKey; offset?: number; limit?: number;
+}
+export interface ImageItem {
+  content_id: number; file_id: number; path: string; name: string; format: string | null;
+  width: number | null; height: number | null; size: number; capture_time: string | null; mtime: string | null;
+  file_count: number; quality_score: number | null; origin: Origin; origin_score: number | null; excluded: boolean;
+  dup_group_id: number | null; dup_role: string | null; people_count: number | null; category_ids: number[];
+  thumb_url: string; semantic_score?: number | null;
+}
+export interface ImagePage { items: ImageItem[]; total: number; offset: number; limit: number }
+export interface FileRecord {
+  id: number; source_id: number; path: string; name: string; ext: string | null; size: number; mtime: string | null;
+  detected_format: string | null; ext_mismatch: boolean; status: string; error: string | null; origin: Origin;
+  origin_score: number | null; origin_reasons: Record<string, unknown>[]; excluded: boolean; exclusion_rule: string | null; override: string | null;
+}
+export interface CategoryAssignment { category_id: number; name: string; score: number | null; source: string; state: string }
+export interface ImageDetail {
+  content_id: number; blake3: string; format: string | null; width: number | null; height: number | null;
+  mode: string | null; bit_depth: number | null; size: number; decode_status: string; decode_error: string | null;
+  capture_time: string | null; camera_make: string | null; camera_model: string | null; lens: string | null;
+  gps_lat: number | null; gps_lon: number | null; software: string | null; exif: Record<string, unknown>;
+  quality_score: number | null; sharpness: number | null; noise: number | null; jpeg_quality_est: number | null;
+  upscale_score: number | null; watermark_score: number | null; quality: Record<string, unknown>;
+  people_count: number | null; face_count: number | null; ai_generated_score: number | null;
+  files: FileRecord[]; categories: CategoryAssignment[]; dup_group_id: number | null; thumb_url: string; preview_url: string;
+}
+export interface OverrideRequest { file_ids: number[]; action: "include" | "exclude" | null }
+
+export interface Rule { id: string; kind: RuleKind; pattern: string; action: RuleAction; weight: number; description: string; builtin: boolean; enabled: boolean }
+export interface RuleIn { kind: RuleKind; pattern: string; action: RuleAction; weight: number; description: string }
+export interface RulePatch { enabled?: boolean; pattern?: string; weight?: number; description?: string }
+export interface FolderOverride { id: number; path: string; action: "include" | "exclude"; note: string | null; created_at: string }
+export interface FolderOverrideIn { path: string; action: "include" | "exclude"; note?: string | null }
+export interface ExcludedDir { id: number; source_id: number | null; path: string; rule_id: string; reason: string; created_at: string }
+export interface RuleTestResult { path: string; pruned: boolean; excluded: boolean; origin: Origin; origin_score: number; reasons: Record<string, unknown>[] }
+
+export interface DupMember {
+  content_id: number; relation: string; similarity: number | null; role: string; recommended: boolean; user_keep: boolean | null;
+  format: string | null; width: number | null; height: number | null; size: number; quality_score: number | null;
+  sharpness: number | null; jpeg_quality_est: number | null; upscale_score: number | null; watermark_score: number | null;
+  capture_time: string | null; camera_model: string | null; has_exif: boolean; files: FileRecord[]; thumb_url: string; preview_url: string;
+}
+export interface DupGroup {
+  id: number; kind: "exact" | "visual"; status: "confirmed" | "uncertain" | "reviewed" | "dismissed"; confidence: number;
+  recommended_content_id: number | null; recommendation: { reasons?: string[]; confident?: boolean; scores?: Record<string, number> };
+  member_count: number; file_count: number; recoverable_bytes: number; members: DupMember[];
+}
+export interface DupGroupPage { items: DupGroup[]; total: number; offset: number; limit: number }
+export interface DupDecision { action: "accept" | "override" | "dismiss" | "reset"; keep_content_ids?: number[] | null }
+export interface DupSummary {
+  exact_groups: number; exact_redundant_files: number; visual_confirmed: number; visual_uncertain: number;
+  reviewed: number; dismissed: number; recoverable_bytes_exact: number; recoverable_bytes_visual: number;
+}
+
+export type ExportLayout = "category" | "date" | "person" | "original" | "custom";
+export interface ExportRequest {
+  dest_root: string; layout: ExportLayout; template?: string | null; filter: ImageQuery;
+  include_uncertain_duplicates: boolean; dry_run: boolean;
+}
+export interface ExportItem {
+  id: number; content_id: number; file_id: number; src_path: string; dest_path: string; size: number;
+  status: string; note: string | null; error: string | null;
+}
+export interface Export {
+  id: number; job_id: number | null; dest_root: string; layout: string; template: string | null; dry_run: boolean; state: string;
+  manifest_path: string | null; files_planned: number; files_copied: number; files_verified: number; bytes_planned: number;
+  conflicts: number; errors: number; dest_free_bytes: number | null; created_at: string; finished_at: string | null;
+  tree_preview: { path: string; count: number; bytes: number }[];
+}
+export interface QuarantinePlan { generated_at: string; groups: number; files: number; bytes: number; manifest_path: string }
+
+export interface Category { id: number; name: string; kind: string; prompts: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number }
+export interface CategoryIn { name: string; prompts: string[]; threshold: number; color?: string | null }
+export interface CategoryPatch { name?: string; prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean }
+export interface BulkCategoryRequest { content_ids: number[]; category_id: number; action: "add" | "remove" | "confirm" | "reject" }
+export interface AiStatus {
+  device: string; model: string; model_loaded: boolean; embedded: number; pending: number; faces_detected: number;
+  face_clusters: number; fp16: boolean; batch_size: number;
+}
+export interface FaceCluster { id: number; name: string | null; face_count: number; image_count: number; cover_face_id: number | null; cover_url: string | null }
+export interface Face { id: number; content_id: number; bbox: number[]; score: number; cluster_id: number | null; crop_url: string }
+export interface ActivityEntry { id: number; ts: string; level: string; component: string; message: string; data?: Record<string, unknown> | null }
+
+/** Settings.to_public_dict() — free-form key/value map. */
+export type SettingsMap = Record<string, unknown>;
+
+export interface PickFoldersRequest { multiple?: boolean; initial?: string | null }
+export interface PickFoldersResponse { paths: string[]; cancelled: boolean }
+export interface SourceBatchRequest { paths: string[]; confirm_drive?: boolean }
+export interface SourceBatchResponse {
+  added: Source[]; rejected: { path: string; reason: string }[]; absorbed: { child_id: number; into_id: number }[];
+}

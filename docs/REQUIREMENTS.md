@@ -44,6 +44,24 @@ no paid AI APIs; all analysis local).
 - R-A7 Incremental, resumable scans (size+mtime change detection, persisted checkpoints).
 - R-A8 Progress, speed, errors and ETA tracking; pause/resume/cancel.
 - R-A9 Results persist across restarts.
+- R-A10 **Folder-based scanning is the primary workflow.** Users add source *folders* via a
+        native Windows folder picker (multi-select) or typed path, from internal, external
+        and network drives. Whole-drive sources are optional and require explicit
+        confirmation; nothing outside explicitly selected sources is ever scanned.
+- R-A11 Each source folder is scanned recursively by default and can be individually
+        enabled, disabled, removed (from the index only) or rescanned.
+- R-A12 Overlapping sources never cause duplicate indexing: adding a folder inside an
+        existing source is rejected as "already covered"; adding a parent of existing
+        sources absorbs them (their files are re-parented, not re-hashed).
+- R-A13 Users can exclude specific nested folders within a source (folder overrides).
+- R-A14 Preserve per source: folder name/label, drive letter, volume label/serial, drive
+        type (fixed/removable/network; SSD/HDD where detectable) and each file's original
+        relative path.
+- R-A15 Adding sources later never reprocesses unchanged images: unchanged files are
+        skipped by size+mtime; byte-identical content already analyzed is reused by BLAKE3.
+- R-A16 Configured sources persist between sessions. Duplicates are detected globally
+        across all sources regardless of drive.
+- R-A17 System/application asset filtering (R-B) still applies inside selected folders.
 
 ### R-B User-origin filtering
 - R-B1 Score user-origin from path, directory structure, metadata, naming patterns,

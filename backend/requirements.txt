@@ -1,0 +1,17 @@
+# torch/torchvision deliberately omitted: reuse the verified CUDA 12.8 build in .venv.
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+python-multipart>=0.0.9
+blake3>=1.0
+pillow>=11
+pillow-heif>=0.18
+rawpy>=0.22
+opencv-python-headless>=4.10
+numpy>=1.26
+pdqhash>=0.2.5
+faiss-cpu>=1.8
+psutil>=5.9
+nvidia-ml-py>=12
+pytest>=8
+httpx>=0.27

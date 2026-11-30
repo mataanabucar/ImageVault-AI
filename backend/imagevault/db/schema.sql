@@ -14,6 +14,8 @@ CREATE TABLE IF NOT EXISTS sources (
   label         TEXT,
   kind          TEXT NOT NULL DEFAULT 'folder',-- 'drive' | 'folder'
   volume_serial TEXT,                          -- detect remapped / disconnected volumes
+  drive_letter  TEXT,                          -- e.g. 'D:' (R-A14)
+  volume_label  TEXT,
   drive_type    TEXT NOT NULL DEFAULT 'unknown', -- 'ssd'|'hdd'|'removable'|'network'|'unknown'
   enabled       INTEGER NOT NULL DEFAULT 1,
   status        TEXT NOT NULL DEFAULT 'idle',  -- 'idle'|'scanning'|'offline'|'error'

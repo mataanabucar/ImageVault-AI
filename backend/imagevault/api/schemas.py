@@ -99,6 +99,20 @@ class Source(BaseModel):
     last_scan_at: Optional[str]
     file_count: int
     total_bytes: int
+    drive_letter: Optional[str] = None
+    volume_label: Optional[str] = None
+    volume_serial: Optional[str] = None
+
+
+class SourceBatchIn(BaseModel):
+    paths: list[str]
+    confirm_drive: bool = False
+
+
+class SourceBatchOut(BaseModel):
+    added: list["Source"]
+    rejected: list[dict[str, str]]
+    absorbed: list[dict[str, int]]
 
 
 class FsEntry(BaseModel):

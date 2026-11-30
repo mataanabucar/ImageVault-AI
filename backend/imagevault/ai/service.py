@@ -1,0 +1,322 @@
+"""Local AI analysis (lead-owned): SigLIP 2 embeddings + zero-shot categories, semantic and
+reference-image search, torchvision person counting, YuNet/SFace faces.
+
+Inputs are the SSD thumbnails (contents.thumb_path), so AI never re-reads source drives.
+Scores: category scores are SigLIP sigmoid outputs (uncalibrated); search scores are raw
+cosine similarity. Neither is presented as a probability (R-E4, R-F4).
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+from PIL import Image
+
+from ..config import get_settings
+from ..db.database import transaction, utcnow
+from .models import manager
+
+SIGLIP_ID = "google/siglip2-base-patch16-224"
+_index_lock = threading.Lock()
+_index_cache: dict[str, Any] = {"model": None, "count": -1, "ids": None, "mat": None, "faiss": None}
+
+
+# ------------------------------------------------------------------ SigLIP
+def _load_siglip(device: str, fp16: bool):
+    import torch
+    from transformers import AutoModel, AutoProcessor
+    dtype = torch.float16 if (fp16 and device == "cuda") else torch.float32
+    model = AutoModel.from_pretrained(SIGLIP_ID, torch_dtype=dtype).to(device).eval()
+    proc = AutoProcessor.from_pretrained(SIGLIP_ID)
+    return {"model": model, "proc": proc, "device": device, "dtype": dtype}
+
+
+def siglip():
+    return manager().get("siglip2", _load_siglip, large=True)
+
+
+def _norm(x: np.ndarray) -> np.ndarray:
+    return x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-8)
+
+
+def _as_np(t) -> np.ndarray:
+    # transformers >=4.5x may return a ModelOutput; take pooled embeddings
+    if hasattr(t, "pooler_output") and t.pooler_output is not None:
+        t = t.pooler_output
+    return t.float().cpu().numpy()
+
+
+def embed_images(images: list[Image.Image]) -> np.ndarray:
+    import torch
+    s = siglip()
+
+    def run(batch: list[Image.Image]) -> list[np.ndarray]:
+        inp = s["proc"](images=[im.convert("RGB") for im in batch], return_tensors="pt")
+        inp = {k: v.to(s["device"]) for k, v in inp.items()}
+        if "pixel_values" in inp:
+            inp["pixel_values"] = inp["pixel_values"].to(s["dtype"])
+        with torch.inference_mode():
+            f = s["model"].get_image_features(**inp)
+        return list(_norm(_as_np(f)))
+
+    return np.stack(manager().run_batched(images, run)) if images else np.zeros((0, 768), np.float32)
+
+
+def embed_texts(texts: list[str]) -> np.ndarray:
+    import torch
+    s = siglip()
+    inp = s["proc"](text=[t.lower() for t in texts], padding="max_length", max_length=64,
+                    truncation=True, return_tensors="pt")
+    inp = {k: v.to(s["device"]) for k, v in inp.items()}
+    with torch.inference_mode():
+        f = s["model"].get_text_features(**inp)
+    return _norm(_as_np(f))
+
+
+def _logit_params() -> tuple[float, float]:
+    m = siglip()["model"]
+    return float(m.logit_scale.exp().item()), float(m.logit_bias.item())
+
+
+# --------------------------------------------------------------- caches
+def _cache_get(conn: sqlite3.Connection, key: str):
+    r = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+    return json.loads(r[0]) if r else None
+
+
+def _cache_put(conn: sqlite3.Connection, key: str, val) -> None:
+    conn.execute("INSERT INTO settings(key, value_json) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                 (key, json.dumps(val)))
+
+
+def _vec_to_b64(v: np.ndarray) -> str:
+    return base64.b64encode(v.astype(np.float16).tobytes()).decode()
+
+
+def _b64_to_vec(s: str) -> np.ndarray:
+    return np.frombuffer(base64.b64decode(s), dtype=np.float16).astype(np.float32)
+
+
+def category_text_matrix(conn: sqlite3.Connection, *, need_model: bool = True) -> tuple[list[dict], np.ndarray | None]:
+    """Per enabled prompted category: mean-normalized prompt embedding (cached by prompt hash)."""
+    cats = [dict(r) for r in conn.execute(
+        "SELECT id, name, prompts_json, threshold FROM categories WHERE enabled=1 AND kind!='system'")]
+    rows, vecs = [], []
+    for c in cats:
+        prompts = json.loads(c["prompts_json"] or "[]")
+        if not prompts:
+            continue
+        key = f"textemb:{SIGLIP_ID}:{hashlib.sha1(json.dumps(prompts).encode()).hexdigest()}"
+        cached = _cache_get(conn, key)
+        if cached is None:
+            if not need_model:
+                continue
+            e = embed_texts(prompts)  # (P, D)
+            cached = [_vec_to_b64(x) for x in e]
+            _cache_put(conn, key, cached)
+        c["prompt_vecs"] = np.stack([_b64_to_vec(x) for x in cached])
+        rows.append(c)
+        vecs.append(c["prompt_vecs"])
+    return rows, (vecs if vecs else None)
+
+
+def _score_categories(emb: np.ndarray, cats: list[dict], scale: float, bias: float) -> np.ndarray:
+    """(N, C) sigmoid scores, max over each category's prompts."""
+    out = np.zeros((emb.shape[0], len(cats)), np.float32)
+    for j, c in enumerate(cats):
+        logits = emb @ c["prompt_vecs"].T * scale + bias
+        out[:, j] = (1 / (1 + np.exp(-logits))).max(axis=1)
+    return out
+
+
+def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: list[dict], now: str) -> None:
+    review_id = conn.execute("SELECT id FROM categories WHERE name='Needs review'").fetchone()
+    uncat_id = conn.execute("SELECT id FROM categories WHERE name='Uncategorized'").fetchone()
+    for i, cid in enumerate(content_ids):
+        # keep user decisions; replace previous automatic AI rows
+        conn.execute("DELETE FROM content_categories WHERE content_id=? AND source='ai' AND state='auto'", (cid,))
+        assigned, near = 0, False
+        for j, c in enumerate(cats):
+            sc = float(scores[i, j])
+            if sc >= c["threshold"]:
+                assigned += 1
+                conn.execute(
+                    "INSERT INTO content_categories(content_id, category_id, score, source, state, updated_at) "
+                    "VALUES (?,?,?,'ai','auto',?) ON CONFLICT(content_id, category_id) DO UPDATE SET score=excluded.score",
+                    (cid, c["id"], sc, now))
+            elif sc >= c["threshold"] * 0.7:
+                near = True
+        extra = (review_id if (near and assigned == 0) else uncat_id if assigned == 0 else None)
+        if extra:
+            conn.execute("INSERT OR IGNORE INTO content_categories(content_id, category_id, score, source, state, updated_at) "
+                         "VALUES (?,?,NULL,'ai','auto',?)", (cid, extra[0], now))
+
+
+def rethreshold_category(conn: sqlite3.Connection, category_id: int) -> int:
+    """Re-apply one category's threshold from stored embeddings (no model needed if cached)."""
+    cats, _ = category_text_matrix(conn, need_model=False)
+    cats = [c for c in cats if c["id"] == category_id]
+    params = _cache_get(conn, f"logit:{SIGLIP_ID}")
+    if not cats or not params:
+        return 0
+    c = cats[0]
+    n = 0
+    now = utcnow()
+    with transaction(conn):
+        conn.execute("DELETE FROM content_categories WHERE category_id=? AND source='ai' AND state='auto'", (category_id,))
+        for ids, mat in iter_embeddings(conn, chunk=4096):
+            sc = _score_categories(mat, [c], *params)[:, 0]
+            for cid, s in zip(ids, sc):
+                if s >= c["threshold"]:
+                    n += 1
+                    conn.execute("INSERT INTO content_categories(content_id, category_id, score, source, state, updated_at) "
+                                 "VALUES (?,?,?,'ai','auto',?) ON CONFLICT(content_id, category_id) DO NOTHING",
+                                 (int(cid), category_id, float(s), now))
+    return n
+
+
+def iter_embeddings(conn: sqlite3.Connection, chunk: int = 4096) -> Iterable[tuple[np.ndarray, np.ndarray]]:
+    last = -1
+    while True:
+        rows = conn.execute("SELECT content_id, vector FROM embeddings WHERE model=? AND content_id>? "
+                            "ORDER BY content_id LIMIT ?", (SIGLIP_ID, last, chunk)).fetchall()
+        if not rows:
+            return
+        ids = np.array([r[0] for r in rows], np.int64)
+        mat = np.stack([np.frombuffer(r[1], np.float16) for r in rows]).astype(np.float32)
+        last = int(ids[-1])
+        yield ids, mat
+
+
+# --------------------------------------------------------------- search
+def _index(conn: sqlite3.Connection):
+    count = conn.execute("SELECT COUNT(*) FROM embeddings WHERE model=?", (SIGLIP_ID,)).fetchone()[0]
+    with _index_lock:
+        if _index_cache["count"] != count:
+            ids, mats = [], []
+            for i, m in iter_embeddings(conn):
+                ids.append(i); mats.append(m.astype(np.float16))
+            _index_cache.update(count=count,
+                                ids=np.concatenate(ids) if ids else np.zeros(0, np.int64),
+                                mat=np.concatenate(mats) if mats else np.zeros((0, 768), np.float16))
+        return _index_cache["ids"], _index_cache["mat"]
+
+
+def search_vector(conn: sqlite3.Connection, q: np.ndarray, limit: int = 200,
+                  allowed: set[int] | None = None) -> list[tuple[int, float]]:
+    ids, mat = _index(conn)
+    if len(ids) == 0:
+        return []
+    sims = np.zeros(len(ids), np.float32)
+    step = 65536  # bounded memory
+    for s in range(0, len(ids), step):
+        sims[s:s + step] = mat[s:s + step].astype(np.float32) @ q.astype(np.float32)
+    order = np.argsort(-sims)
+    out = []
+    for k in order:
+        cid = int(ids[k])
+        if allowed is not None and cid not in allowed:
+            continue
+        out.append((cid, float(sims[k])))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def search_text(conn, query: str, limit: int = 200, allowed: set[int] | None = None):
+    return search_vector(conn, embed_texts([query])[0], limit, allowed)
+
+
+def search_image(conn, img: Image.Image, limit: int = 200, allowed: set[int] | None = None):
+    return search_vector(conn, embed_images([img])[0], limit, allowed)
+
+
+def search_similar_content(conn, content_id: int, limit: int = 200, allowed: set[int] | None = None):
+    r = conn.execute("SELECT vector FROM embeddings WHERE content_id=? AND model=?", (content_id, SIGLIP_ID)).fetchone()
+    if not r:
+        return []
+    return search_vector(conn, np.frombuffer(r[0], np.float16).astype(np.float32), limit, allowed)
+
+
+# --------------------------------------------------------------- people / faces
+_PERSON_WEIGHTS = "FasterRCNN_MobileNet_V3_Large_FPN_Weights"
+
+
+def _load_detector(device: str, fp16: bool):
+    import torch
+    from torchvision.models import detection
+    os_home = get_settings().models_dir / "torch"
+    torch.hub.set_dir(str(os_home))
+    w = getattr(detection, _PERSON_WEIGHTS).DEFAULT
+    m = detection.fasterrcnn_mobilenet_v3_large_fpn(weights=w, box_score_thresh=0.5).to(device).eval()
+    return {"model": m, "device": device}
+
+
+def count_people(images: list[Image.Image], min_score: float = 0.6) -> list[tuple[int, list[tuple[float, list[float]]]]]:
+    import torch
+    import torchvision.transforms.functional as TF
+    d = manager().get("person_detector", _load_detector)
+
+    def run(batch):
+        ts = [TF.to_tensor(im.convert("RGB")).to(d["device"]) for im in batch]
+        with torch.inference_mode():
+            outs = d["model"](ts)
+        res = []
+        for im, o in zip(batch, outs):
+            keep = [(float(s), [float(v) for v in b]) for b, l, s in zip(o["boxes"], o["labels"], o["scores"])
+                    if int(l) == 1 and float(s) >= min_score]
+            W, H = im.size
+            res.append((len(keep), [(s, [b[0] / W, b[1] / H, b[2] / W, b[3] / H]) for s, b in keep]))
+        return res
+
+    return manager().run_batched(images, run)
+
+
+def _thumb(conn_settings_dir: Path, thumb_path: str | None) -> Image.Image | None:
+    if not thumb_path:
+        return None
+    p = conn_settings_dir / thumb_path
+    try:
+        with Image.open(p) as im:
+            im.load()
+            return im.convert("RGB")
+    except Exception:
+        return None
+
+
+def analyze_batch(conn: sqlite3.Connection, rows: list[sqlite3.Row], *, do_people: bool = True) -> int:
+    """Embed + categorize + count people for a batch of content rows (id, thumb_path)."""
+    st = get_settings()
+    ids, imgs, failed = [], [], []
+    for r in rows:
+        im = _thumb(st.data_dir, r["thumb_path"])
+        (imgs.append(im), ids.append(r["id"])) if im is not None else failed.append(r["id"])
+    now = utcnow()
+    if imgs:
+        emb = embed_images(imgs)
+        cats, _ = category_text_matrix(conn)
+        scale, bias = _logit_params()
+        _cache_put(conn, f"logit:{SIGLIP_ID}", [scale, bias])
+        scores = _score_categories(emb, cats, scale, bias)
+        people = count_people(imgs) if do_people else [(None, [])] * len(imgs)
+        with transaction(conn):
+            for cid, v, (pc, boxes) in zip(ids, emb, people):
+                conn.execute("INSERT INTO embeddings(content_id, model, dim, vector, created_at) VALUES (?,?,?,?,?) "
+                             "ON CONFLICT(content_id, model) DO UPDATE SET vector=excluded.vector, created_at=excluded.created_at",
+                             (cid, SIGLIP_ID, int(v.shape[0]), v.astype(np.float16).tobytes(), now))
+                conn.execute("DELETE FROM detections WHERE content_id=? AND label='person'", (cid,))
+                for s, b in boxes:
+                    conn.execute("INSERT INTO detections(content_id, label, score, bbox_json) VALUES (?,?,?,?)",
+                                 (cid, "person", s, json.dumps(b)))
+                conn.execute("UPDATE contents SET ai_status='done', ai_model=?, people_count=COALESCE(?, people_count) WHERE id=?",
+                             (SIGLIP_ID, pc, cid))
+            _write_categories(conn, ids, scores, cats, now)
+    if failed:
+        conn.executemany("UPDATE contents SET ai_status='skipped' WHERE id=?", [(i,) for i in failed])
+    return len(ids)
