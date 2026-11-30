@@ -137,7 +137,7 @@ export default function Consolidation() {
           {showFilter && <div style={{ maxHeight: 320, overflow: "auto", border: "1px solid var(--line)" }}><FilterPanel q={filter} onChange={setFilter} hideSort /></div>}
           <div className="row">
             <button className="btn primary" disabled={!dest.trim() || mk.isPending} onClick={() => mk.mutate()}>{mk.isPending ? "Planning..." : "Create plan"}</button>
-            <span className="faint">Creating a plan copies nothing. Duplicates marked redundant in confirmed groups are skipped; uncertain ones are kept when enabled.</span>
+            <span className="faint">Creating a plan copies nothing. Byte-identical copies are exported once. Visual duplicates are skipped only in groups you reviewed (Accept/Keep selected) in Duplicates; unreviewed groups export every member.</span>
           </div>
         </div>
       </div>

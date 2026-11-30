@@ -137,7 +137,7 @@ def _recheck_omissions(conn, ctx, export, root):
         for row in selection_rows(conn):
             ctx.check()
             suppressed = row["exact_omit"] or row["visual_omit"]
-            changed = not check_indexed_file(row)
+            changed = not check_indexed_file(row, full_hash=bool(suppressed))
             if changed or not suppressed:
                 with transaction(conn):
                     dest = _plan_item(conn, req, export["id"], root, row, occupied, changed=changed)
@@ -168,7 +168,8 @@ def _promote_omissions(conn, ctx, export_id, occupied):
         for row in rows:
             ctx.check()
             changed = (row["path"] != row["src_path"] or row["current_content"] != row["content_id"]
-                       or row["file_status"] in {"missing", "error"} or not check_indexed_file(row))
+                       or row["file_status"] in {"missing", "error"}
+                       or not check_indexed_file(row, full_hash=True))  # omitted copy: verify bytes (C3)
             checked.append((row, changed))
         with transaction(conn):
             for row, changed in checked:
@@ -601,7 +602,7 @@ def plan_quarantine(conn, settings) -> QuarantinePlan:
         for row in selection_rows(conn):
             if not (row["visual_omit"] or row["exact_omit"]):
                 continue
-            if not check_indexed_file(row):
+            if not check_indexed_file(row, full_hash=True):
                 continue
             if row["visual_omit"]:
                 group = conn.execute("""

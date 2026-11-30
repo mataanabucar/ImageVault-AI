@@ -131,7 +131,9 @@ def _read_file(item, ext, root, identity, roots, blocked, settings, ctx, claim, 
                 if forbidden(path, roots) or blocked.intersection(chain.values()):
                     raise UnsafePath("File is inside a forbidden scan root")
                 with pin_file(path):
-                    return _read_once(path, expected, ext, settings, ctx, claim, deadline)
+                    # The retry window bounds waiting between FAILED attempts only; a read that is
+                    # making progress (large RAW on a slow HDD/NAS) must never be aborted (S-14).
+                    return _read_once(path, expected, ext, settings, ctx, claim, None)
         except OSError as exc:
             online = observe_error(exc)
             remaining = deadline - time.monotonic()
@@ -146,7 +148,7 @@ def _read_file(item, ext, root, identity, roots, blocked, settings, ctx, claim, 
 
 def _read_once(path, expected, ext, settings, ctx, claim, deadline):
     def check_deadline():
-        if time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= deadline:
             raise OSError("Read deadline reached")
 
     check_deadline()
@@ -422,7 +424,8 @@ def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode):
     ctx.progress(stage="scan", message=root)
     pruned = []
     skipped = []
-    incomplete = Event()
+    incomplete = Event()  # coverage gap: skip missing-file reconciliation, keep walking
+    stop = Event()        # source offline/changed: stop walking this source
 
     def source_state():
         state = _source_state(root)
@@ -436,6 +439,8 @@ def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode):
 
     def observe_error(exc):
         online = not _disconnected(exc) and source_state() == "idle"
+        if not online:
+            stop.set()
         if not online or isinstance(exc, FileNotFoundError):
             incomplete.set()
         return online
@@ -494,15 +499,18 @@ def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode):
                 batch.append(item)
                 if len(batch) >= min(_BATCH_LIMIT, workers * 2):
                     if source_state() != "idle":
+                        stop.set()
+                    if stop.is_set():
                         incomplete.set()
                         break
                     _scan_batch(conn, lookup, pool, batch, source_id, root, identity,
                                 engine, settings, ctx, mode, observe_error)
                     batch.clear()
-                    if incomplete.is_set() or source_state() != "idle":
+                    if stop.is_set() or source_state() != "idle":
+                        stop.set()
                         incomplete.set()
                         break
-            if batch and not incomplete.is_set():
+            if batch and not stop.is_set():
                 if source_state() == "idle":
                     _scan_batch(conn, lookup, pool, batch, source_id, root, identity,
                                 engine, settings, ctx, mode, observe_error)
@@ -513,7 +521,7 @@ def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode):
     ctx.check()
     if incomplete.is_set() or state != "idle":
         ctx.error(root, "discovery", "Incomplete scan coverage. Missing-file reconciliation skipped.")
-        return state if state != "idle" else "error"
+        return state
     with transaction(conn):
         conn.execute(
             """UPDATE files AS f SET excluded=1,

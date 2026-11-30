@@ -30,3 +30,48 @@ Verdict: no source deletion path; real-folder rollout HELD pending fixes below.
 - **Read retries lack a hard ceiling.** Preferences can set a very large retry count, so an unreadable file on a mounted drive can stall a scan. Cap attempts and total retry time. [api/routes/system.py:125](backend/imagevault/api/routes/system.py:125) · [scanner/pipeline.py:115](backend/imagevault/scanner/pipeline.py:115)
 - **CORS does not authorize export execution.** The launcher binds to loopback, but the execute endpoint accepts a bodyless confirmation request from any client that reaches it. A non-loopback launch exposes the same endpoint. Require a per-session token for mutations and enforce loopback access. [scripts/start.ps1:14](scripts/start.ps1:14) · [api/app.py:40](backend/imagevault/api/app.py:40) · [api/routes/exports.py:100](backend/imagevault/api/routes/exports.py:100)
 
+
+## Fixes after audit #1
+- Codex WS-A/WS-B fixed all 15 findings (commit 0ba2abb).
+- Lead integration fixes: canonical long-form data dir and export root (8.3 names broke handle checks); one shared same-origin rule (loopback Host literal only).
+
+## Safety recheck #2 (Codex, high effort, read-only, diff ca88c9d..0ba2abb) — verdict NO-GO
+Resolved: H2 scan escape, H3 queued-scan target change, H4 reconnect marks missing, H5 uncertain members suppressed,
+H6 interrupted exports, M1 exact-group dismissal, M2 RAW/JPEG pairing.
+Then fixed by the lead (Claude), each with a regression test:
+- NEW-H: one unreadable folder stopped the whole walk → coverage gap now only skips missing-file reconciliation (`scanner/pipeline.py`); test `test_unreadable_subfolder_does_not_stop_walk`.
+- NEW-H: retry deadline aborted successful slow reads → the deadline now limits only waits between failed attempts.
+- C3: omitted "byte-identical" copies are fully re-hashed (BLAKE3) at plan, execute and quarantine; test `test_same_size_edit_with_preserved_mtime_is_not_omitted`.
+- C4: export omits non-identical images only from groups the user reviewed (R-C5); test `test_unreviewed_confirmed_groups_omit_nothing`.
+**Residual (adversarial / out of scope, NOT independently re-verified by Codex):**
+- C1: a single-link manifest replacement inside the app data dir.
+- C2: a junction swap during staging creation (Windows pins use attribute-only access).
+- H-recovery: a substituted journal deleting a staging-shaped file.
+- H1: a narrower UNC share rooted inside an export root.
+- POSIX publication race (not applicable on Windows).
+- M4: an OS-blocking read.
+- M5: the job-resume route has only the middleware checks.
+- M3: dry-run previews persist as records.
+
+Threat model for all of these: each needs a malicious local process racing the app or write access to the app data folder.
+
+## Results (commit after recheck fixes)
+| Suite | Result |
+|---|---|
+| Backend pytest (scanner, sources, dedup, export, safety regressions, AI incl. real CUDA inference) | **71 passed** |
+| E2E API validation on synthetic library (`tools/validate_e2e.py`) | **49/49** (folder overlap reject/absorb, drive-root confirm, nested exclusion, 5 system dirs pruned, AppData user image kept, corrupt + wrong-extension handled, exact + 8 visual dups grouped, 3 variants preserved, burst + RAW/JPEG not merged, true original recommended, CUDA categorization, semantic search, dry run writes nothing, dest-inside-source rejected, review-first export, 9/9 copies BLAKE3-verified, pre-existing dest file untouched → `original-1.jpg`, all 32 source files byte+mtime identical) |
+| Playwright UI smoke (`frontend/e2e/ui-smoke.mjs`) | **11/11**, no page errors / 5xx |
+| Playwright consolidation flow (`frontend/e2e/ui-export.mjs`) | **PASS** (confirmation gate, 9 copied, 9 verified) |
+| Native folder picker | Real dialog opened via API, auto-cancelled → `{"paths":[],"cancelled":true}` |
+| Synthetic duplicate accuracy (WS-B) | 100% precision / 100% recall (36 pairs) |
+
+## Benchmark — 1,500 synthetic 1600×1200 JPEGs (364 MB, SSD), RTX 4060 Ti
+| Stage | Time | Rate | Peak CPU | Peak app RAM | Peak GPU / VRAM (system) |
+|---|---|---|---|---|---|
+| Full scan: hash + decode + thumbnail + visual hashes + quality + dedup | 156 s | 9.6 img/s | 40 % | 276 MB | 86 % / 4.6 GB |
+| Incremental rescan (unchanged) | 1.0 s | 1,455 files/s | 3 % | 231 MB | — |
+| AI: SigLIP 2 FP16 + person detection, 1,345 unique (incl. ~20 s model load) | 78 s | 17.3 img/s | 24 % | 3.0 GB | 100 % / 7.6 GB |
+
+Results: 155 exact duplicates and 134 visual groups (86 confirmed, 48 uncertain).
+
+VRAM is system-wide (other apps use about 1.5 GB). Pure SigLIP embedding measured about 198 img/s, so the person detector dominates AI time. Scan throughput is CPU/decode-bound (quality metrics and visual hashes on full-resolution pixels).

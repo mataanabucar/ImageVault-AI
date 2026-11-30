@@ -30,9 +30,17 @@ def _snapshot(root):
     return info
 
 
+
+def _accept_confirmed(conn):
+    """Simulate the user clicking 'Accept recommendation' on every confirmed visual group."""
+    conn.execute("UPDATE dup_groups SET status='reviewed', reviewed_at='2026-01-01T00:00:00+00:00' "
+                 "WHERE kind='visual' AND status='confirmed'")
+
+
 def test_export_verified_collision_and_category_layout(library, tmp_path):
     conn, settings, source, expected, ids = library
     run_dedup(conn, NullJobContext(), settings)
+    _accept_confirmed(conn)
     before = _snapshot(source)
     original = ids[expected["recommended_original"]]
     for name, score in [("Travel", .9), ("Nature", .7)]:
@@ -78,6 +86,7 @@ def test_export_verified_collision_and_category_layout(library, tmp_path):
 def test_dry_run_safety_and_quarantine(library, tmp_path):
     conn, settings, source, expected, ids = library
     run_dedup(conn, NullJobContext(), settings)
+    _accept_confirmed(conn)
     before = _snapshot(source)
     dest = tmp_path / "never-created"
     req = ExportRequest(dest_root=str(dest), layout="custom", template="{year}/{month:02}/{category}/{name}")
@@ -455,3 +464,37 @@ def test_export_recovers_after_crash(library, tmp_path, monkeypatch, after_publi
     assert list(dest.parent.glob("*.jpg")) == [dest]
     assert list(dest.parent.glob(".ivpart-*")) == [unrelated]
     assert unrelated.read_bytes() == b"the owner's file"
+
+
+def test_unreviewed_confirmed_groups_omit_nothing(library, tmp_path):
+    """R-C5/S-11: automatic 'confirmed' status alone never omits a non-identical image."""
+    conn, settings, source, expected, ids = library
+    run_dedup(conn, NullJobContext(), settings)
+    assert conn.execute("SELECT COUNT(*) FROM dup_groups WHERE kind='visual' AND status='confirmed'").fetchone()[0] >= 1
+    dest = tmp_path / "unreviewed"
+    key = plan_export(conn, ExportRequest(dest_root=str(dest), dry_run=False), settings)
+    execute_export(conn, key, NullJobContext(), settings)
+    exported = {r[0] for r in conn.execute(
+        "SELECT content_id FROM export_items WHERE export_id=? AND status='verified'", (key,))}
+    assert {ids[p] for p in expected["duplicates"]} <= exported
+    payload = json.loads(Path(plan_quarantine(conn, settings).manifest_path).read_text(encoding="utf-8"))
+    visual = {ids[p] for p in expected["duplicates"]}
+    assert not any(row.get("content_id") in visual for row in payload["files"])
+
+
+def test_same_size_edit_with_preserved_mtime_is_not_omitted(library, tmp_path):
+    """C3: an omitted 'byte-identical' copy is re-hashed; a same-size edit keeps its mtime yet is exported."""
+    conn, settings, source, expected, ids = library
+    run_dedup(conn, NullJobContext(), settings)
+    copy = source / expected["exact_groups"][0][1]
+    st = copy.stat()
+    data = bytearray(copy.read_bytes())
+    data[-3] ^= 0xFF  # same size, different bytes
+    copy.write_bytes(bytes(data))
+    os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))  # test fixture edit only (synthetic tmp file)
+    dest = tmp_path / "edited"
+    key = plan_export(conn, ExportRequest(dest_root=str(dest), dry_run=False), settings)
+    execute_export(conn, key, NullJobContext(), settings)
+    srcs = {Path(r[0]) for r in conn.execute(
+        "SELECT src_path FROM export_items WHERE export_id=? AND status='verified'", (key,))}
+    assert copy in srcs

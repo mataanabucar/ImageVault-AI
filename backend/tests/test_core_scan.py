@@ -432,3 +432,27 @@ def test_16bit_png_and_raw_magic():
     assert sniff_format(b"II*\x00" + bytes(16), ".png") == "tiff"
     assert sniff_format(b"FUJIFILMCCD-RAW") == "raw"
     assert sniff_format(bytes.fromhex("00000018") + b"ftypmif1\x00\x00\x00\x00avifmif1") == "avif"
+
+
+
+def test_unreadable_subfolder_does_not_stop_walk(library, monkeypatch):
+    """Regression: a permission error on one folder is a coverage gap (reconciliation skipped),
+    not a reason to stop indexing the remaining readable folders."""
+    import imagevault.scanner.discovery as discovery
+    settings, source = library
+    # 'a_locked' sorts first so later folders would be lost if the walk stopped
+    _png(source / "a_locked" / "secret.png", "black")
+    later = [_png(source / f"z_folder{i}" / f"IMG_{i}.png", c) for i, c in enumerate(("red", "blue", "green"))]
+    real_scandir = discovery.os.scandir
+
+    def flaky(path):
+        if str(path).endswith("a_locked"):
+            raise PermissionError(13, "Access is denied", str(path))
+        return real_scandir(path)
+    monkeypatch.setattr(discovery.os, "scandir", flaky)
+    _scan(settings, 1)
+    with closing(connect(settings.db_path)) as conn:
+        indexed = {r[0] for r in conn.execute("SELECT path FROM files")}
+        status = conn.execute("SELECT status FROM sources").fetchone()[0]
+    assert {str(p) for p in later} <= indexed
+    assert status != "error"

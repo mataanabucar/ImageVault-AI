@@ -178,6 +178,14 @@ def main():
     check("dry-run wrote nothing to destination", snapshot(DEST) == dest_before)
     s, bad = call("POST", "/exports/plan", {"dest_root": os.path.join(LIB, "Exports"), "layout": "date", "dry_run": True})
     check("destination inside source rejected", s >= 400, str(bad)[:100])
+    # Review-first policy (R-C5): before review, visual duplicates are all kept in the plan.
+    dup_names = {os.path.basename(p).lower() for p in exp["duplicates"]}
+    _, pre_items = call("GET", f"/exports/{plan['id']}/items?limit=1000")
+    planned_pre = {os.path.basename(i["src_path"]).lower() for i in pre_items["items"] if i["status"] == "planned"}
+    check("unreviewed visual duplicates kept in plan", dup_names <= planned_pre, f"{len(dup_names & planned_pre)}/{len(dup_names)}")
+    if grp:
+        s_acc, _ = call("POST", f"/duplicates/groups/{grp['id']}/decision", {"action": "accept"})
+        check("accept recommendation (user review)", s_acc == 200)
     _, plan2 = call("POST", "/exports/plan", {"dest_root": DEST, "layout": "custom", "template": "{name}", "dry_run": False})
     s_ex, ej = call("POST", f"/exports/{plan2['id']}/execute")
     check("export execute accepted (session cookie)", s_ex == 200, str(ej)[:100])
@@ -199,7 +207,7 @@ def main():
     check("collision-safe name chosen for original", orig_item and os.path.basename(orig_item["dest_path"]).lower() != "original.jpg",
           os.path.basename(orig_item["dest_path"]) if orig_item else "original not exported")
     exported_names = {os.path.basename(i["dest_path"]).lower() for i in items["items"]}
-    check("one copy per confirmed duplicate group", sum(1 for n in exported_names if n.startswith("recompressed")) == 0, "")
+    check("after review: one copy per duplicate group", not (dup_names & exported_names), f"exported {len(exported_names)} files")
 
     # --- sources untouched (S-1, S-4, S-5)
     after = snapshot(LIB)

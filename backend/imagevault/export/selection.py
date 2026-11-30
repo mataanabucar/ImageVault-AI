@@ -7,7 +7,7 @@ import os
 import stat
 from pathlib import Path
 
-from ..dedup.relations import LOCAL_VERIFICATION_VERSION
+from blake3 import blake3
 from ..safety import SafetyError, file_final_path, is_within, open_source_readonly
 
 from ..quality.recommend import file_preference
@@ -109,8 +109,9 @@ def matching_files(conn, query):
 def group_policy(group, members):
     """Return kept and suppressible member IDs, relative to candidate availability."""
     all_ids = {row["content_id"] for row in members}
-    if (group["status"] != "reviewed"
-            and (group["status"] != "confirmed" or group["algo_version"] != LOCAL_VERIFICATION_VERSION)):
+    # R-C5/S-11: non-byte-identical images are omitted from export only after the user has
+    # reviewed the group (accept/override). Automatic 'confirmed' status alone never omits.
+    if group["status"] != "reviewed":
         return all_ids, set()
     explicit = json.loads(group["user_keep_json"]) if group["user_keep_json"] else None
     if explicit is not None:
@@ -159,13 +160,21 @@ def selection_rows(conn):
     """)
 
 
-def check_indexed_file(row):
+def check_indexed_file(row, full_hash=False):
+    """True if the file still matches the index. With full_hash=True (used before OMITTING a
+    copy or listing it for quarantine) the whole file is re-hashed and compared to the indexed
+    BLAKE3, so a same-size edit with a preserved mtime is never treated as a redundant copy."""
     try:
         with open_source_readonly(row["path"]) as handle:
             info = os.fstat(handle.fileno())
             if (stat.S_ISREG(info.st_mode) and info.st_size == row["size"] and info.st_mtime_ns == row["mtime_ns"]
                     and file_final_path(handle) == Path(row["path"])
                     and is_within(row["path"], Path(row["source_root"]).absolute())):
+                if full_hash:
+                    digest = blake3()
+                    for chunk in iter(lambda: handle.read(4 * 1024 * 1024), b""):
+                        digest.update(chunk)
+                    return digest.hexdigest() == row["blake3"]
                 return not info.st_size or bool(handle.read(1))
     except (OSError, SafetyError):
         pass
