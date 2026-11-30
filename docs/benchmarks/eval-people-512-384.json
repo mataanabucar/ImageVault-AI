@@ -1,0 +1,14 @@
+{
+ "min_size": 512,
+ "side": 384,
+ "images": 705,
+ "img_per_s": 33.8,
+ "count_exact": 0.745,
+ "count_within_1": 0.888,
+ "count_mae": 0.489,
+ "presence_precision_recall_f1": [
+  0.943,
+  0.974,
+  0.958
+ ]
+}

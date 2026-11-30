@@ -73,3 +73,28 @@
     - the full path is kept within MAX_PATH (259), leaving 15 characters for collision suffixes, and description words are dropped first.
   - Collisions are resolved deterministically against the plan and the disk: manual names first, then plan order, with `-N` or a short content-hash suffix.
   - The manifest journal records, per copy: `original_name`, `planned_name`, `generated_name` and `name_source`. The `run` event records the naming options.
+- D-19 Scan pipeline (v0.2.0). File reads and CPU work are separate stages.
+  - Reads use per-source I/O permits, admitted in walk order, so a hard disk is still read by one thread at a time.
+  - Buffered files are decoded, analysed and thumbnailed in a per-scan process pool of `scan_cpu_slots` workers (0 = auto: `cpu_workers`, capped by the RAM budget). This sidesteps the GIL: `pdqhash` scales only 1.5x across threads.
+  - Thread fallback if the pool cannot start or a worker breaks. Files over 256 MB stay on threads.
+  - A bounded sliding window replaces lock-step batches. Digest claims are ordered and scan-wide, so stored rows are identical to a serial scan (test_core_scan_parallel).
+- D-20 Duplicate verification uses a thread pool, not processes.
+  - Measured: OpenCV native-thread contention and memory traffic dominate, not the GIL; a process pool was slower.
+  - LSH probes are batched per band. Decoded pixels are reused through bounded caches. SQLite stays on the job thread.
+  - Outcomes are bit-identical at 1, 4 and 8 workers (test_dedup_parallel). No thresholds or evidence changed.
+- D-21 AI (v0.2.0), all measured with tools/eval_ai.py on COCO val2017 + synthetic documents/screenshots/logos:
+  - Person detector input 512 px instead of torchvision's 800 px default, which upscaled the 384 px thumbnails: 7.9x faster, count MAE 0.742 -> 0.489, presence F1 unchanged.
+  - People, Individual portraits and Group photographs combine the detector with SigLIP.
+  - Tuned thresholds are floored at 0.10 and applied once to built-ins still on the v0.1 default.
+  - Held-out macro F1 rises from 0.692 to 0.861. Re-apply categories re-scores from stored embeddings and keeps manual decisions.
+  - Learning from confirmed/rejected examples is on once a category has 3 or more confirmed images (measured gain small, +0.003).
+  - Rejected after measurement: hidden background classes (noise-level gain), SigLIP 2 Base 384 (no gain, 31 % slower), Qwen3-VL-2B verification of ambiguous decisions (net 0.861 -> 0.857), Florence-2 Large (no caption gain, saturates 8 GB VRAM).
+- D-22 Faces read the source read-only at up to `face_detection_max_side` (default 1024; JPEG draft scaling), with the thumbnail as fallback.
+  - Recall 0.515 -> 0.688 on COCO, where 640 px is the dataset maximum.
+  - Redundant copies in verified duplicate groups are skipped.
+- D-23 Inference runtime stays PyTorch CUDA FP16. Measured on the SigLIP vision tower, in an isolated venv:
+  - ONNX Runtime CUDA FP16 is about half the speed.
+  - TensorRT FP16 is +26 % on raw inference, but needs a 48 s engine build and about 2.5 GB of libraries, for roughly 1-2 % end to end (AI time is preprocessing- and detector-bound).
+- D-24 Performance profiles (Low resource / Balanced / Maximum performance / Maximum accuracy) only set resource limits and speed/accuracy preferences (caption beams, face resolution). They never change safety rules, duplicate verification or checksums.
+  - Automatic workflow toggles chain duplicates and classification after scans, and never approve groups or copy.
+

@@ -18,7 +18,15 @@ import numpy as np
 
 CAPTION_MODEL = "florence-community/Florence-2-base"
 CAPTION_REVISION = "00921df66db728a9ceb750f5eca43e5c203a2051"   # validated with transformers 5.24 / torch 2.8
-DETAILED_GENERATOR = "florence2-base:v1"
+DETAILED_GENERATOR = "florence2-base:v1"     # beam-3 captions (also the key used before v0.2.0)
+
+
+def detailed_generator() -> str:
+    """Cache key for detailed captions: model + version + decoding configuration."""
+    from ..config import get_settings
+    beams = max(1, min(5, int(get_settings().prefs.caption_beams)))
+    return DETAILED_GENERATOR if beams == 3 else f"{DETAILED_GENERATOR}:b{beams}"
+
 FAST_GENERATOR = "fast"
 
 # Concept vocabulary for fast mode: content nouns that make useful filenames.
@@ -246,15 +254,21 @@ def run_florence(images: list, task: str, max_new_tokens: int) -> list[str]:
         inputs = {k: (v.to(model["device"], model["dtype"]) if v.is_floating_point() else v.to(model["device"]))
                   for k, v in inputs.items()}
         with torch.inference_mode():
-            out = model["model"].generate(**inputs, max_new_tokens=max_new_tokens, num_beams=3, do_sample=False)
+            from ..config import get_settings
+            beams = max(1, min(5, int(get_settings().prefs.caption_beams)))
+            out = model["model"].generate(**inputs, max_new_tokens=max_new_tokens, num_beams=beams, do_sample=False)
         return [t.strip() for t in model["proc"].batch_decode(out, skip_special_tokens=True)]
 
     return manager().run_batched(images, run)
 
 
 def caption_images(images: list) -> list[str]:
-    return run_florence(images, "<CAPTION>", 32)
+    from .. import perf
+    with perf.stage("naming.caption", len(images)):
+        return run_florence(images, "<CAPTION>", 32)
 
 
 def ocr_images(images: list) -> list[str]:
-    return run_florence(images, "<OCR>", 48)
+    from .. import perf
+    with perf.stage("naming.ocr", len(images)):
+        return run_florence(images, "<OCR>", 48)

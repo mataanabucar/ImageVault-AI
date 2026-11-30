@@ -15,3 +15,5 @@ def load_all():
         except ImportError as exc:
             if exc.name != module:
                 logger.warning("Could not load %s: %s", module, exc)
+    from .. import performance
+    performance.register_jobs()

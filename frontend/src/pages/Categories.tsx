@@ -57,12 +57,14 @@ export default function Categories() {
     onError: (e) => toast("err", errMsg(e)),
   });
   const run = useMutation({ mutationFn: api.aiRun, onSuccess: (j) => { toast("ok", `AI job #${j.id} started`); qc.invalidateQueries({ queryKey: ["jobs"] }); }, onError: (e) => toast("err", errMsg(e)) });
+  const rescore = useMutation({ mutationFn: api.aiRescore, onSuccess: (j) => { toast("ok", `Re-applying categories (job #${j.id})`); qc.invalidateQueries({ queryKey: ["jobs"] }); }, onError: (e) => toast("err", errMsg(e)) });
   return (
     <div className="page">
       <PageHead title="Categories">
+        <button className="btn" title="Apply the current thresholds, people rules and your confirmed/rejected examples to all analysed images, from stored embeddings (fast; no image re-analysis). Your manual decisions are kept." onClick={() => rescore.mutate()}>Re-apply categories</button>
         <button className="btn" onClick={() => run.mutate()}><Cpu size={12} /> Run AI analysis</button>
       </PageHead>
-      <div className="notice">Category matching uses CLIP-style <b>cosine similarity</b> between the image and your text prompts. Thresholds apply to similarity, which is <b>not a probability</b>; tune them by looking at results.</div>
+      <div className="notice">Category matching uses SigLIP <b>similarity shares</b> between the image and your text prompts (not probabilities), combined with the person detector for People, Individual portraits and Group photographs. Categories with at least 3 images you confirmed also learn from your confirmed and rejected examples. Use <b>Re-apply categories</b> after changing thresholds or prompts.</div>
       {ai.isError ? <NotReady error={ai.error} /> : ai.data && (
         <div className="row muted" style={{ gap: 14, flexWrap: "wrap" }}>
           <span>Device: {ai.data.device}{ai.data.fp16 ? " (fp16)" : ""}</span><span>Model: {ai.data.model} {ai.data.model_loaded ? "(loaded)" : "(not loaded)"}</span>

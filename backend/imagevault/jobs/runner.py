@@ -178,6 +178,8 @@ class JobRunner:
                     conn.execute("UPDATE jobs SET state='running',started_at=coalesce(started_at,?) WHERE id=?",
                                  (utcnow(), job_id))
                     self._active = ctx
+                    from .. import perf
+                    perf.reset()
                 state, message = "completed", None
                 try:
                     ctx.check()

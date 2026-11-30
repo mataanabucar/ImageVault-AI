@@ -55,6 +55,10 @@ export const api = {
   stats: () => get<T.Stats>("/stats"),
   activity: (level?: string, limit = 200) => get<T.ActivityEntry[]>("/activity" + qs({ level, limit })),
   resetPreview: () => get<T.ResetPreview>("/system/reset-preview"),
+  performance: () => get<T.PerformanceOverview>("/system/performance"),
+  applyProfile: (profile: string) => post<T.SettingsMap>("/system/performance/profile", { profile }),
+  startBenchmark: () => post<T.Job>("/system/benchmark"),
+  stages: () => get<T.StageSnapshot>("/system/stages"),
   resetAll: (b: T.ResetRequest) => post<T.ResetResult>("/system/reset", b),
 
   sources: () => get<T.Source[]>("/sources"),
@@ -120,6 +124,7 @@ export const api = {
   bulkCategory: (b: T.BulkCategoryRequest) => post<{ updated: number }>("/categories/bulk", b),
   aiStatus: () => get<T.AiStatus>("/ai/status"),
   aiRun: () => post<T.Job>("/ai/run"),
+  aiRescore: () => post<T.Job>("/ai/run", { rescore: true }),
   searchSemantic: (query: string, filter?: T.ImageQuery, limit = 200) =>
     post<{ items: T.ImageItem[] }>("/search/semantic", { query, filter, limit }),
   searchImageById: (content_id: number, filter?: T.ImageQuery, limit = 200) =>

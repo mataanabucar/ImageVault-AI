@@ -41,7 +41,11 @@ SYSTEM = [("Uncategorized", "#6c757d"), ("Needs review", "#d62828")]
 
 def seed_categories(conn: sqlite3.Connection) -> None:
     now = utcnow()
+    if not conn.execute("SELECT 1 FROM settings WHERE key='category_thresholds_v2'").fetchone():
+        upgrade_thresholds(conn)   # once per library, so a value the user sets to 0.15 later is respected
+        conn.execute("INSERT OR IGNORE INTO settings(key,value_json) VALUES ('category_thresholds_v2','true')")
     for name, prompts, thr, color in BUILTIN:
+        thr = TUNED_THRESHOLDS.get(name, thr)
         conn.execute(
             "INSERT OR IGNORE INTO categories(name, kind, prompts_json, threshold, color, created_at) VALUES (?,?,?,?,?,?)",
             (name, "builtin", json.dumps(prompts), thr, color, now))
@@ -49,3 +53,61 @@ def seed_categories(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO categories(name, kind, prompts_json, threshold, color, created_at) VALUES (?,?,?,?,?,?)",
             (name, "system", "[]", 0.0, color, now))
+
+
+# ----------------------------------------------------------------------------- v0.2.0 scoring aids
+SCORING_VERSION = 2   # 1 = v0.1 shares; 2 = detector-assisted people rules + tuned thresholds
+
+# Thresholds tuned on half of the labelled evaluation set (COCO val2017 + synthetic documents/screenshots/
+# logos) and floored at 0.10 for real libraries, where each category is rarer than in the test set.
+# Held-out macro F1 over 9 categories: 0.692 (v0.1, all 0.15) -> 0.861 (with people rules).
+V1_DEFAULT_THRESHOLD = 0.15
+TUNED_THRESHOLDS = {"People": 0.69, "Individual portraits": 0.23, "Group photographs": 0.10, "Animals": 0.37,
+                    "Vehicles": 0.10, "Home": 0.10, "Logos": 0.10, "Documents": 0.86, "Screenshots": 0.25}
+PEOPLE_CATEGORIES = {"People", "Individual portraits", "Group photographs"}
+MIN_REFERENCES = 3
+
+
+def upgrade_thresholds(conn: sqlite3.Connection) -> int:
+    """Move built-in categories still on the v0.1 default to the tuned thresholds; user-set values stay."""
+    changed = 0
+    for name, threshold in TUNED_THRESHOLDS.items():
+        changed += conn.execute(
+            "UPDATE categories SET threshold=? WHERE name=? AND kind='builtin' AND abs(threshold-?)<1e-9",
+            (threshold, name, V1_DEFAULT_THRESHOLD)).rowcount
+    return changed
+
+
+def people_adjust(name: str, auto: bool, count: int | None, boxes: list | None) -> bool:
+    """Combine the person detector with SigLIP for people categories (counts are measured, not guessed).
+    boxes: [(score, [x0,y0,x1,y1] normalized)]."""
+    if count is None:
+        return auto
+    areas = sorted(((b[2] - b[0]) * (b[3] - b[1]) for _, b in (boxes or [])), reverse=True)
+    if name == "People":
+        return auto or (count >= 1 and bool(areas) and areas[0] >= 0.02)
+    if name == "Group photographs":
+        big = sum(a >= 0.01 for a in areas)
+        return True if big >= 3 else False if count <= 1 else auto
+    if name == "Individual portraits":
+        if count != 1:
+            return False
+        return bool(areas) and areas[0] >= 0.15 or auto
+    return auto
+
+
+REFERENCE_WEIGHT = 0.6
+
+
+def reference_adjust(shares, emb, positives, negatives=None):
+    """Learn from manual decisions: shift a category's share towards images that resemble the ones the
+    user confirmed and away from ones the user rejected (cosine similarity to their centroids)."""
+    import numpy as np
+    pos = positives.mean(0)
+    pos /= max(np.linalg.norm(pos), 1e-8)
+    delta = emb @ pos
+    if negatives is not None and len(negatives):
+        neg = negatives.mean(0)
+        neg /= max(np.linalg.norm(neg), 1e-8)
+        delta = delta - emb @ neg
+    return np.clip(shares + REFERENCE_WEIGHT * delta, 0.0, 1.0)

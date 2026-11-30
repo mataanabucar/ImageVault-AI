@@ -19,6 +19,7 @@ import numpy as np
 from PIL import Image
 
 from ..config import get_settings
+from .. import perf
 from ..db.database import transaction, utcnow
 from .models import manager
 
@@ -139,6 +140,8 @@ def _score_categories(emb: np.ndarray, cats: list[dict], scale: float, bias: flo
     categories. SigLIP absolute sigmoids for generic prompts are tiny and scale-fragile; the
     relative share is robust and still multi-label (several categories can exceed threshold).
     Uncalibrated model score — never a probability (R-E4)."""
+    if not (all_cats if all_cats is not None else cats):
+        return np.zeros((emb.shape[0], len(cats)), np.float32)
     ref = all_cats if all_cats is not None else cats
     L = _category_logits(emb, ref, scale, bias)
     L = L - L.max(axis=1, keepdims=True)
@@ -150,20 +153,60 @@ def _score_categories(emb: np.ndarray, cats: list[dict], scale: float, bias: flo
     return P[:, idx]
 
 
-def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: list[dict], now: str) -> None:
+def _people_info(conn, content_ids) -> list[tuple[int | None, list]]:
+    """Stored person-detector results per content: (people_count, [(score, normalized bbox)])."""
+    marks = ",".join("?" * len(content_ids))
+    counts = {r[0]: r[1] for r in conn.execute(f"SELECT id, people_count FROM contents WHERE id IN ({marks})", content_ids)}
+    boxes: dict[int, list] = {}
+    for cid, score, bbox in conn.execute(
+            f"SELECT content_id, score, bbox_json FROM detections WHERE label='person' AND content_id IN ({marks})", content_ids):
+        boxes.setdefault(cid, []).append((score, json.loads(bbox)))
+    return [(counts.get(c), boxes.get(c, [])) for c in content_ids]
+
+
+def _reference_adjust(conn, emb: np.ndarray, scores: np.ndarray, cats: list[dict]) -> np.ndarray:
+    """Learn from manual decisions: categories with enough confirmed images are nudged towards images
+    that resemble them and away from ones the user rejected (see categories.reference_adjust)."""
+    from .categories import MIN_REFERENCES, reference_adjust
+    out = scores
+    for j, c in enumerate(cats):
+        def vectors(where):
+            rows = conn.execute(f"""SELECT e.vector FROM content_categories cc JOIN embeddings e
+                                   ON e.content_id=cc.content_id AND e.model=? WHERE cc.category_id=? AND {where}
+                                   ORDER BY cc.updated_at DESC LIMIT 200""", (SIGLIP_ID, c["id"])).fetchall()
+            return np.stack([np.frombuffer(r[0], np.float16).astype(np.float32) for r in rows]) if rows else None
+        positives = vectors("cc.state<>'rejected' AND (cc.source='user' OR cc.state='confirmed')")
+        if positives is None or len(positives) < MIN_REFERENCES:
+            continue
+        if out is scores:
+            out = scores.copy()
+        out[:, j] = reference_adjust(scores[:, j], emb, positives, vectors("cc.state='rejected'"))
+    return out
+
+
+def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: list[dict], now: str,
+                      people: list | None = None) -> None:
+    from .categories import PEOPLE_CATEGORIES, people_adjust
     review_id = conn.execute("SELECT id FROM categories WHERE name='Needs review'").fetchone()
     uncat_id = conn.execute("SELECT id FROM categories WHERE name='Uncategorized'").fetchone()
     for i, cid in enumerate(content_ids):
         # keep user decisions; replace previous automatic AI rows
         conn.execute("DELETE FROM content_categories WHERE content_id=? AND source IN ('ai','rule') AND state='auto'", (cid,))
         assigned, near = 0, False
+        count, boxes = people[i] if people else (None, None)
+        # Rows left after deleting automatic ones are the user's decisions: never modified here.
+        manual = dict(conn.execute("SELECT category_id, state FROM content_categories WHERE content_id=?", (cid,)))
+        assigned += sum(state != "rejected" for state in manual.values())
         for j, c in enumerate(cats):
             sc = float(scores[i, j])
-            if sc >= c["threshold"]:
+            passed = sc >= c["threshold"]
+            if c["name"] in PEOPLE_CATEGORIES:
+                passed = people_adjust(c["name"], passed, count, boxes)
+            if passed and c["id"] not in manual:
                 assigned += 1
                 conn.execute(
                     "INSERT INTO content_categories(content_id, category_id, score, source, state, updated_at) "
-                    "VALUES (?,?,?,'ai','auto',?) ON CONFLICT(content_id, category_id) DO UPDATE SET score=excluded.score",
+                    "VALUES (?,?,?,'ai','auto',?) ON CONFLICT(content_id, category_id) DO NOTHING",
                     (cid, c["id"], sc, now))
             elif sc >= c["threshold"] * 0.7:
                 near = True
@@ -181,6 +224,30 @@ def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: li
                          "VALUES (?,?,NULL,'ai','auto',?)", (cid, extra[0], now))
 
 
+def rescore_all(conn: sqlite3.Connection, ctx=None) -> int:
+    """Re-apply category scoring to every embedded image from stored embeddings and detector results
+    (no image inference). Manual decisions are kept: only automatic AI rows are replaced."""
+    cats, _ = category_text_matrix(conn)
+    params = _cache_get(conn, f"logit:{SIGLIP_ID}")
+    if params is None:
+        params = list(_logit_params())
+        _cache_put(conn, f"logit:{SIGLIP_ID}", params)
+    total = conn.execute("SELECT count(*) FROM embeddings WHERE model=?", (SIGLIP_ID,)).fetchone()[0]
+    done = 0
+    for ids, mat in iter_embeddings(conn, chunk=2048):
+        if ctx is not None:
+            ctx.check()
+        ids = [int(i) for i in ids]
+        scores = _reference_adjust(conn, mat, _score_categories(mat, cats, *params), cats)
+        with transaction(conn):
+            _write_categories(conn, ids, scores, cats, utcnow(), people=_people_info(conn, ids))
+        done += len(ids)
+        if ctx is not None:
+            ctx.progress(done, total, stage="rescore")
+    _cache_put(conn, "category_scoring_version", 2)
+    return done
+
+
 def rethreshold_category(conn: sqlite3.Connection, category_id: int) -> int:
     """Re-apply one category's threshold from stored embeddings (no model needed if cached)."""
     all_cats, _ = category_text_matrix(conn, need_model=False)
@@ -194,9 +261,14 @@ def rethreshold_category(conn: sqlite3.Connection, category_id: int) -> int:
     with transaction(conn):
         conn.execute("DELETE FROM content_categories WHERE category_id=? AND source='ai' AND state='auto'", (category_id,))
         for ids, mat in iter_embeddings(conn, chunk=4096):
+            from .categories import PEOPLE_CATEGORIES, people_adjust
             sc = _score_categories(mat, [c], *params, all_cats=all_cats)[:, 0]
-            for cid, s in zip(ids, sc):
-                if s >= c["threshold"]:
+            people = _people_info(conn, [int(i) for i in ids]) if c["name"] in PEOPLE_CATEGORIES else None
+            for k, (cid, s) in enumerate(zip(ids, sc)):
+                passed = s >= c["threshold"]
+                if people is not None:
+                    passed = people_adjust(c["name"], passed, *people[k])
+                if passed:
                     n += 1
                     conn.execute("INSERT INTO content_categories(content_id, category_id, score, source, state, updated_at) "
                                  "VALUES (?,?,?,'ai','auto',?) ON CONFLICT(content_id, category_id) DO NOTHING",
@@ -269,6 +341,7 @@ def search_similar_content(conn, content_id: int, limit: int = 200, allowed: set
 
 # --------------------------------------------------------------- people / faces
 _PERSON_WEIGHTS = "FasterRCNN_MobileNet_V3_Large_FPN_Weights"
+DETECTOR_MIN_SIZE, DETECTOR_MAX_SIZE = 512, 853
 
 
 def _load_detector(device: str, fp16: bool):
@@ -277,7 +350,11 @@ def _load_detector(device: str, fp16: bool):
     os_home = get_settings().models_dir / "torch"
     torch.hub.set_dir(str(os_home))
     w = getattr(detection, _PERSON_WEIGHTS).DEFAULT
-    m = detection.fasterrcnn_mobilenet_v3_large_fpn(weights=w, box_score_thresh=0.5).to(device).eval()
+    # Inputs are <=384 px thumbnails. The torchvision default (min_size=800) upscaled them ~2x before
+    # detection; 512 px is 7.9x faster on an RTX 4060 Ti with equal person-presence F1 (0.958) and a lower
+    # person-count error (MAE 0.742 -> 0.489) on COCO val2017 people images (tools/eval_ai.py people).
+    m = detection.fasterrcnn_mobilenet_v3_large_fpn(weights=w, box_score_thresh=0.5, min_size=DETECTOR_MIN_SIZE,
+                                                    max_size=DETECTOR_MAX_SIZE).to(device).eval()
     return {"model": m, "device": device}
 
 
@@ -317,29 +394,35 @@ def analyze_batch(conn: sqlite3.Connection, rows: list[sqlite3.Row], *, do_peopl
     """Embed + categorize + count people for a batch of content rows (id, thumb_path)."""
     st = get_settings()
     ids, imgs, failed = [], [], []
-    for r in rows:
-        im = _thumb(st.data_dir, r["thumb_path"])
-        (imgs.append(im), ids.append(r["id"])) if im is not None else failed.append(r["id"])
+    with perf.stage("ai.load_thumbnails", len(rows)):
+        for r in rows:
+            im = _thumb(st.data_dir, r["thumb_path"])
+            (imgs.append(im), ids.append(r["id"])) if im is not None else failed.append(r["id"])
     now = utcnow()
     if imgs:
-        emb = embed_images(imgs)
-        cats, _ = category_text_matrix(conn)
-        scale, bias = _logit_params()
-        _cache_put(conn, f"logit:{SIGLIP_ID}", [scale, bias])
-        scores = _score_categories(emb, cats, scale, bias)
-        people = count_people(imgs) if do_people else [(None, [])] * len(imgs)
-        with transaction(conn):
+        with perf.stage("ai.siglip_embed", len(imgs)):
+            emb = embed_images(imgs)
+        with perf.stage("ai.categories", len(imgs)):
+            cats, _ = category_text_matrix(conn)
+            scale, bias = _logit_params()
+            _cache_put(conn, f"logit:{SIGLIP_ID}", [scale, bias])
+            scores = _reference_adjust(conn, emb, _score_categories(emb, cats, scale, bias), cats)
+        with perf.stage("ai.people_detect", len(imgs)):
+            people = count_people(imgs) if do_people else [(None, [])] * len(imgs)
+        with perf.stage("ai.db_write", len(imgs)), transaction(conn):
             for cid, v, (pc, boxes) in zip(ids, emb, people):
                 conn.execute("INSERT INTO embeddings(content_id, model, dim, vector, created_at) VALUES (?,?,?,?,?) "
                              "ON CONFLICT(content_id, model) DO UPDATE SET vector=excluded.vector, created_at=excluded.created_at",
                              (cid, SIGLIP_ID, int(v.shape[0]), v.astype(np.float16).tobytes(), now))
-                conn.execute("DELETE FROM detections WHERE content_id=? AND label='person'", (cid,))
-                for s, b in boxes:
-                    conn.execute("INSERT INTO detections(content_id, label, score, bbox_json) VALUES (?,?,?,?)",
-                                 (cid, "person", s, json.dumps(b)))
+                if do_people:   # skipping the detector keeps the stored boxes that match people_count
+                    conn.execute("DELETE FROM detections WHERE content_id=? AND label='person'", (cid,))
+                    for s, b in boxes:
+                        conn.execute("INSERT INTO detections(content_id, label, score, bbox_json) VALUES (?,?,?,?)",
+                                     (cid, "person", s, json.dumps(b)))
                 conn.execute("UPDATE contents SET ai_status='done', ai_model=?, people_count=COALESCE(?, people_count) WHERE id=?",
                              (SIGLIP_ID, pc, cid))
-            _write_categories(conn, ids, scores, cats, now)
+            _write_categories(conn, ids, scores, cats, now,
+                              people=[(pc, boxes) for pc, boxes in people] if do_people else _people_info(conn, ids))
     if failed:
         conn.executemany("UPDATE contents SET ai_status='skipped' WHERE id=?", [(i,) for i in failed])
     return len(ids)

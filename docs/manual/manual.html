@@ -57,7 +57,7 @@
 
 <!-- COVER -->
 <div class="cover">
-  <div class="tag">User manual · version 0.1.0</div>
+  <div class="tag">User manual · version 0.2.0</div>
   <h1>ImageVault AI</h1>
   <div class="sub">How to find, de-duplicate, organise and safely copy every photo on your computer, one page at a time.</div>
   <img src="img/05-duplicates.png" alt="">
@@ -173,6 +173,7 @@
     <tr><td>Corrupt / errors</td><td>Unreadable files, plus how many images the AI has processed.</td></tr>
   </table>
   <p>The <b>System</b> panel shows CPU, memory, GPU, video memory, disk speed and images per second, refreshed every 2 seconds.</p>
+  <p>The <b>Processing stages</b> panel lists every stage of the current or last job (reading, decoding, analysis, thumbnails, duplicate verification, AI and so on). For each it shows how many items were processed and how long each took, so you can see what is limiting speed.</p>
 </section>
 
 <!-- 5 -->
@@ -330,7 +331,10 @@
   <p class="lead">Categories are AI tags such as People, Nature, Documents or Screenshots. An image can belong to several. Tagging is done by a local AI model (SigLIP 2) on your graphics card.</p>
   <figure><img src="img/07-categories.png" alt=""><figcaption>Categories: one row per category with its image count, sensitivity slider, on/off switch and prompts.</figcaption></figure>
   <ul>
-    <li><span class="ui">Run AI analysis</span> (top right) tags every new image. Run it after each scan that adds images.</li>
+    <li><span class="ui">Run AI analysis</span> (top right) tags every new image. It also runs automatically after scans if <i>Classify new images</i> is on in Settings.</li>
+    <li><span class="ui">Re-apply categories</span> re-scores every analysed image from its stored data in seconds, without analysing images again. Use it after changing thresholds or prompts. Your manual decisions are kept.</li>
+    <li>People, Individual portraits and Group photographs also use the person detector: three or more people make a group photo, and one large person makes a portrait.</li>
+    <li>Once a category has at least 3 images you confirmed, it also learns from your confirmed and rejected images.</li>
     <li><b>Images:</b> the count; click it (or <span class="ui">Open</span>) to see those images in the Library.</li>
     <li><b>Threshold slider:</b> lower = more images tagged (less strict); higher = fewer, more certain matches. Changes apply right away, without re-running the AI.</li>
     <li><b>On:</b> untick to hide a category you don't need.</li>
@@ -352,7 +356,7 @@
   <figure><img src="img/08-people.png" alt=""><figcaption>People before face grouping has run (the demo library has no faces).</figcaption></figure>
   <h3>Turning it on</h3>
   <ol>
-    <li>Open <span class="ui">Settings &amp; Activity</span>. In the <i>prefs (JSON)</i> box, change <code>"face_grouping_enabled":false</code> to <code>true</code>, and click <span class="ui">Save</span>.</li>
+    <li>Open <span class="ui">Settings &amp; Activity</span>. Under <i>Automatic workflow</i>, tick <span class="ui">Detect and group faces</span>, and click <span class="ui">Save</span>.</li>
     <li>Open <span class="ui">Categories</span> and click <span class="ui">Run AI analysis</span>.</li>
   </ol>
   <h3>Using it</h3>
@@ -479,11 +483,14 @@
 <!-- 15 -->
 <section class="chapter" id="s15">
   <h2><span class="num">15</span>Settings &amp; Activity</h2>
-  <figure class="small"><img src="img/15-settings.png" alt=""><figcaption>Settings &amp; Activity: theme, preferences, hardware, the activity log and job errors.</figcaption></figure>
+  <figure class="small"><img src="img/15-settings.png" alt=""><figcaption>Settings &amp; Activity: performance profiles, the quick benchmark, resource controls, models and workflow.</figcaption></figure>
   <table>
     <tr><th style="width:28%">Panel</th><th>Contents</th></tr>
     <tr><td>Appearance</td><td>Dark or light theme.</td></tr>
-    <tr><td>Resource limits and preferences</td><td>Advanced settings, shown as two JSON boxes: <i>limits</i> and <i>prefs</i>. Edit a value carefully, keeping the quotes and commas, then click <span class="ui">Save</span>.</td></tr>
+    <tr><td>Performance</td><td>Your hardware, the four profiles with the exact values they set on this PC, the recommended profile and the quick benchmark (below).</td></tr>
+    <tr><td>Resources, models and workflow</td><td>Sliders and switches for memory, GPU, parallel work, face resolution, caption speed and the automatic workflow. Saving here switches the profile to <i>custom</i>.</td></tr>
+    <tr><td>Local AI models</td><td>Every model the app uses or has tested, with its role, licence, download size and measured results.</td></tr>
+    <tr><td>Advanced settings</td><td>Folded away: every setting as raw values, for experts.</td></tr>
     <tr><td>Hardware and runtime</td><td>CPU, memory, GPU and CUDA status, video memory, loaded AI models, data folder, database and version.</td></tr>
     <tr><td>Activity log</td><td>What the app did and when (scans, AI runs, naming, copies), filterable by level.</td></tr>
     <tr><td>Job errors</td><td>Files a job could not process, with the reason.</td></tr>
@@ -501,23 +508,34 @@
     <li>Click <span class="ui">Reset all data…</span>. The dialog lists exactly what will be deleted and what is kept.</li>
     <li>Choose the options. All are on by default:
       <ul>
-        <li><b>Back up the database first:</b> saves a copy in <code>dataackups</code>, so the old index can be restored if needed.</li>
+        <li><b>Back up the database first:</b> saves a copy in <code>data\backups</code>, so the old index can be restored if needed.</li>
         <li><b>Keep my settings:</b> untick to return every setting to its default.</li>
         <li><b>Keep export manifests:</b> the logs of copies you already made.</li>
         <li><b>Keep excluding past export folders from scans:</b> stops a future scan from indexing your consolidated copies as new images.</li>
       </ul></li>
     <li>Type <code>RESET</code> and click <span class="ui">Reset everything</span>. The app opens the Sources page, ready for you to add folders again.</li>
   </ol>
-  <h3>Useful settings</h3>
+  <h3>Performance profiles</h3>
   <table>
-    <tr><th style="width:36%">Setting</th><th>Effect</th></tr>
-    <tr><td><code>limits.allow_gpu</code></td><td><code>false</code> forces CPU only (slower).</td></tr>
-    <tr><td><code>limits.gpu_memory_budget_gb</code></td><td>Video memory the AI may use (default 5 GB of 8).</td></tr>
-    <tr><td><code>limits.ai_batch_size</code></td><td>Starting batch size; the app adapts it automatically.</td></tr>
-    <tr><td><code>prefs.face_grouping_enabled</code></td><td>Turns on face grouping for the People page.</td></tr>
-    <tr><td><code>prefs.dedup_profile</code></td><td>conservative / balanced / aggressive (also on the Duplicates page).</td></tr>
-    <tr><td><code>prefs.bulk_review_min_confidence</code></td><td>Default confidence for bulk review (0.9).</td></tr>
-    <tr><td><code>prefs.thumbnail_size</code></td><td>Thumbnail size in pixels (384).</td></tr>
+    <tr><th style="width:24%">Profile</th><th>Use it when</th></tr>
+    <tr><td>Low resource</td><td>The PC has little memory, or you want to keep working comfortably while the app runs. Two parallel images, small AI batches, fast captions.</td></tr>
+    <tr><td>Balanced (default)</td><td>Everyday use. Eight parallel images on a modern CPU, 1024 px face detection, accurate captions.</td></tr>
+    <tr><td>Maximum performance</td><td>A large first scan you leave running. Up to 16 parallel images, large AI batches, fast captions. Uses most of the CPU and about 2 GB of RAM while scanning.</td></tr>
+    <tr><td>Maximum accuracy</td><td>Balanced resources, plus 1280 px face detection for group photos.</td></tr>
+  </table>
+  <p>Profiles only change speed and resource use. They never change how duplicates are verified, what is protected, or how copies are checked.</p>
+  <p><b>Quick benchmark:</b> <span class="ui">Run quick benchmark</span> takes about a minute. It measures how image analysis scales on your CPU and how fast your GPU embeds images, using synthetic images, so your files are not read. The recommendation then uses the measured values. <span class="ui">Apply recommended</span> applies them.</p>
+  <h3>Resources, models and workflow</h3>
+  <table>
+    <tr><th style="width:34%">Control</th><th>Effect</th></tr>
+    <tr><td>RAM / VRAM budget</td><td>Memory the app may use for parallel analysis and AI models.</td></tr>
+    <tr><td>CPU workers / parallel images</td><td>How many images are analysed at once. Parallel images = 0 means automatic.</td></tr>
+    <tr><td>SSD / hard-disk read workers</td><td>Concurrent reads per source. Keep hard disks at 1 so they read sequentially.</td></tr>
+    <tr><td>AI batch size</td><td>Starting batch; it grows automatically and halves if the GPU runs out of memory.</td></tr>
+    <tr><td>Face detection resolution</td><td>Higher finds more small faces in group photos. Images with people are read again from the source, read-only.</td></tr>
+    <tr><td>Caption decoding</td><td>Accurate (default) or Fast: 38 % faster, with slightly more invented objects.</td></tr>
+    <tr><td>Use the GPU / FP16</td><td>Turn off to force the CPU (much slower).</td></tr>
+    <tr><td>Automatic workflow</td><td>After each scan: detect and verify duplicates, classify new images and update search, and group faces. Each stage can be switched off. It prepares the review queue. It never approves duplicates and never starts a copy.</td></tr>
   </table>
 </section>
 

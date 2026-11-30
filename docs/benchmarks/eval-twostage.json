@@ -1,0 +1,73 @@
+{
+ "band": 2.0,
+ "test_images": 442,
+ "qwen_questions": 266,
+ "qwen_q_per_s": 20.14,
+ "stage1_macro_f1": 0.861,
+ "two_stage_macro_f1": 0.857,
+ "per_category": {
+  "People": {
+   "stage1_f1": 0.937,
+   "two_stage_f1": 0.914,
+   "ambiguous": 157,
+   "ambiguous_acc_stage1": 0.936,
+   "ambiguous_acc_qwen": 0.879
+  },
+  "Individual portraits": {
+   "stage1_f1": 0.812,
+   "two_stage_f1": 0.809,
+   "ambiguous": 3,
+   "ambiguous_acc_stage1": 0.667,
+   "ambiguous_acc_qwen": 0.333
+  },
+  "Group photographs": {
+   "stage1_f1": 0.88,
+   "two_stage_f1": 0.88,
+   "ambiguous": 0,
+   "ambiguous_acc_stage1": null,
+   "ambiguous_acc_qwen": null
+  },
+  "Animals": {
+   "stage1_f1": 0.903,
+   "two_stage_f1": 0.931,
+   "ambiguous": 15,
+   "ambiguous_acc_stage1": 0.667,
+   "ambiguous_acc_qwen": 0.867
+  },
+  "Vehicles": {
+   "stage1_f1": 0.778,
+   "two_stage_f1": 0.812,
+   "ambiguous": 20,
+   "ambiguous_acc_stage1": 0.65,
+   "ambiguous_acc_qwen": 0.85
+  },
+  "Home": {
+   "stage1_f1": 0.577,
+   "two_stage_f1": 0.524,
+   "ambiguous": 13,
+   "ambiguous_acc_stage1": 0.615,
+   "ambiguous_acc_qwen": 0.462
+  },
+  "Logos": {
+   "stage1_f1": 0.909,
+   "two_stage_f1": 0.938,
+   "ambiguous": 7,
+   "ambiguous_acc_stage1": 0.429,
+   "ambiguous_acc_qwen": 0.714
+  },
+  "Documents": {
+   "stage1_f1": 1.0,
+   "two_stage_f1": 0.938,
+   "ambiguous": 34,
+   "ambiguous_acc_stage1": 1.0,
+   "ambiguous_acc_qwen": 0.882
+  },
+  "Screenshots": {
+   "stage1_f1": 0.952,
+   "two_stage_f1": 0.968,
+   "ambiguous": 17,
+   "ambiguous_acc_stage1": 0.824,
+   "ambiguous_acc_qwen": 0.882
+  }
+ }
+}

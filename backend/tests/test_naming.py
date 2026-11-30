@@ -402,3 +402,25 @@ def test_real_detailed_naming_end_to_end(library, tmp_path, monkeypatch):
         assert blake3(dest.read_bytes()).hexdigest() == row["blake3"] and dest.suffix == Path(row["src_path"]).suffix
     assert _snapshot(source) == before
     print("\n" + "\n".join(f"{Path(r['src_path']).name:28} -> {Path(r['dest_path']).name}" for r in rows))
+
+
+def test_thousands_of_identical_names_resolve_linearly_and_deterministically(tmp_path):
+    import time
+    from imagevault.db.database import connect, init_db
+    db = tmp_path / "n.db"
+    init_db(db)
+    conn = connect(db)
+    conn.execute("CREATE TEMP TABLE IF NOT EXISTS ws_naming_names(path TEXT PRIMARY KEY) WITHOUT ROWID")
+    options = NamingOptions(enabled=True)
+    wanted = tmp_path / "out" / "same-name.jpg"
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "same-name-3.jpg").write_bytes(b"on disk")          # an existing file is skipped
+    started = time.perf_counter()
+    hints, names = {}, []
+    for _ in range(3000):
+        final, _collided = service._free_name(conn, wanted, "ab" * 32, options, hints)
+        conn.execute("INSERT INTO ws_naming_names VALUES (?)", (service._key(final),))
+        names.append(final.name)
+    assert time.perf_counter() - started < 10
+    assert names[:5] == ["same-name.jpg", "same-name-1.jpg", "same-name-2.jpg", "same-name-4.jpg", "same-name-5.jpg"]
+    assert len(set(names)) == 3000

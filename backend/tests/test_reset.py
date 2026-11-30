@@ -121,3 +121,18 @@ def test_http_reset_requires_typed_confirmation(library, tmp_path):
             assert client.get("/api/system/reset-preview").json()["images"] == 0
     finally:
         set_settings(saved)
+
+
+def test_reset_deletes_only_app_generated_files(library, tmp_path):
+    conn, settings, *_ = library
+    shard = next(p for p in settings.thumbs_dir.iterdir() if p.is_dir())
+    foreign = shard / "holiday.webp"
+    foreign.write_bytes(b"not a thumbnail the app made")
+    leftover = shard / "tmpab12cd.tmp"
+    leftover.write_bytes(b"interrupted thumbnail write")
+    note = settings.manifests_dir / "notes.json"
+    note.write_text("{}")
+    reset_library(conn, settings, ResetOptions(backup=False, keep_manifests=False))
+    assert foreign.exists() and note.exists()          # unknown names are never deleted
+    assert not leftover.exists()                      # interrupted app writes are cleaned up
+    assert all(p == foreign for p in settings.thumbs_dir.rglob("*.webp"))

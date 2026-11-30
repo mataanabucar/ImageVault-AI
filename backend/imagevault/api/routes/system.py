@@ -24,7 +24,7 @@ _MB = 1024 * 1024
 _disk_lock = Lock()
 _disk_sample = None
 _settings_lock = Lock()
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 
 @router.get("/health", response_model=Health)
@@ -136,7 +136,7 @@ def update_settings(patch: dict, conn=Depends(get_conn)):
                 for field, value in vars(section).items():
                     if type(value) in (float, int):
                         minimum = 0 if field in ("read_retry_limit", "dedup_phash_radius", "dedup_pdq_radius",
-                                                 "thumbnail_quality") else 1
+                                                 "thumbnail_quality", "scan_cpu_slots") else 1
                         invalid = value <= 0 if type(value) is float else value < minimum
                         if not math.isfinite(value) or invalid:
                             raise ValueError(f"Invalid value for {field}")
@@ -239,3 +239,50 @@ def reset_all(body: ResetRequest, conn=Depends(get_conn)):
             settings.limits, settings.prefs = ResourceLimits(), ProcessingPrefs()
             set_settings(settings)
     return asdict(result)
+
+
+@router.get("/system/stages")
+def stage_metrics():
+    """Per-stage processing metrics of the current (or last) job: busy time, items, items/s."""
+    from ... import perf
+    return perf.snapshot()
+
+
+@router.get("/system/performance")
+def performance_overview(conn=Depends(get_conn)):
+    """Hardware, the four performance profiles with concrete values for this machine, the active profile,
+    the last quick-benchmark result and the recommendation (measured when a benchmark exists)."""
+    from ... import performance as perf_mod
+    from ...ai.registry import models_overview
+    hw = perf_mod.hardware()
+    bench = perf_mod.last_benchmark(conn)
+    return {"hardware": hw, "active_profile": get_settings().prefs.performance_profile,
+            "profiles": [{"id": p, "label": perf_mod.PROFILE_LABELS[p], **perf_mod.profile_settings(p, hw)}
+                         for p in perf_mod.PROFILES],
+            "benchmark": bench, "recommendation": perf_mod.recommend(hw, bench), "models": models_overview()}
+
+
+@router.post("/system/performance/profile")
+def apply_profile(body: dict, conn=Depends(get_conn)):
+    from ... import performance as perf_mod
+    profile = str(body.get("profile", "")).lower()
+    if profile == "recommended":
+        rec = perf_mod.recommend(perf_mod.hardware(), perf_mod.last_benchmark(conn))
+        values, profile = rec["settings"], rec["profile"]
+    elif profile in perf_mod.PROFILES:
+        values = perf_mod.profile_settings(profile)
+    else:
+        raise HTTPException(422, f"profile must be one of {list(perf_mod.PROFILES)} or 'recommended'")
+    patch = {"limits": values["limits"], "prefs": {**values["prefs"], "performance_profile": profile}}
+    return update_settings(patch, conn)
+
+
+@router.post("/system/benchmark")
+def start_benchmark():
+    from ...jobs.runner import get_runner
+    from .jobs import job_from_row
+    from ...db.database import connect
+    from contextlib import closing
+    job_id = get_runner().submit("benchmark", {})
+    with closing(connect(get_settings().db_path)) as conn:
+        return job_from_row(conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())

@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 
 from blake3 import blake3
 
+from .. import perf
 from ..quality.context import protection
 
 from ..api.schemas import ExportRequest, ImageQuery, QuarantinePlan
@@ -461,7 +462,8 @@ def _copy_item(conn, ctx, settings, root, sources, item, journal):
                     except (OSError, SafetyError):
                         remove_export_stage(dst, stage)
                         raise
-                    digest = _stage_bytes(conn, ctx, item, src, dst, source_info, chunk, changed)
+                    with perf.stage("export.copy_verify", 1, source_info.st_size):
+                        digest = _stage_bytes(conn, ctx, item, src, dst, source_info, chunk, changed)
                     event |= {"size": source_info.st_size, "blake3": digest, "mtime_ns": source_info.st_mtime_ns}
                     dest, note = _publish(conn, root, sources, dest, item, journal, event, dst, stage, note)
         _journal(journal, event | {"event": "verified", "dest_path": str(dest)})

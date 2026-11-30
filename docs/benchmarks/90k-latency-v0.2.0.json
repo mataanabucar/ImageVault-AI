@@ -1,0 +1,34 @@
+{
+ "library_page_1": {
+  "first_ms": 407.2,
+  "median_ms": 406.9
+ },
+ "library_page_deep": {
+  "first_ms": 576.0,
+  "median_ms": 533.7
+ },
+ "library_filtered": {
+  "first_ms": 533.4,
+  "median_ms": 531.0
+ },
+ "library_category": {
+  "first_ms": 105.1,
+  "median_ms": 109.2
+ },
+ "stats": {
+  "first_ms": 469.1,
+  "median_ms": 460.5
+ },
+ "dup_groups_page": {
+  "first_ms": 20.5,
+  "median_ms": 8.6
+ },
+ "semantic_search": {
+  "first_ms": 6009.8,
+  "median_ms": 7.6
+ },
+ "similar_image": {
+  "first_ms": 3.0,
+  "median_ms": 2.1
+ }
+}

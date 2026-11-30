@@ -37,11 +37,20 @@ Then open **http://127.0.0.1:8765**. The backend serves the built UI.
 
 ## Tests
 ```
-.venv\Scripts\python.exe -m pytest                 # 119 backend tests (incl. real GPU inference)
+.venv\Scripts\python.exe -m pytest                 # 175 backend tests (incl. real GPU inference)
 .venv\Scripts\python.exe tools\validate_e2e.py http://127.0.0.1:<port> <empty work dir>   # API e2e on a synthetic library
 cd frontend && node e2e\ui-smoke.mjs http://127.0.0.1:<port> <shot dir>                 # Playwright UI
 ```
 Run the e2e/UI tools against a server started with `IMAGEVAULT_DATA_DIR` pointing to a scratch folder. Never use real folders for tests.
+
+Performance and accuracy (v0.2.0, local only):
+```
+.venv\Scripts\python.exe tools\make_perf_library.py <dir> 10000          # synthetic library + truth.json
+.venv\Scripts\python.exe toolsenchmark.py <library> <work dir>          # every stage, resources, duplicate accuracy
+.venv\Scripts\python.exe tools\eval_ai.py build <coco dir> <eval dir>     # labelled COCO val2017 subset + synthetic docs
+.venv\Scripts\python.exe tools\eval_ai.py catvariants|people|faces <eval dir>
+```
+Results: `docs/BENCHMARK-v0.2.0.md`. Settings → Performance has a one-minute quick benchmark and recommends settings for your PC.
 
 Docs: `docs/REQUIREMENTS.md` (authoritative), `ARCHITECTURE` via `AGENTS.md`, `docs/API.md`, `docs/DECISIONS.md`,
 `docs/TEST-RESULTS.md` (audits, results, benchmark), `docs/TASKS.md`.
@@ -51,5 +60,6 @@ Docs: `docs/REQUIREMENTS.md` (authoritative), `ARCHITECTURE` via `AGENTS.md`, `d
 - Accuracy figures come from synthetic fixtures. Zero-shot category thresholds and dedup thresholds are heuristics; tune them per library (Categories → threshold).
 - AI-generated, origin, quality, upscale and watermark scores are uncalibrated heuristics.
 - RAW support uses embedded previews/rawpy and was tested only with synthetic headers. HEIC needs pillow-heif (its binary wheel is GPLv2, which matters only for redistribution).
-- Faces run on 384 px thumbnails, so small faces are missed. Florence-2 captions are used only for export filenames (not search).
+- Faces are detected on sources decoded at up to 1024 px (recall validated only up to 640 px, the COCO maximum). Florence-2 captions are used only for export filenames (not search).
+- At about 100,000 images, gallery pages take about 0.4 s and the dashboard statistics about 0.45 s (see the benchmark report).
 - Sources registered before identity tracking must be re-added. Destructive operations (delete/move/quarantine execution) are intentionally not implemented (S-12).

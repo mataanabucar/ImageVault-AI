@@ -17,6 +17,7 @@ router = APIRouter()
 
 class AiRunIn(BaseModel):
     recompute: bool = False
+    rescore: bool = False          # re-apply categories from stored embeddings only (no image inference)
     people: bool = True
     faces: Optional[bool] = None
 

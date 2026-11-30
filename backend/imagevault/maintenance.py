@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
 from dataclasses import dataclass, field
@@ -20,6 +21,9 @@ from .safety import SafetyError, assert_app_owned, is_reparse, is_within
 
 ACTIVE_JOB_STATES = ("queued", "running", "paused", "cancelling")
 RESERVED_ROOTS_KEY = "reserved_export_roots"
+# Only files with the names the app itself generates are ever deleted.
+THUMB_NAME = re.compile(r"(?:[0-9a-f]{64}\.webp|tmp[\w-]*\.tmp)", re.I)       # thumbnails + interrupted writes
+MANIFEST_NAME = re.compile(r"(?:export-\d+-[0-9a-f]{32}\.jsonl|quarantine-[0-9a-f]{32}\.json)", re.I)
 # Settings-table rows that are model caches, not library data (text embeddings, logit parameters).
 _MODEL_CACHE_PREFIXES = ("textemb:", "logit:", "conceptemb:")
 
@@ -54,9 +58,8 @@ def _tables(conn) -> list[str]:
 def preview(conn, settings) -> dict:
     """What a reset would remove (counts only; nothing changes)."""
     count = lambda sql: conn.execute(sql).fetchone()[0]  # noqa: E731
-    thumbs = _app_files(Path(settings.thumbs_dir), Path(settings.data_dir), suffixes=(".webp",))
-    manifests = _app_files(Path(settings.manifests_dir), Path(settings.data_dir), suffixes=(".jsonl", ".json"),
-                           recursive=False)
+    thumbs = _app_files(Path(settings.thumbs_dir), Path(settings.data_dir), names=THUMB_NAME, subdirs=True)
+    manifests = _app_files(Path(settings.manifests_dir), Path(settings.data_dir), names=MANIFEST_NAME)
     from .safety import reserved_export_roots
     return {
         "sources": count("SELECT count(*) FROM sources"),
@@ -86,28 +89,30 @@ def _db_size(settings) -> int:
     return total
 
 
-def _app_files(folder: Path, data_dir: Path, *, suffixes, recursive=True):
-    """App-owned regular files under folder: (paths, bytes). Links, junctions and unexpected file
-    types are never listed, so they are never deleted."""
-    found, size = [], 0
+def _safe_dir(path: Path, data_dir: Path) -> bool:
     try:
-        info = folder.lstat()
-    except FileNotFoundError:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not is_reparse(info) and is_within(path, data_dir)
+
+
+def _app_files(folder: Path, data_dir: Path, *, names, subdirs=False):
+    """App-generated regular files directly in folder (or, with subdirs, in its two-hex-digit shard
+    folders): (paths, bytes). Links, junctions and files with other names are never listed."""
+    found, size = [], 0
+    if not _safe_dir(folder, data_dir):
         return found, size
-    if is_reparse(info) or not stat.S_ISDIR(info.st_mode) or not is_within(folder, data_dir):
-        return found, size
-    stack = [folder]
-    while stack:
-        current = stack.pop()
+    dirs = [folder]
+    if subdirs:
+        with os.scandir(folder) as entries:
+            dirs = [Path(e.path) for e in entries
+                    if re.fullmatch(r"[0-9a-f]{2}", e.name, re.I) and _safe_dir(Path(e.path), data_dir)]
+    for current in dirs:
         with os.scandir(current) as entries:
             for entry in entries:
                 st = entry.stat(follow_symlinks=False)
-                if is_reparse(st) or entry.is_symlink():
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    if recursive:
-                        stack.append(Path(entry.path))
-                elif stat.S_ISREG(st.st_mode) and entry.name.lower().endswith(suffixes):
+                if stat.S_ISREG(st.st_mode) and not is_reparse(st) and names.fullmatch(entry.name):
                     found.append(Path(entry.path))
                     size += st.st_size
     return found, size
@@ -119,6 +124,10 @@ def _delete_files(paths, folder: Path, data_dir: Path, result: ResetResult) -> i
         try:
             assert_app_owned(path, folder)
             assert_app_owned(path, data_dir)
+            # Re-check the containing folders right before unlinking (no swapped-in links).
+            if not (_safe_dir(folder, data_dir) and _safe_dir(path.parent, data_dir)):
+                result.skipped.append(str(path))
+                continue
             info = path.lstat()
             if is_reparse(info) or not stat.S_ISREG(info.st_mode):
                 result.skipped.append(str(path))
@@ -127,15 +136,17 @@ def _delete_files(paths, folder: Path, data_dir: Path, result: ResetResult) -> i
             deleted += 1
         except (OSError, SafetyError) as exc:
             result.skipped.append(f"{path}: {exc}")
-    # Remove now-empty subfolders (never the folder itself, never through a link).
-    for current, dirs, _files in os.walk(folder, topdown=False, followlinks=False):
-        for name in dirs:
-            sub = Path(current) / name
-            try:
-                if not is_reparse(sub.lstat()) and not any(sub.iterdir()):
-                    sub.rmdir()
-            except OSError:
-                pass
+    # Remove now-empty shard folders (never the folder itself, never through a link).
+    if _safe_dir(folder, data_dir):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                sub = Path(entry.path)
+                if re.fullmatch(r"[0-9a-f]{2}", entry.name, re.I) and _safe_dir(sub, data_dir):
+                    try:
+                        if not any(sub.iterdir()):
+                            sub.rmdir()
+                    except OSError:
+                        pass
     return deleted
 
 
@@ -184,11 +195,10 @@ def reset_library(conn, settings, options: ResetOptions, *, lock=None) -> ResetR
             result.reserved_export_roots = sorted(set(roots))
         conn.execute("VACUUM")
 
-        thumbs, _ = _app_files(Path(settings.thumbs_dir), data_dir, suffixes=(".webp",))
+        thumbs, _ = _app_files(Path(settings.thumbs_dir), data_dir, names=THUMB_NAME, subdirs=True)
         result.thumbnails_deleted = _delete_files(thumbs, Path(settings.thumbs_dir), data_dir, result)
         if not options.keep_manifests:
-            manifests, _ = _app_files(Path(settings.manifests_dir), data_dir, suffixes=(".jsonl", ".json"),
-                                      recursive=False)
+            manifests, _ = _app_files(Path(settings.manifests_dir), data_dir, names=MANIFEST_NAME)
             result.manifests_deleted = _delete_files(manifests, Path(settings.manifests_dir), data_dir, result)
 
         from .scanner.rules import seed_rules

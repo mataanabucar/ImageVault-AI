@@ -1,9 +1,10 @@
 """Pair relation vocabulary and thumbnail verification."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from enum import StrEnum
-from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 import os
 import stat
 
@@ -18,14 +19,46 @@ from ..safety import SafetyError, file_final_path, is_within, open_source_readon
 LOCAL_VERIFICATION_VERSION = "ws-b-2"
 
 
-def local_pixel_verifier(conn, settings, report_error, check):
-    @lru_cache(maxsize=8)
-    def pixels(key):
-        rows = conn.execute("""
-            SELECT f.path,f.size,f.mtime_ns,s.path AS root FROM files f
-            JOIN sources s ON s.id=f.source_id WHERE f.content_id=? AND f.excluded=0
-            AND f.status NOT IN ('missing','error') ORDER BY f.id LIMIT 8
-        """, (key,))
+class _ImageCache:
+    """Bounded LRU with serialized loads for images sharing a key.
+
+    With a byte limit, values are tuples of arrays or cached failures.
+    """
+
+    def __init__(self, maxsize, *, max_bytes=None):
+        self.maxsize = maxsize
+        self.max_bytes = max_bytes
+        self.used_bytes = 0
+        self.entries = OrderedDict()
+        self.lock = Lock()
+        self.load_locks = tuple(Lock() for _ in range(32))
+
+    def get(self, key, load, *args):
+        # Hold no cache-wide lock during file I/O or image processing.
+        with self.load_locks[hash(key) % len(self.load_locks)]:
+            with self.lock:
+                if key in self.entries:
+                    self.entries.move_to_end(key)
+                    return self.entries[key][0]
+            value = load(*args)
+            size = sum(array.nbytes for array in value) if self.max_bytes is not None and value is not None else 0
+            if self.max_bytes is not None and size > self.max_bytes:
+                return value
+            with self.lock:
+                self.entries[key] = value, size
+                self.used_bytes += size
+                while (len(self.entries) > self.maxsize
+                       or self.max_bytes is not None and self.used_bytes > self.max_bytes):
+                    _, (_, evicted_size) = self.entries.popitem(last=False)
+                    self.used_bytes -= evicted_size
+            return value
+
+
+def local_pixel_verifier(settings, report_error, check, *, cache_bytes):
+    cache = _ImageCache(maxsize=8, max_bytes=cache_bytes)
+    max_pixels = min(settings.prefs.max_decode_pixels, 45_000_000)
+
+    def pixels(rows):
         for row in rows:
             check()
             try:
@@ -36,13 +69,13 @@ def local_pixel_verifier(conn, settings, report_error, check):
                             or info.st_mtime_ns != row["mtime_ns"]
                             or not is_within(file_final_path(handle), root)):
                         raise ValueError("Source changed since indexing")
-                    decoded = decode_stream(handle, Path(row["path"]).suffix,
-                                            max_pixels=min(settings.prefs.max_decode_pixels, 45_000_000))
+                    decoded = decode_stream(handle, Path(row["path"]).suffix, max_pixels=max_pixels)
                     after = os.fstat(handle.fileno())
                     if (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise ValueError("Source changed during visual verification")
                 image = decoded.image
                 image.thumbnail((FINE_EDGE, FINE_EDGE), Image.Resampling.LANCZOS)
+                # Both cached arrays are read-only views of immutable bytes.
                 fine = np.asarray(image.convert("RGBA"))
                 image.thumbnail((768, 768), Image.Resampling.LANCZOS)
                 return np.asarray(image.convert("RGBA")), fine
@@ -50,11 +83,16 @@ def local_pixel_verifier(conn, settings, report_error, check):
                 report_error(row["path"], "verify", str(exc))
         return None
 
-    def compare(a, b, *, upscaled):
-        first, second = pixels(a["id"]), pixels(b["id"])
+    def compare(a_id, b_id, a_sources, b_sources, *, upscaled):
+        check()
+        first = cache.get(a_id, pixels, a_sources)
+        check()
+        second = cache.get(b_id, pixels, b_sources)
+        check()
         if first is None or second is None:
             return None
         evidence = pixel_evidence(first[0], second[0], upscaled=upscaled)
+        check()
         if evidence is None:
             return None
         fine = None if upscaled else fine_evidence(first[1], second[1])
@@ -82,6 +120,7 @@ def _tile_grid(h, w, divisions=24):
 
 def _tile_means(values, tile, ys, xs):
     """Mean of ``values`` (HxW or HxWxC) over every overlapping tile -> (ny, nx[, C])."""
+    # Accumulate in float64 directly from the input to avoid a full-frame cast.
     sums = cv2.integral(values, sdepth=cv2.CV_64F)
     return (sums[ys + tile, xs + tile] - sums[ys + tile, xs] - sums[ys, xs + tile] + sums[ys, xs]) / (tile * tile)
 
@@ -90,11 +129,29 @@ def _ssim_map(a, b):
     mean_a = cv2.GaussianBlur(a, (11, 11), 1.5)
     mean_b = cv2.GaussianBlur(b, (11, 11), 1.5)
     ma, mb = mean_a ** 2, mean_b ** 2
-    covariance = cv2.GaussianBlur(a * b, (11, 11), 1.5) - mean_a * mean_b
-    va = cv2.GaussianBlur(a * a, (11, 11), 1.5) - ma
-    vb = cv2.GaussianBlur(b * b, (11, 11), 1.5) - mb
-    return ((2 * mean_a * mean_b + 6.5025) * (2 * covariance + 58.5225)
-            / ((ma + mb + 6.5025) * (va + vb + 58.5225)))
+    covariance = cv2.GaussianBlur(a * b, (11, 11), 1.5)
+    covariance -= mean_a * mean_b
+    va = cv2.GaussianBlur(a * a, (11, 11), 1.5)
+    va -= ma
+    vb = cv2.GaussianBlur(b * b, (11, 11), 1.5)
+    vb -= mb
+
+    # Reuse the scratch arrays while preserving the SSIM expression's operation order.
+    luminance = mean_a
+    luminance *= 2
+    luminance *= mean_b
+    luminance += 6.5025
+    covariance *= 2
+    covariance += 58.5225
+    luminance *= covariance
+
+    ma += mb
+    ma += 6.5025
+    va += vb
+    va += 58.5225
+    ma *= va
+    luminance /= ma
+    return luminance
 
 
 def _composite(rgba):
@@ -159,7 +216,7 @@ def pixel_evidence(first, second, *, upscaled):
             break
         scales.append(float(np.clip((fine_map if level == 0 else _ssim_map(ga, gb)).mean(), 0, 1)))
     ms_ssim = float(np.prod(scales) ** (1 / len(scales)))
-    min_tile_ssim = float(_tile_means(fine_map.astype(np.float64), tile, ys, xs).min())
+    min_tile_ssim = float(_tile_means(fine_map, tile, ys, xs).min())
 
     # Strong edges in one image with not even a weak edge nearby (2 px) in the other: an object
     # was added or removed. Softening (compression, resampling, upscaling) only weakens edges.
@@ -173,7 +230,7 @@ def pixel_evidence(first, second, *, upscaled):
     missing = (strong[0] & ~weak[1]) | (strong[1] & ~weak[0])
     edges = int(strong[0].sum() + strong[1].sum())
     edge_mismatch = float(missing.sum()) / edges if edges >= 200 else 0.0
-    max_tile_edge = float(_tile_means(missing.astype(np.float64), tile, ys, xs).max())
+    max_tile_edge = float(_tile_means(missing.view(np.uint8), tile, ys, xs).max())
 
     # Colour: global grade and regional colour change on coarse tiles (Lab, heavily blurred so
     # chroma noise and detail lost to resampling do not count; small local edits are caught by
@@ -183,7 +240,8 @@ def pixel_evidence(first, second, *, upscaled):
     diff = lab_a - lab_b
     color_shift = float(np.linalg.norm(diff.reshape(-1, 3).mean(axis=0)))
     coarse, cys, cxs = _tile_grid(h, w, 8)
-    max_tile_de = float(_tile_means(np.sqrt((diff ** 2).sum(-1)).astype(np.float64), coarse, cys, cxs).max())
+    np.square(diff, out=diff)
+    max_tile_de = float(_tile_means(np.sqrt(diff.sum(-1)), coarse, cys, cxs).max())
 
     # Composition: translation between frames (a slight re-crop rescaled to the same size).
     window = cv2.createHanningWindow((w, h), cv2.CV_32F)
@@ -234,10 +292,10 @@ def fine_evidence(first, second):
               for image in (first, second))
     ga, gb = cv2.GaussianBlur(la, (0, 0), 1.0), cv2.GaussianBlur(lb, (0, 0), 1.0)
     tile, ys, xs = _tile_grid(h, w, max(24, round(max(h, w) / 32)))
-    per_tile = _tile_means(np.abs(ga - gb).astype(np.float64), tile, ys, xs)
+    per_tile = _tile_means(np.abs(ga - gb), tile, ys, xs)
     max_tile, median_tile = float(per_tile.max()), float(np.median(per_tile))
     localization = max_tile / (median_tile + 0.5)
-    min_tile_ssim = float(_tile_means(_ssim_map(ga, gb).astype(np.float64), tile, ys, xs).min())
+    min_tile_ssim = float(_tile_means(_ssim_map(ga, gb), tile, ys, xs).min())
     kernel = np.ones((5, 5), np.uint8)
     strong, weak = [], []
     for g in (la, lb):
@@ -245,7 +303,7 @@ def fine_evidence(first, second):
         strong.append(cv2.Canny(smooth, 40, 120) > 0)
         weak.append(cv2.dilate(cv2.Canny(smooth, 10, 30), kernel) > 0)
     missing = (strong[0] & ~weak[1]) | (strong[1] & ~weak[0])
-    max_tile_edge = float(_tile_means(missing.astype(np.float64), tile, ys, xs).max())
+    max_tile_edge = float(_tile_means(missing.view(np.uint8), tile, ys, xs).max())
     components = {
         "fine_localized": min(_ramp(localization, FINE_LOC[0], FINE_LOC[1]), _ramp(max_tile, FINE_MAG[0], FINE_MAG[1])),
         "fine_structure": _ramp(FINE_SSIM[0] - min_tile_ssim, 0.0, FINE_SSIM[1]),
@@ -371,8 +429,7 @@ class ThumbnailVerifier:
     def __init__(self, data_dir, report_error):
         root = Path(data_dir).resolve()
 
-        @lru_cache(maxsize=24)
-        def thumbnail(path):
+        def load_thumbnail(path):
             if not path:
                 return None
             resolved = (root / path).resolve()
@@ -404,13 +461,10 @@ class ThumbnailVerifier:
                 report_error(path, "verify", str(exc))
                 return None
 
-        self.thumbnail = thumbnail
-
-        @lru_cache(maxsize=24)
-        def features(path):
-            return _features(thumbnail(path)[1])
-
-        self.features = features
+        thumbnails = _ImageCache(maxsize=24)
+        features = _ImageCache(maxsize=24)
+        self.thumbnail = lambda path: thumbnails.get(path, load_thumbnail, path)
+        self.features = lambda path, gray: features.get(path, _features, gray)
 
     def verify(self, a, b):
         ta, tb = self.thumbnail(a["thumb_path"]), self.thumbnail(b["thumb_path"])
@@ -465,10 +519,12 @@ class ThumbnailVerifier:
             return relation, min(0.999, 0.90 + 0.09 * ssim), ssim, details
 
         if min(gray_a.shape + gray_b.shape) >= 40:
-            crop = _crop(gray_a, gray_b, self.features(a["thumb_path"]), self.features(b["thumb_path"]))
+            features_a = self.features(a["thumb_path"], gray_a)
+            features_b = self.features(b["thumb_path"], gray_b)
+            crop = _crop(gray_a, gray_b, features_a, features_b)
             if crop:
                 return Relation.CROPPED, 0.90, ssim, details | crop
-            crop = _crop(gray_b, gray_a, self.features(b["thumb_path"]), self.features(a["thumb_path"]))
+            crop = _crop(gray_b, gray_a, features_b, features_a)
             if crop:
                 return Relation.CROPPED, 0.90, ssim, details | crop
 

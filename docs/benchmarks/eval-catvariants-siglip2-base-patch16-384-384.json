@@ -1,0 +1,117 @@
+{
+ "model": "google/siglip2-base-patch16-384",
+ "side": 384,
+ "embed_img_per_s": 44.2,
+ "test_split_images": 442,
+ "variants": {
+  "v0.1 baseline": {
+   "macro_f1": 0.685,
+   "per_category": {
+    "People": 0.875,
+    "Individual portraits": 0.462,
+    "Group photographs": 0.098,
+    "Animals": 0.924,
+    "Vehicles": 0.754,
+    "Home": 0.563,
+    "Logos": 0.952,
+    "Documents": 0.652,
+    "Screenshots": 0.881
+   }
+  },
+  "+ hidden classes": {
+   "macro_f1": 0.657,
+   "per_category": {
+    "People": 0.788,
+    "Individual portraits": 0.386,
+    "Group photographs": 0.098,
+    "Animals": 0.904,
+    "Vehicles": 0.743,
+    "Home": 0.44,
+    "Logos": 0.984,
+    "Documents": 0.674,
+    "Screenshots": 0.897
+   }
+  },
+  "+ hidden + people rules": {
+   "macro_f1": 0.806,
+   "per_category": {
+    "People": 0.921,
+    "Individual portraits": 0.806,
+    "Group photographs": 0.887,
+    "Animals": 0.904,
+    "Vehicles": 0.743,
+    "Home": 0.44,
+    "Logos": 0.984,
+    "Documents": 0.674,
+    "Screenshots": 0.897
+   }
+  },
+  "people rules + tuned thresholds (no hidden)": {
+   "macro_f1": 0.861,
+   "per_category": {
+    "People": 0.94,
+    "Individual portraits": 0.812,
+    "Group photographs": 0.896,
+    "Animals": 0.893,
+    "Vehicles": 0.756,
+    "Home": 0.629,
+    "Logos": 0.984,
+    "Documents": 0.938,
+    "Screenshots": 0.903
+   }
+  },
+  "people rules + tuned thresholds floored at 0.10": {
+   "macro_f1": 0.852,
+   "per_category": {
+    "People": 0.94,
+    "Individual portraits": 0.812,
+    "Group photographs": 0.887,
+    "Animals": 0.893,
+    "Vehicles": 0.754,
+    "Home": 0.561,
+    "Logos": 0.984,
+    "Documents": 0.938,
+    "Screenshots": 0.903
+   }
+  },
+  "+ hidden + people + tuned thresholds": {
+   "macro_f1": 0.857,
+   "per_category": {
+    "People": 0.94,
+    "Individual portraits": 0.812,
+    "Group photographs": 0.896,
+    "Animals": 0.893,
+    "Vehicles": 0.787,
+    "Home": 0.609,
+    "Logos": 0.968,
+    "Documents": 0.952,
+    "Screenshots": 0.857
+   }
+  },
+  "+ hidden + people + tuned + 10-shot references": {
+   "macro_f1": 0.869,
+   "per_category": {
+    "People": 0.94,
+    "Individual portraits": 0.806,
+    "Group photographs": 0.896,
+    "Animals": 0.893,
+    "Vehicles": 0.809,
+    "Home": 0.509,
+    "Logos": 1.0,
+    "Documents": 1.0,
+    "Screenshots": 0.968
+   }
+  }
+ },
+ "tuned_thresholds": {
+  "People": 0.68,
+  "Individual portraits": 0.27,
+  "Group photographs": 0.02,
+  "Animals": 0.31,
+  "Vehicles": 0.04,
+  "Home": 0.02,
+  "Logos": 0.07,
+  "Documents": 0.81,
+  "Screenshots": 0.05
+ }
+}

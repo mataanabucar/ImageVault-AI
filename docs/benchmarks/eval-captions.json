@@ -1,0 +1,70 @@
+{
+ "base": {
+  "model": "florence-community/Florence-2-base",
+  "beams": 3,
+  "img_per_s": 12.29,
+  "load_s": 10.8,
+  "peak_vram_gb": 3.47,
+  "object_recall": 0.431,
+  "hallucinated_objects_per_caption": 0.085,
+  "reference_similarity": 0.864,
+  "examples": [
+   "A bicycle parked in front of a wooden door.",
+   "A long wooden bench sitting on the side of a street.",
+   "A bed with a canopy over it in a room.",
+   "A living room filled with furniture and a flat screen television.",
+   "A blender sitting on top of a counter next to a cutting board."
+  ]
+ },
+ "base-greedy": {
+  "model": "florence-community/Florence-2-base",
+  "beams": 1,
+  "img_per_s": 16.92,
+  "load_s": 1.4,
+  "peak_vram_gb": 3.47,
+  "object_recall": 0.439,
+  "hallucinated_objects_per_caption": 0.1,
+  "reference_similarity": 0.858,
+  "examples": [
+   "A bicycle parked in front of a wooden door.",
+   "A long wooden bench sitting on the side of a street.",
+   "A bed with a canopy over it in a room.",
+   "A living room filled with furniture and a wooden wall.",
+   "A blender sitting on top of a counter next to a cutting board."
+  ]
+ },
+ "large": {
+  "model": "florence-community/Florence-2-large",
+  "beams": 3,
+  "img_per_s": 0.5,
+  "load_s": 3.3,
+  "peak_vram_gb": 7.43,
+  "object_recall": 0.431,
+  "hallucinated_objects_per_caption": 0.11,
+  "reference_similarity": 0.866,
+  "examples": [
+   "A bicycle parked in front of a wooden door.",
+   "A long wooden bench sitting on the side of a street.",
+   "A bed with a canopy over it in a room.",
+   "A living room filled with furniture and a television.",
+   "A blender sitting on top of a counter next to a cutting board."
+  ]
+ },
+ "qwen": {
+  "model": "Qwen/Qwen3-VL-2B-Instruct",
+  "beams": null,
+  "img_per_s": 5.47,
+  "load_s": 8.0,
+  "peak_vram_gb": 4.24,
+  "object_recall": 0.481,
+  "hallucinated_objects_per_caption": 0.14,
+  "reference_similarity": 0.743,
+  "examples": [
+   "A green bicycle is parked against a weathered, wooden door in an old, stone-walled building.",
+   "A wooden structure made of long, stacked planks lies on a paved sidewalk in a cluttered outdoor area with various items and people in the background.",
+   "A bedroom with a four-poster bed covered in white mosquito netting, viewed through a wooden door.",
+   "A vintage-style living room with wood-paneled walls, a checkered floor, a floral-patterned couch, and a retro television set.",
+   "A blender sits on a granite countertop next to a bottle of tequila, a lime, a knife, and a glass of margarita."
+  ]
+ }
+}

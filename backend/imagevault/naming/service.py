@@ -142,7 +142,7 @@ def _descriptions(conn, ids, generator):
 
 
 def _generator(options):
-    return describe.DETAILED_GENERATOR if options.mode == "detailed" else describe.FAST_GENERATOR
+    return describe.detailed_generator() if options.mode == "detailed" else describe.FAST_GENERATOR
 
 
 # --------------------------------------------------------------------------- apply
@@ -232,6 +232,7 @@ def _resolve_collisions(conn, export_id, options):
     plan or present on disk gets a deterministic suffix (-1, -2 ... or the content's short hash)."""
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS ws_naming_names(path TEXT PRIMARY KEY) WITHOUT ROWID")
     conn.execute("DELETE FROM ws_naming_names")
+    hints: dict = {}
     conflicts = 0
     for manual in ("=", "<>"):
         last = 0
@@ -248,7 +249,7 @@ def _resolve_collisions(conn, export_id, options):
             for row in rows:
                 last = row["id"]
                 wanted = Path(row["dest_path"]).parent / (row["desired_name"] or Path(row["dest_path"]).name)
-                final, collided = _free_name(conn, wanted, row["blake3"], options)
+                final, collided = _free_name(conn, wanted, row["blake3"], options, hints)
                 conn.execute("INSERT INTO ws_naming_names VALUES (?)", (_key(final),))
                 note = COLLISION + wanted.name if collided else None
                 if (row["note"] or "").startswith(_CHANGED):
@@ -264,7 +265,10 @@ def _taken(conn, path) -> bool:
                 or conn.execute("SELECT 1 FROM ws_naming_names WHERE path=?", (_key(path),)).fetchone())
 
 
-def _free_name(conn, wanted: Path, blake3: str, options) -> tuple[Path, bool]:
+def _free_name(conn, wanted: Path, blake3: str, options, hints: dict | None = None) -> tuple[Path, bool]:
+    """First free name: wanted, then (hash and) -1, -2, ... . ``hints`` remembers the last number found per
+    base during one pass; names below it were already taken and stay taken, so results are identical while
+    thousands of identical names stay linear instead of quadratic."""
     if not _taken(conn, wanted):
         return wanted, False
     base = wanted
@@ -272,9 +276,13 @@ def _free_name(conn, wanted: Path, blake3: str, options) -> tuple[Path, bool]:
         base = wanted.with_name(f"{wanted.stem}{options.separator.strip() or '-'}{blake3[:8]}{wanted.suffix}")
         if not _taken(conn, base):
             return base, True
-    for number in range(1, 10_000):
+    key = _key(base)
+    start = hints.get(key, 1) if hints is not None else 1
+    for number in range(start, 10_000):
         candidate = numbered(base, number)
         if not _taken(conn, candidate):
+            if hints is not None:
+                hints[key] = number + 1
             return candidate, True
     raise FileExistsError(f"No available filename for {wanted}")
 
@@ -501,7 +509,7 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
         part = ids[start:start + _CHUNK]
         cached |= {row[0] for row in conn.execute(f"""
             SELECT content_id FROM content_descriptions WHERE generator=? AND status IN ('ok','empty')
-            AND content_id IN ({','.join('?' * len(part))})""", (describe.DETAILED_GENERATOR, *part))}
+            AND content_id IN ({','.join('?' * len(part))})""", (describe.detailed_generator(), *part))}
     todo = [r for r in targets if force or r["content_id"] not in cached]
     stats["cached"] = len(targets) - len(todo)
     stats["model"] = describe.CAPTION_MODEL
@@ -515,7 +523,7 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
         stats["model_error"] = f"{type(exc).__name__}: {exc}"
         now = utcnow()
         with transaction(conn):
-            _store(conn, [_row(r["content_id"], describe.DETAILED_GENERATOR,
+            _store(conn, [_row(r["content_id"], describe.detailed_generator(),
                                describe.Description("error", error=f"caption model unavailable: {exc}"), now)
                           for r in todo])
         stats["failed"] += len(todo)
@@ -550,7 +558,7 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
                                                 ocr_text=(recognised or None))
         now = utcnow()
         with transaction(conn):
-            _store(conn, [_row(k, describe.DETAILED_GENERATOR, d, now) for k, d in results.items()])
+            _store(conn, [_row(k, describe.detailed_generator(), d, now) for k, d in results.items()])
         stats["generated"] += sum(d.status != "error" for d in results.values())
         stats["failed"] += sum(d.status == "error" for d in results.values())
         stats["ocr"] += sum(1 for v in ocr.values() if v)

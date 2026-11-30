@@ -17,7 +17,16 @@ def _job_row(conn, job_id):
 
 @router.post("/scan", response_model=Job)
 def submit_scan(request: ScanRequest, conn=Depends(get_conn)):
-    job_id = get_runner().submit("scan", request.model_dump())
+    # Automatic workflow: scan -> exact + visual duplicates -> classify new images (and faces) -> indexes.
+    # It never approves duplicate groups or runs a copy.
+    from ...config import get_settings
+    prefs = get_settings().prefs
+    params = request.model_dump()
+    if params["run_dedup"] is None:
+        params["run_dedup"] = prefs.auto_detect_duplicates
+    if params["run_ai"] is None:
+        params["run_ai"] = prefs.auto_classify
+    job_id = get_runner().submit("scan", params)
     return job_from_row(_job_row(conn, job_id))
 
 

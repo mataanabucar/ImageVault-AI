@@ -25,6 +25,8 @@ class ResourceLimits:
     hdd_scan_workers: int = 1          # per mechanical drive
     ssd_scan_workers: int = 4
     allow_gpu: bool = True
+    scan_cpu_slots: int = 0            # 0 = auto: cpu_workers, capped by CPU count and the scanner RAM budget
+    scan_cpu_processes: bool = True    # process buffered images outside the scanner's GIL
 
 
 @dataclass
@@ -41,6 +43,14 @@ class ProcessingPrefs:
     dedup_profile: str = "balanced"    # conservative|balanced|aggressive (dedup.profiles)
     classification_model: str = "google/siglip2-base-patch16-224"
     face_grouping_enabled: bool = False
+    face_detection_max_side: int = 1024   # faces: decode sources up to this size (thumbnail size = thumbnails only)
+    performance_profile: str = "balanced"  # low_resource|balanced|max_performance|max_accuracy|custom (performance.py)
+    inference_runtime: str = "pytorch"     # stable default; alternatives are benchmarked, not adopted (docs)
+    caption_model: str = "florence-community/Florence-2-base"
+    caption_beams: int = 3                 # 1 = greedy: 38 % faster, slightly more hallucinated objects (eval_captions)
+    # Automatic workflow after each scan (never approves duplicates or runs a copy)
+    auto_detect_duplicates: bool = True
+    auto_classify: bool = False
     # Bulk review of redundant derivatives (archive exclusion only; never source removal)
     bulk_review_min_confidence: float = 0.9
     bulk_review_classes: str = ("compressed_derivative,web_optimized_derivative,resized_derivative,"

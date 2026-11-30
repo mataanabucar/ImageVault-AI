@@ -188,10 +188,36 @@ def query_page(conn, query, hits=None):
     # exclusions UI a stable key and cannot collide with an indexed content ID.
     # Rank matching paths so a path or source filter keeps its matching evidence.
     base = f"FROM {tables} WHERE {conditions}"
+    sort = "hit_order" if hits is not None else _SORTS[query.sort]
+    if hits is None:
+        # v0.2.0: choose each image's representative file from a narrow row set (served by the covering
+        # index ix_files_gallery), join full rows only for representatives, and compute the total in the
+        # same pass. Same rows and order as the general query below (test_v020_scalability).
+        # files.content_id is a foreign key (enforced), so coalesce(c.id,-f.id) equals
+        # coalesce(f.content_id,-f.id): skip the contents join when no filter needs contents columns.
+        narrow = base if "c." in conditions else f"FROM files f WHERE {conditions}"
+        key = "coalesce(c.id,-f.id)" if "c." in conditions else "coalesce(f.content_id,-f.id)"
+        rows = conn.execute(
+            f"""WITH matched AS (
+                SELECT {key} AS content_id, f.id AS file_id,
+                    row_number() OVER (PARTITION BY {key}
+                                      ORDER BY f.excluded,f.origin_score DESC,f.id) AS rank
+                {narrow}
+            )
+            SELECT m.content_id,f.id AS file_id,f.path,f.name,c.format,c.width,c.height,
+                coalesce(c.size,f.size) AS size,c.capture_time,f.mtime_ns,coalesce(c.capture_time,{_MTIME}) AS image_date,
+                f.first_seen_at,c.quality_score,f.origin,f.origin_score,f.excluded,c.people_count,
+                NULL AS semantic_score,NULL AS hit_order,count(*) OVER () AS total_rows
+            FROM matched m JOIN files f ON f.id=m.file_id LEFT JOIN contents c ON c.id=f.content_id
+            WHERE m.rank=1 ORDER BY {sort},m.content_id LIMIT ? OFFSET ?""",
+            (*args, query.limit, query.offset),
+        ).fetchall()
+        total = rows[0]["total_rows"] if rows else (conn.execute(
+            f"SELECT count(DISTINCT coalesce(c.id,-f.id)) {base}", args).fetchone()[0] if query.offset else 0)
+        return _page(conn, query, rows, total)
     total = conn.execute(
         f"SELECT count(DISTINCT coalesce(c.id,-f.id)) {base}", args
     ).fetchone()[0]
-    sort = "hit_order" if hits is not None else _SORTS[query.sort]
     rows = conn.execute(
         f"""WITH ranked AS (
             SELECT coalesce(c.id,-f.id) AS content_id,f.id AS file_id,
@@ -207,6 +233,10 @@ def query_page(conn, query, hits=None):
             LIMIT ? OFFSET ?""",
         (*args, query.limit, query.offset),
     ).fetchall()
+    return _page(conn, query, rows, total)
+
+
+def _page(conn, query, rows, total):
     items = []
     for row in rows:
         content_id = row["content_id"]
@@ -215,7 +245,7 @@ def query_page(conn, query, hits=None):
             "SELECT count(*) FROM files WHERE content_id=? AND status<>'missing'", (content_id,)
         ).fetchone()[0]
         items.append(ImageItem(
-            **dict(row), mtime=_mtime(row["mtime_ns"]), file_count=file_count or 1,
+            **{k: row[k] for k in row.keys() if k != "total_rows"}, mtime=_mtime(row["mtime_ns"]), file_count=file_count or 1,
             dup_group_id=group["group_id"] if group else None, dup_role=group["role"] if group else None,
             category_ids=_categories(conn, content_id), thumb_url=f"/api/thumbs/{content_id}",
         ))

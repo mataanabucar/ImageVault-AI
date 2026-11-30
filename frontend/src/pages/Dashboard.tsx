@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import type { SystemMetrics } from "../api/types";
 import { NotReady, PageHead, Q, Sparkline, fmtBytes, fmtDate, fmtNum } from "../components/common";
 import { JobProgress, activeJobOf, useJobs } from "../components/jobs";
+import { LiveStages } from "../components/PerformanceSettings";
 
 const N = 60;
 type Hist = { cpu: number[]; ram: number[]; gpu: number[]; vram: number[]; disk: number[]; ips: number[] };
@@ -101,6 +102,7 @@ export default function Dashboard() {
           </div>
         );
       }}</Q>
+      <LiveStages />
     </div>
   );
 }

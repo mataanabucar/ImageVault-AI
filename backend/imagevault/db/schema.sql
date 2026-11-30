@@ -112,6 +112,8 @@ CREATE INDEX IF NOT EXISTS ix_files_size ON files(size);
 CREATE INDEX IF NOT EXISTS ix_files_status ON files(status);
 CREATE INDEX IF NOT EXISTS ix_files_origin ON files(origin, excluded);
 CREATE INDEX IF NOT EXISTS ix_files_dir ON files(dir_path);
+-- v0.2.0: covers the gallery's default filter and representative-file choice (index-only scan).
+CREATE INDEX IF NOT EXISTS ix_files_gallery ON files(origin, excluded, status, content_id, origin_score);
 
 -- Directories pruned during discovery (with the reason) so the user can review/override.
 CREATE TABLE IF NOT EXISTS excluded_dirs (

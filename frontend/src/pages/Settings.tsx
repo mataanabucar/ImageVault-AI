@@ -4,6 +4,7 @@ import { api } from "../api/client";
 import type { SettingsMap } from "../api/types";
 import { Badge, NotReady, PageHead, Q, errMsg, fmtBytes, fmtDate, useTheme, useToast } from "../components/common";
 import ResetPanel from "../components/ResetPanel";
+import { ModelsPanel, PerformancePanel, ResourceControls } from "../components/PerformanceSettings";
 
 function SettingField({ k, v, onChange }: { k: string; v: unknown; onChange: (v: unknown) => void }) {
   const label = k.replace(/_/g, " ");
@@ -116,7 +117,10 @@ export default function SettingsPage() {
         <button className={`btn ${theme === "dark" ? "active" : ""}`} onClick={() => setTheme("dark")}>Dark</button>
         <button className={`btn ${theme === "light" ? "active" : ""}`} onClick={() => setTheme("light")}>Light</button>
       </div></div>
-      <SettingsForm />
+      <PerformancePanel />
+      <ResourceControls />
+      <ModelsPanel />
+      <details className="panel"><summary className="ph" style={{ cursor: "pointer" }}><h3>Advanced settings (all values)</h3></summary><SettingsForm /></details>
       <Hardware />
       <ActivityLog />
       <JobErrorsPanel />

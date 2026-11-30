@@ -1,6 +1,11 @@
 """Optional local face grouping (lead-owned): YuNet detection + SFace embeddings (OpenCV Zoo,
-MIT / Apache-2.0). Runs on SSD thumbnails. Online centroid clustering with a conservative
-threshold (stricter than SFace's 0.363 match threshold) to avoid merging different people.
+MIT / Apache-2.0). Online centroid clustering with a conservative threshold (stricter than SFace's
+0.363 match threshold) to avoid merging different people.
+
+Detection input (v0.2.0): images that contain people are decoded read-only from the source at up to
+``prefs.face_detection_max_side`` pixels (JPEG DCT draft scaling keeps this cheap), falling back to the
+SSD thumbnail. On COCO val2017 people images, 640 px input raised visible-face recall from 0.515 to
+0.688 (small faces 0.335 -> 0.565) versus 384 px thumbnails (tools/eval_ai.py faces).
 """
 from __future__ import annotations
 
@@ -12,11 +17,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from .. import perf
 from ..config import get_settings
 from ..db.database import transaction, utcnow
 
 CLUSTER_THRESHOLD = 0.42
 MIN_FACE_PX = 20
+DEFAULT_MAX_SIDE = 1024
 _local = threading.local()
 
 
@@ -60,6 +67,60 @@ def detect_faces(img: Image.Image) -> list[tuple[list[float], float, np.ndarray 
     return out
 
 
+def _source_image(conn: sqlite3.Connection, content_id: int, max_side: int, st) -> Image.Image | None:
+    """Decode the content's source file read-only at no more than max_side pixels (JPEG draft scaling).
+    The opened handle must still be the indexed file version (final path, size, mtime) outside every
+    forbidden root; otherwise the thumbnail is used."""
+    import os
+    import stat as stat_mod
+    from PIL import ImageOps
+    from .. import safety
+    from ..scanner.discovery import forbidden, forbidden_roots
+    roots = forbidden_roots(conn, st.data_dir)
+    for row in conn.execute("""SELECT f.path,f.size,f.mtime_ns,s.path AS source_root FROM files f
+                               JOIN sources s ON s.id=f.source_id
+                               WHERE f.content_id=? AND f.status NOT IN ('missing','error')
+                               ORDER BY f.excluded, f.origin_score DESC, f.id LIMIT 4""", (content_id,)):
+        path = row["path"]
+        if forbidden(path, roots):
+            continue
+        try:
+            with safety.open_source_readonly(path) as stream:
+                info = os.fstat(stream.fileno())
+                final = safety.file_final_path(stream)
+                if (not stat_mod.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns) != (row["size"], row["mtime_ns"])
+                        or final != Path(path) or forbidden(str(final), roots)
+                        or not safety.is_within(final, Path(row["source_root"]).absolute())):
+                    continue
+                with Image.open(stream) as im:
+                    if im.width * im.height > st.prefs.max_decode_pixels:
+                        continue
+                    if im.format == "JPEG":
+                        im.draft("RGB", (max_side, max_side))
+                    im.load()
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                after = os.fstat(stream.fileno())
+                if (after.st_size, after.st_mtime_ns) != (info.st_size, info.st_mtime_ns):
+                    continue
+                im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+                return im
+        except Exception:
+            continue
+    return None
+
+
+def _face_input(conn: sqlite3.Connection, row, st) -> Image.Image | None:
+    max_side = int(getattr(st.prefs, "face_detection_max_side", DEFAULT_MAX_SIDE) or 0)
+    if max_side > st.prefs.thumbnail_size:
+        image = _source_image(conn, row["id"], max_side, st)
+        if image is not None:
+            return image
+    if not row["thumb_path"]:
+        return None
+    with Image.open(st.data_dir / row["thumb_path"]) as im:
+        return im.convert("RGB")
+
+
 def _centroids(conn: sqlite3.Connection) -> tuple[list[int], np.ndarray]:
     ids, vecs = [], []
     for (cid,) in conn.execute("SELECT id FROM face_clusters"):
@@ -77,15 +138,20 @@ def process_contents(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> int:
     ids, cents = _centroids(conn)
     n = 0
     now = utcnow()
+    detected = []
+    # Read and detect outside the write transaction (source reads can be slow on HDDs).
+    for r in rows:
+        try:
+            with perf.stage("faces.load_input"):
+                im = _face_input(conn, r, st)
+            if im is None:
+                continue
+            with perf.stage("faces.detect_embed"):
+                detected.append((r, detect_faces(im)))
+        except Exception:
+            continue
     with transaction(conn):
-        for r in rows:
-            if not r["thumb_path"]:
-                continue
-            try:
-                with Image.open(st.data_dir / r["thumb_path"]) as im:
-                    faces = detect_faces(im)
-            except Exception:
-                continue
+        for r, faces in detected:
             conn.execute("DELETE FROM faces WHERE content_id=? AND user_assigned=0", (r["id"],))
             for bbox, score, emb in faces:
                 cluster = None

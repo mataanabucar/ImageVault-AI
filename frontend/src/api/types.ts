@@ -196,3 +196,15 @@ export interface ResetResult {
   rows_deleted: Record<string, number>; thumbnails_deleted: number; manifests_deleted: number; skipped: string[];
   backup_path: string | null; reserved_export_roots: string[];
 }
+
+export interface PerformanceProfile { id: string; label: string; limits: Record<string, unknown>; prefs: Record<string, unknown> }
+export interface HardwareInfo { cpu_threads: number; cpu_cores: number; ram_gb: number; gpu: string | null; vram_gb: number | null; cuda: boolean }
+export interface QuickBenchmark { at: string; hardware: HardwareInfo; scan_scaling: { slots: number; images_per_s: number }[]; gpu_batch: { batch: number; images_per_s: number }[] }
+export interface ModelInfo { id: string; role: string; stage: number; status: string; license: string; download_gb: number; vram_gb: number; measured: string }
+export interface PerformanceOverview {
+  hardware: HardwareInfo; active_profile: string; profiles: PerformanceProfile[]; benchmark: QuickBenchmark | null;
+  recommendation: { profile: string; label: string; reasons: string[]; settings: { limits: Record<string, unknown>; prefs: Record<string, unknown> } };
+  models: ModelInfo[];
+}
+export interface StageMetric { calls: number; busy_s: number; max_ms: number; items: number; bytes: number; ms_per_item: number | null; items_per_busy_s: number | null }
+export interface StageSnapshot { elapsed_s: number; stages: Record<string, StageMetric> }

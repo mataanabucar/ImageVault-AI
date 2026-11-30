@@ -1,0 +1,12 @@
+{
+ "max_side": 640,
+ "adaptive": false,
+ "images": 705,
+ "img_per_s": 85.6,
+ "visible_faces": 507,
+ "recall": 0.688,
+ "small_face_recall": 0.565,
+ "small_faces": 340,
+ "unmatched_detections": 108,
+ "detections": 457
+}

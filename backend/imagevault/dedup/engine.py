@@ -3,14 +3,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager
+from functools import lru_cache
+from queue import Empty, SimpleQueue
+from threading import Condition, Event, get_ident
 
+from .. import perf
 from ..db.database import transaction, utcnow
+from ..jobs.context import JobCancelled
 from ..quality.recommend import file_preference, recommend
 from ..quality.context import content_context
 from .candidates import HashIndex, embedding_proposals, signatures
 from .profiles import get_profile, variation_verdict
-from .relations import (DUPLICATE_RELATIONS, EVIDENCE_VERSION, LOCAL_VERIFICATION_VERSION, Relation,
+from .relations import (DUPLICATE_RELATIONS, EVIDENCE_VERSION, FINE_EDGE, LOCAL_VERIFICATION_VERSION, Relation,
                         ThumbnailVerifier, distance, local_pixel_verifier, strongest_signal)
 
 ALGO_VERSION = LOCAL_VERIFICATION_VERSION
@@ -95,28 +102,104 @@ def _cached_pair(conn, a, b, inputs, profile):
 
 def _verify_pairs(conn, ctx, settings):
     index = HashIndex(conn, settings.prefs)
-    verifier = ThumbnailVerifier(settings.data_dir, ctx.error)
-    compare_pixels = local_pixel_verifier(conn, settings, ctx.error, ctx.check)
+    workers = max(1, settings.limits.cpu_workers)
+    owner = get_ident()
+    stopping = Event()
+    errors = SimpleQueue()
+    ram_bytes = max(1, int(settings.limits.ram_budget_gb * 1024 ** 3))
+    cache_bytes = ram_bytes // 8
+    active_budget = ram_bytes - cache_bytes
+    memory = Condition()
+    active_bytes = 0
+
+    def stop_workers():
+        with memory:
+            stopping.set()
+            memory.notify_all()
+
+    # JobContext can write to its own SQLite connection.
+    def report_error(*error):
+        if get_ident() == owner:
+            ctx.error(*error)
+        else:
+            errors.put(error)
+
+    def drain_errors():
+        while True:
+            try:
+                error = errors.get_nowait()
+            except Empty:
+                return
+            ctx.error(*error)
+
+    def check_source():
+        if get_ident() == owner:
+            try:
+                ctx.check()
+            except JobCancelled:
+                stop_workers()
+                raise
+        elif stopping.is_set():
+            raise JobCancelled()
+
+    @contextmanager
+    def reserve_pixels(a, b):
+        nonlocal active_bytes
+        # Allow for source decode/conversion buffers, then RGBA views and evidence scratch
+        # at the normalized resolution. Cache hits may outlive their cache entries.
+        pixels = (row["width"] * row["height"] for row in (a, b))
+        estimated_bytes = sum(32 * area + 40 * min(area, FINE_EDGE ** 2) for area in pixels)
+        # Oversized pairs occupy the whole budget and run by themselves.
+        reserved = min(estimated_bytes, active_budget)
+        with memory:
+            memory.wait_for(lambda: stopping.is_set() or active_bytes + reserved <= active_budget)
+            if stopping.is_set():
+                raise JobCancelled()
+            active_bytes += reserved
+        try:
+            check_source()
+            yield
+        finally:
+            with memory:
+                active_bytes -= reserved
+                memory.notify_all()
+
+    verifier = ThumbnailVerifier(settings.data_dir, report_error)
+    compare_pixels = local_pixel_verifier(settings, report_error, check_source, cache_bytes=cache_bytes)
     profile = get_profile(settings.prefs.dedup_profile)
     reused = [0]
 
-    def verify(a, b):
+    @lru_cache(maxsize=128)
+    def pixel_sources(key):
+        return tuple(conn.execute(f"""
+            SELECT f.path,f.size,f.mtime_ns,s.path AS root FROM files f
+            JOIN sources s ON s.id=f.source_id WHERE f.content_id=? AND {_ELIGIBLE_FILE}
+            ORDER BY f.id LIMIT 8
+        """, (key,)))
+
+    def prepare(a, b):
         inputs = _pair_inputs(a, b)
         cached = _cached_pair(conn, a, b, inputs, profile)
         if cached is not None:
             reused[0] += 1
-            conn.execute("INSERT OR IGNORE INTO ws_b_pairs VALUES (?,?,?,?,?,?,?,?)",
-                         tuple(cached[k] for k in ("a_id", "b_id", "phash_dist", "pdq_dist", "ssim", "relation",
-                                                   "confidence", "details_json")))
-            return
-        result = verifier.verify(a, b)
+            perf.record("dedup.pair_cache_hit", 0.0)
+            cached = tuple(cached[k] for k in ("a_id", "b_id", "phash_dist", "pdq_dist", "ssim", "relation",
+                                               "confidence", "details_json"))
+        return a, b, inputs, cached
+
+    def compute(a, b, inputs, a_sources, b_sources):
+        check_source()
+        with perf.stage("dedup.verify_thumbnail"):
+            result = verifier.verify(a, b)
         if result is None:
             return
         relation, confidence, ssim, details = result
         details["inputs"] = inputs
         if relation in DUPLICATE_RELATIONS:
-            evidence = compare_pixels(a, b, upscaled=relation == Relation.UPSCALED or
-                                      max(a["upscale_score"] or 0, b["upscale_score"] or 0) >= 0.48)
+            with reserve_pixels(a, b), perf.stage("dedup.verify_full_image"):
+                evidence = compare_pixels(a["id"], b["id"], a_sources, b_sources,
+                                          upscaled=relation == Relation.UPSCALED or
+                                          max(a["upscale_score"] or 0, b["upscale_score"] or 0) >= 0.48)
             if evidence is None:
                 details["max_tile_mae"] = None
                 relation, confidence = Relation.SIMILAR, 0.80
@@ -132,45 +215,100 @@ def _verify_pairs(conn, ctx, settings):
                     relation, confidence = (Relation.SIMILAR if same_second else Relation.EDITED), 0.86
         pa, da = signatures(a)
         pb, db = signatures(b)
-        conn.execute("INSERT OR IGNORE INTO ws_b_pairs VALUES (?,?,?,?,?,?,?,?)",
-                     (a["id"], b["id"], distance(pa, pb), distance(da, db),
-                      ssim, relation, confidence, json.dumps(details)))
+        return (a["id"], b["id"], distance(pa, pb), distance(da, db),
+                ssim, relation, confidence, json.dumps(details))
+
+    def compute_args(a, b, inputs):
+        return a, b, inputs, pixel_sources(a["id"]), pixel_sources(b["id"])
+
+    def store(row):
+        if row is not None:
+            conn.execute("INSERT OR IGNORE INTO ws_b_pairs VALUES (?,?,?,?,?,?,?,?)", row)
+
+    def verify(a, b):
+        a, b, inputs, cached = prepare(a, b)
+        row = cached if cached is not None else compute(*compute_args(a, b, inputs))
+        check_source()
+        store(row)
 
     verify.reused = reused
+
+    def store_next(pending):
+        row, future = pending.popleft()
+        if future is not None:
+            while not wait((future,), timeout=0.05).done:
+                check_source()
+                drain_errors()
+            row = future.result()
+        check_source()
+        drain_errors()
+        store(row)
+
+    def verify_batch(pool, pairs):
+        if pool is None:
+            for a, b, inputs, cached in pairs:
+                check_source()
+                row = cached if cached is not None else compute(*compute_args(a, b, inputs))
+                check_source()
+                store(row)
+            return
+        # Keep the submission window bounded and drain it in proposal order.
+        pending = deque()
+        for a, b, inputs, cached in pairs:
+            check_source()
+            future = None if cached is not None else pool.submit(compute, *compute_args(a, b, inputs))
+            pending.append((cached, future))
+            if len(pending) >= 2 * workers:
+                store_next(pending)
+        while pending:
+            store_next(pending)
 
     total = conn.execute("SELECT count(*) FROM ws_b_contents").fetchone()[0]
     ctx.progress(done=0, total=total, stage="verify")
     last = 0
     done = 0
-    while True:
-        rows = conn.execute("SELECT * FROM ws_b_contents WHERE id>? ORDER BY id LIMIT 32", (last,)).fetchall()
-        if not rows:
-            break
-        # Deferred BEGIN lets this batch update temp tables while the job
-        # context records errors independently in the main database.
-        conn.execute("BEGIN")
-        with conn:
-            for b in rows:
-                ctx.check()
-                last = b["id"]
-                thumb = verifier.thumbnail(b["thumb_path"])
-                proposals = {}
-                for key, crop in index.proposals(b, thumb[1] if thumb is not None else None):
-                    proposals[key] = crop or proposals.get(key, False)
-                if b["format"] in {"raw", "jpeg"} and b["capture_time"] and b["camera_model"]:
-                    for (key,) in conn.execute("""
-                        SELECT id FROM ws_b_contents WHERE format=? AND capture_time=? AND camera_model=?
-                        AND id<? ORDER BY id DESC LIMIT 64
-                    """, ("jpeg" if b["format"] == "raw" else "raw", b["capture_time"], b["camera_model"], last)):
-                        proposals[key] = True
-                for key, extra in proposals.items():
-                    ctx.check()
-                    a = _content(conn, key)
-                    if extra or index.within_radius(a, b):
-                        verify(a, b)
-                done += 1
-        ctx.progress(done=done, stage="verify")
-        ctx.checkpoint({"stage": "verify", "through_content_id": last, "restart_stage": True})
+    pool = ThreadPoolExecutor(max_workers=workers) if workers > 1 else None
+    try:
+        while True:
+            rows = conn.execute("SELECT * FROM ws_b_contents WHERE id>? ORDER BY id LIMIT 32", (last,)).fetchall()
+            if not rows:
+                break
+            # Deferred BEGIN lets this batch update temp tables while the job
+            # context records errors independently in the main database.
+            conn.execute("BEGIN")
+            with conn:
+                pairs = []
+                pixel_sources.cache_clear()
+                for b in rows:
+                    check_source()
+                    last = b["id"]
+                    with perf.stage("dedup.candidates"):
+                        thumb = verifier.thumbnail(b["thumb_path"])
+                        proposals = {}
+                        for key, crop in index.proposals(b, thumb[1] if thumb is not None else None):
+                            proposals[key] = crop or proposals.get(key, False)
+                    if b["format"] in {"raw", "jpeg"} and b["capture_time"] and b["camera_model"]:
+                        for (key,) in conn.execute("""
+                            SELECT id FROM ws_b_contents WHERE format=? AND capture_time=? AND camera_model=?
+                            AND id<? ORDER BY id DESC LIMIT 64
+                        """, ("jpeg" if b["format"] == "raw" else "raw", b["capture_time"], b["camera_model"], last)):
+                            proposals[key] = True
+                    for key, extra in proposals.items():
+                        check_source()
+                        a = _content(conn, key)
+                        if extra or index.within_radius(a, b):
+                            pairs.append(prepare(a, b))
+                verify_batch(pool, pairs)
+                done += len(rows)
+            ctx.progress(done=done, stage="verify")
+            ctx.checkpoint({"stage": "verify", "through_content_id": last, "restart_stage": True})
+    except BaseException:
+        stop_workers()
+        raise
+    finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
+    pixel_sources.cache_clear()
 
     budget = int(max(1, settings.limits.ram_budget_gb) * 1024 ** 3 * 0.04)
     for a, b in embedding_proposals(conn, ctx, budget):
@@ -497,14 +635,20 @@ def _backfill_blockiness(conn, ctx, settings):
 
 
 def run_dedup(conn, ctx, settings) -> dict:
-    _stage_contents(conn)
-    verify = _verify_pairs(conn, ctx, settings)
-    _backfill_blockiness(conn, ctx, settings)
-    _clusters(conn, ctx)
-    _make_groups(conn, ctx, verify, get_profile(settings.prefs.dedup_profile))
+    with perf.stage("dedup.stage_contents", 0):
+        _stage_contents(conn)
+    with perf.stage("dedup.verify_total", 0):
+        verify = _verify_pairs(conn, ctx, settings)
+    with perf.stage("dedup.blockiness_backfill", 0):
+        _backfill_blockiness(conn, ctx, settings)
+    with perf.stage("dedup.clusters", 0):
+        _clusters(conn, ctx)
+    with perf.stage("dedup.groups_recommend", 0):
+        _make_groups(conn, ctx, verify, get_profile(settings.prefs.dedup_profile))
     ctx.check()
     ctx.progress(stage="publish")
-    _publish(conn)
+    with perf.stage("dedup.publish", 0):
+        _publish(conn)
     result = {key: conn.execute(sql).fetchone()[0] for key, sql in {
         "pairs": "SELECT count(*) FROM dup_pairs",
         "exact_groups": "SELECT count(*) FROM dup_groups WHERE kind='exact'",

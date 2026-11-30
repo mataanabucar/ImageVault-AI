@@ -108,7 +108,7 @@ export default function Sources() {
   });
   const del = useMutation({ mutationFn: (id: number) => api.deleteSource(id), onSuccess: () => { inv(); toast("ok", "Removed from index. Files on disk were not touched."); }, onError: (e) => toast("err", errMsg(e)) });
   const scan = useMutation({
-    mutationFn: (b: { source_ids?: number[]; mode: "incremental" | "full" }) => api.scan({ ...b, run_dedup: true }),
+    mutationFn: (b: { source_ids?: number[]; mode: "incremental" | "full" }) => api.scan(b),   // stages follow Settings > Automatic workflow
     onSuccess: (j) => { inv(); toast("ok", `Scan job #${j.id} started`); }, onError: (e) => toast("err", errMsg(e)),
   });
   const nameOf = (id: number) => sources.data?.find((x) => x.id === id)?.path ?? `#${id}`;

@@ -1,6 +1,7 @@
 """Disk-backed bounded multi-index hashing and optional semantic proposals."""
 from __future__ import annotations
 
+import json
 import math
 
 import cv2
@@ -53,14 +54,26 @@ class HashIndex:
     def _lookup(self, kind, value, bits, aspect, *, fuzzy=False):
         hits = {}
         probes = [0] + ([1 << index for index in range(bits)] if fuzzy else [])
-        for band, key in _bands(value, bits):
-            for xor in probes:
-                rows = self.conn.execute("""
-                    SELECT id FROM ws_b_bands WHERE kind=? AND aspect=? AND band=? AND value=?
+        buckets = [(band, key ^ xor, 1 if xor else 2)
+                   for band, key in _bands(value, bits) for xor in probes]
+        # Keep LIMIT inside each indexed seek so even a hot bucket costs at
+        # most _BUCKET_LIMIT rows. JSON carries the probes and streams each
+        # bounded list back in one statement.
+        rows = self.conn.execute("""
+            SELECT candidates.value, json_extract(probes.value, '$[2]')
+            FROM json_each(?) AS probes
+            CROSS JOIN json_each((
+                SELECT json_group_array(id) FROM (
+                    SELECT id FROM ws_b_bands
+                    WHERE kind=? AND aspect=?
+                    AND band=json_extract(probes.value, '$[0]')
+                    AND value=json_extract(probes.value, '$[1]')
                     ORDER BY id DESC LIMIT ?
-                """, (kind, aspect, band, key ^ xor, _BUCKET_LIMIT))
-                for (candidate,) in rows:
-                    hits[candidate] = hits.get(candidate, 0) + (2 if xor == 0 else 1)
+                )
+            )) AS candidates
+        """, (json.dumps(buckets, separators=(",", ":")), kind, aspect, _BUCKET_LIMIT))
+        for candidate, votes in rows:
+            hits[candidate] = hits.get(candidate, 0) + votes
         return hits
 
     def proposals(self, row, gray):

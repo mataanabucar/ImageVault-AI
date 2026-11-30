@@ -1,0 +1,29 @@
+{
+ "pytorch_fp16": {
+  "img_per_s": 627.1,
+  "load_s": 3.1,
+  "vram_gb": 1.01,
+  "cos_vs_fp32_min": 1.0
+ },
+ "onnxruntime_cuda_fp16": {
+  "img_per_s": 311.1,
+  "startup_s": 0.6,
+  "vram_gb": 0.53,
+  "cos_vs_fp32_min": 1.0,
+  "providers": [
+   "CUDAExecutionProvider",
+   "CPUExecutionProvider"
+  ]
+ },
+ "tensorrt_fp16": {
+  "img_per_s": 790.2,
+  "startup_s": 47.9,
+  "vram_gb": 0.78,
+  "cos_vs_fp32_min": 0.99998,
+  "providers": [
+   "TensorrtExecutionProvider",
+   "CUDAExecutionProvider",
+   "CPUExecutionProvider"
+  ]
+ }
+}
