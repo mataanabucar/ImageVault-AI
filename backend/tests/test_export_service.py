@@ -1,0 +1,223 @@
+"""Copy-only export, review policy and API coverage."""
+from pathlib import Path
+import json
+import os
+
+from blake3 import blake3
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+import pytest
+
+from imagevault.api.routes import duplicates, exports
+from imagevault.api.deps import get_conn, settings_dep
+from imagevault.api.schemas import ExportRequest, ImageQuery
+from imagevault.config import get_settings, set_settings
+from imagevault.dedup.engine import run_dedup
+from imagevault.export.service import execute_export, plan_export, plan_quarantine
+from imagevault.jobs.context import NullJobContext
+from imagevault.safety import SafetyError, open_source_readonly
+from test_dedup_pipeline import library  # noqa: F401
+
+
+def _snapshot(root):
+    info = {}
+    for image in root.rglob("*"):
+        if image.is_file():
+            with open_source_readonly(image) as stream:
+                info[image] = (blake3(stream.read()).hexdigest(), image.stat().st_mtime_ns)
+    return info
+
+
+def test_export_verified_collision_and_category_layout(library, tmp_path):
+    conn, settings, source, expected, ids = library
+    run_dedup(conn, NullJobContext(), settings)
+    before = _snapshot(source)
+    original = ids[expected["recommended_original"]]
+    for name, score in [("Travel", .9), ("Nature", .7)]:
+        cid = conn.execute("INSERT INTO categories(name,created_at) VALUES(?,'now')", (name,)).lastrowid
+        conn.execute("""INSERT INTO content_categories(content_id,category_id,source,score,updated_at)
+                       VALUES(?,?,'ai',?,'now')""", (original, cid, score))
+    root = tmp_path / "destination"
+    (root / "Travel").mkdir(parents=True)
+    existing = root / "Travel" / ("ORIGINAL.JPG" if os.name == "nt" else "original.jpg")
+    existing.write_bytes(b"existing destination file")
+    export_id = plan_export(conn, ExportRequest(dest_root=str(root), layout="category", dry_run=False), settings)
+    rows = conn.execute("SELECT content_id,src_path,dest_path FROM export_items WHERE export_id=?", (export_id,)).fetchall()
+    assert {r["content_id"] for r in rows} == set(ids.values()) - {ids[p] for p in expected["duplicates"]}
+    assert not (root / "Nature").exists()
+    chosen = next(r for r in rows if r["content_id"] == original)
+    assert Path(chosen["src_path"]) == source / expected["recommended_original"]
+    added = Path(chosen["dest_path"])
+    assert added.name == "original-1.jpg"
+    added.write_bytes(b"created after planning")
+    context = NullJobContext()
+    result = execute_export(conn, export_id, context, settings)
+    assert result["files_verified"] == result["files_copied"] == result["files_planned"] == len(rows)
+    assert result["conflicts"] == 2
+    assert not context.errors
+    assert existing.read_bytes() == b"existing destination file"
+    assert added.read_bytes() == b"created after planning"
+    assert _snapshot(source) == before
+    assert not (root / "Nature").exists()
+    for record in conn.execute("SELECT * FROM export_items WHERE export_id=?", (export_id,)):
+        path = Path(record["dest_path"])
+        assert blake3(path.read_bytes()).hexdigest() == record["blake3"]
+        assert abs(path.stat().st_mtime_ns - before[Path(record["src_path"])][1]) < 1000
+    journal = [json.loads(line) for line in Path(result["manifest_path"]).read_text(encoding="utf-8").splitlines()]
+    events = [event for event in journal if event["event"] == "verified"]
+    assert len(events) == len(rows)
+    event = next(event for event in events if event["src_path"] == str(source / expected["recommended_original"]))
+    assert Path(event["dest_path"]).name == "original-2.jpg"
+    assert event["categories"] == ["Travel", "Nature"]
+    assert event["blake3"] == before[source / expected["recommended_original"]][0]
+    assert execute_export(conn, export_id, context, settings)["files_verified"] == len(rows)
+
+
+def test_dry_run_safety_and_quarantine(library, tmp_path):
+    conn, settings, source, expected, ids = library
+    run_dedup(conn, NullJobContext(), settings)
+    before = _snapshot(source)
+    dest = tmp_path / "never-created"
+    req = ExportRequest(dest_root=str(dest), layout="custom", template="{year}/{month:02}/{category}/{name}")
+    key = plan_export(conn, req, settings)
+    record = conn.execute("SELECT dest_path FROM export_items WHERE export_id=? AND content_id=?",
+                          (key, ids[expected["recommended_original"]])).fetchone()
+    assert Path(record["dest_path"]).relative_to(dest).parts == ("2020", "06", "Uncategorized", "original.jpg")
+    with pytest.raises(SafetyError):
+        execute_export(conn, key, NullJobContext(), settings)
+    assert not dest.exists()
+    for unsafe in (source, source / "child", tmp_path, settings.data_dir):
+        with pytest.raises(SafetyError):
+            plan_export(conn, ExportRequest(dest_root=str(unsafe)), settings)
+    with pytest.raises(ValueError):
+        plan_export(conn, req.model_copy(update={"template": "../{name}"}), settings)
+    preview = plan_quarantine(conn, settings)
+    payload = json.loads(Path(preview.manifest_path).read_text(encoding="utf-8"))
+    would_move = {Path(row["path"]).relative_to(source).as_posix() for row in payload["files"]}
+    assert payload["dry_run"] is True
+    assert would_move == set(expected["exact_groups"][0][1:]) | set(expected["duplicates"])
+    assert preview.files == len(would_move)
+    assert preview.groups == 2
+    assert _snapshot(source) == before
+
+
+def test_export_uncertain_filter_and_review_persistence(library, tmp_path):
+    conn, settings, source, expected, ids = library
+    run_dedup(conn, NullJobContext(), settings)
+    group = conn.execute("SELECT id FROM dup_groups WHERE kind='visual' AND status='confirmed'").fetchone()[0]
+    original, copy = ids[expected["recommended_original"]], ids["Pictures/converted.png"]
+    conn.execute("UPDATE dup_groups SET status='uncertain' WHERE id=?", (group,))
+    conn.execute("UPDATE dup_members SET role='keep' WHERE group_id=? AND content_id=?", (group, copy))
+    for include in (True, False):
+        req = ExportRequest(dest_root=str(tmp_path / str(include)), layout="original",
+                            include_uncertain_duplicates=include)
+        key = plan_export(conn, req, settings)
+        rows = conn.execute("SELECT content_id,dest_path FROM export_items WHERE export_id=?", (key,)).fetchall()
+        assert (copy in {r["content_id"] for r in rows}) is include
+        assert next(Path(r["dest_path"]).name for r in rows if r["content_id"] == original) == "original.jpg"
+        assert all(ids[p] in {r["content_id"] for r in rows} for p in expected["variants"])
+    req = ExportRequest(dest_root=str(tmp_path / "filtered"), filter=ImageQuery(path_prefix=str(source / "Pictures"),
+                                                                             formats=["png"]))
+    key = plan_export(conn, req, settings)
+    assert [r[0] for r in conn.execute("SELECT content_id FROM export_items WHERE export_id=?", (key,))] == [copy]
+    review = conn.execute("SELECT id FROM dup_groups WHERE id<>? AND kind='visual' ORDER BY id LIMIT 1", (group,)).fetchone()[0]
+    conn.execute("UPDATE dup_groups SET user_keep_json=?, status='reviewed' WHERE id=?", (json.dumps([copy]), group))
+    conn.execute("UPDATE dup_groups SET status='dismissed' WHERE id=?", (review,))
+    run_dedup(conn, NullJobContext(), settings)
+    assert tuple(conn.execute("SELECT status,user_keep_json FROM dup_groups WHERE id=?", (group,)).fetchone()) == (
+        "reviewed", json.dumps([copy]))
+    assert conn.execute("SELECT status FROM dup_groups WHERE id=?", (review,)).fetchone()[0] == "dismissed"
+
+
+def test_export_recovers_verified_journal_entry(library, tmp_path):
+    conn, settings, _, _, _ = library
+    root = tmp_path / "recover"
+    req = ExportRequest(dest_root=str(root), filter=ImageQuery(text="telegram"), dry_run=False)
+    export_id = plan_export(conn, req, settings)
+    context = NullJobContext()
+    first = execute_export(conn, export_id, context, settings)
+    dest = Path(conn.execute("SELECT dest_path FROM export_items WHERE export_id=?", (export_id,)).fetchone()[0])
+    manifest = Path(first["manifest_path"])
+    old_contents = manifest.read_bytes()
+    conn.execute("UPDATE exports SET state='failed' WHERE id=?", (export_id,))
+    conn.execute("UPDATE export_items SET status='copied' WHERE export_id=?", (export_id,))
+    second = execute_export(conn, export_id, context, settings)
+    assert second["files_verified"] == 1
+    assert [p for p in root.rglob("*") if p.is_file()] == [dest]
+    assert manifest.read_bytes().startswith(old_contents)
+
+
+def test_export_reports_failed_reread(library, tmp_path, monkeypatch):
+    from imagevault.export import service
+
+    conn, settings, source, _, _ = library
+    before = _snapshot(source)
+    root = tmp_path / "verify-failure"
+    req = ExportRequest(dest_root=str(root), filter=ImageQuery(text="telegram"), dry_run=False)
+    export_id = plan_export(conn, req, settings)
+
+    def fail(*args, **kwargs):
+        raise OSError("Destination checksum verification failed")
+
+    monkeypatch.setattr(service, "_verify_file", fail)
+    context = NullJobContext()
+    result = execute_export(conn, export_id, context, settings)
+    assert result["files_verified"] == 0
+    assert result["errors"] == 1
+    assert context.errors and context.errors[0][1] == "copy"
+    assert _snapshot(source) == before
+
+
+def test_http_dedup_and_export_job_workflow(library, tmp_path):
+    from imagevault.jobs.runner import get_runner, stop_runner
+    from time import monotonic, sleep
+
+    conn, settings, _, _, _ = library
+    app = FastAPI()
+    app.include_router(duplicates.router, prefix="/api")
+    app.include_router(exports.router, prefix="/api")
+    app.dependency_overrides[get_conn] = lambda: conn
+    app.dependency_overrides[settings_dep] = lambda: settings
+    saved = get_settings()
+    set_settings(settings)
+    runner = get_runner()
+    # Dependencies in the app normally open independent request connections.
+    # Here assertions use the same test connection after each request completes.
+    def finished(job):
+        deadline = monotonic() + 15
+        while monotonic() < deadline:
+            state, message = conn.execute("SELECT state,message FROM jobs WHERE id=?", (job["id"],)).fetchone()
+            if state in {"completed", "failed"}:
+                assert state == "completed", message
+                return
+            sleep(0.02)
+        pytest.fail("Job did not finish")
+
+    try:
+        with TestClient(app) as client:
+            response = client.post("/api/dedup/run")
+            assert response.status_code == 200, response.text
+            finished(response.json())
+            summary = client.get("/api/duplicates/summary")
+            assert summary.json()["exact_redundant_files"] == 2
+            groups = client.get("/api/duplicates/groups?kind=exact&expand=true").json()
+            group = groups["items"][0]
+            assert len(group["members"][0]["files"]) == 3
+            base = f"/api/duplicates/groups/{group['id']}"
+            assert client.post(base + "/decision", json={"action": "override", "keep_content_ids": [999]}).status_code == 422
+            assert client.post(base + "/decision", json={"action": "accept"}).json()["status"] == "reviewed"
+            assert client.post(base + "/decision", json={"action": "reset"}).json()["status"] == "confirmed"
+            planned = client.post("/api/exports/plan", json={"dest_root": str(tmp_path / "api-output"),
+                                                          "filter": {"text": "telegram"}})
+            assert planned.status_code == 200, planned.text
+            key = planned.json()["id"]
+            assert client.post(f"/api/exports/{key}/execute").status_code == 409
+            response = client.post(f"/api/exports/{key}/execute?confirm=1")
+            assert response.status_code == 200, response.text
+            finished(response.json())
+            items = client.get(f"/api/exports/{key}/items?status=verified").json()
+            assert items["total"] == 1
+            assert Path(items["items"][0]["dest_path"]).is_file()
+    finally:
+        stop_runner(runner)
+        set_settings(saved)

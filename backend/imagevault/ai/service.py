@@ -126,13 +126,28 @@ def category_text_matrix(conn: sqlite3.Connection, *, need_model: bool = True) -
     return rows, (vecs if vecs else None)
 
 
-def _score_categories(emb: np.ndarray, cats: list[dict], scale: float, bias: float) -> np.ndarray:
-    """(N, C) sigmoid scores, max over each category's prompts."""
+def _category_logits(emb: np.ndarray, cats: list[dict], scale: float, bias: float) -> np.ndarray:
     out = np.zeros((emb.shape[0], len(cats)), np.float32)
     for j, c in enumerate(cats):
-        logits = emb @ c["prompt_vecs"].T * scale + bias
-        out[:, j] = (1 / (1 + np.exp(-logits))).max(axis=1)
+        out[:, j] = (emb @ c["prompt_vecs"].T * scale + bias).max(axis=1)
     return out
+
+
+def _score_categories(emb: np.ndarray, cats: list[dict], scale: float, bias: float,
+                      all_cats: list[dict] | None = None) -> np.ndarray:
+    """(N, C) relative category share: softmax of best-prompt logits across ALL enabled prompted
+    categories. SigLIP absolute sigmoids for generic prompts are tiny and scale-fragile; the
+    relative share is robust and still multi-label (several categories can exceed threshold).
+    Uncalibrated model score — never a probability (R-E4)."""
+    ref = all_cats if all_cats is not None else cats
+    L = _category_logits(emb, ref, scale, bias)
+    L = L - L.max(axis=1, keepdims=True)
+    P = np.exp(L)
+    P /= P.sum(axis=1, keepdims=True)
+    if all_cats is None:
+        return P
+    idx = [next(i for i, r in enumerate(ref) if r["id"] == c["id"]) for c in cats]
+    return P[:, idx]
 
 
 def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: list[dict], now: str) -> None:
@@ -140,7 +155,7 @@ def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: li
     uncat_id = conn.execute("SELECT id FROM categories WHERE name='Uncategorized'").fetchone()
     for i, cid in enumerate(content_ids):
         # keep user decisions; replace previous automatic AI rows
-        conn.execute("DELETE FROM content_categories WHERE content_id=? AND source='ai' AND state='auto'", (cid,))
+        conn.execute("DELETE FROM content_categories WHERE content_id=? AND source IN ('ai','rule') AND state='auto'", (cid,))
         assigned, near = 0, False
         for j, c in enumerate(cats):
             sc = float(scores[i, j])
@@ -152,6 +167,14 @@ def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: li
                     (cid, c["id"], sc, now))
             elif sc >= c["threshold"] * 0.7:
                 near = True
+        # rule-based categories from file paths/names (not pixels)
+        for rule_name, like in (("Downloaded images", r"%\downloads\%"), ("Screenshots", "%screenshot%")):
+            if conn.execute("SELECT 1 FROM files WHERE content_id=? AND path_lc LIKE ? LIMIT 1", (cid, like)).fetchone():
+                rid = conn.execute("SELECT id FROM categories WHERE name=? AND enabled=1", (rule_name,)).fetchone()
+                if rid:
+                    assigned += 1
+                    conn.execute("INSERT OR IGNORE INTO content_categories(content_id, category_id, score, source, state, updated_at) "
+                                 "VALUES (?,?,NULL,'rule','auto',?)", (cid, rid[0], now))
         extra = (review_id if (near and assigned == 0) else uncat_id if assigned == 0 else None)
         if extra:
             conn.execute("INSERT OR IGNORE INTO content_categories(content_id, category_id, score, source, state, updated_at) "
@@ -160,8 +183,8 @@ def _write_categories(conn, content_ids: list[int], scores: np.ndarray, cats: li
 
 def rethreshold_category(conn: sqlite3.Connection, category_id: int) -> int:
     """Re-apply one category's threshold from stored embeddings (no model needed if cached)."""
-    cats, _ = category_text_matrix(conn, need_model=False)
-    cats = [c for c in cats if c["id"] == category_id]
+    all_cats, _ = category_text_matrix(conn, need_model=False)
+    cats = [c for c in all_cats if c["id"] == category_id]
     params = _cache_get(conn, f"logit:{SIGLIP_ID}")
     if not cats or not params:
         return 0
@@ -171,7 +194,7 @@ def rethreshold_category(conn: sqlite3.Connection, category_id: int) -> int:
     with transaction(conn):
         conn.execute("DELETE FROM content_categories WHERE category_id=? AND source='ai' AND state='auto'", (category_id,))
         for ids, mat in iter_embeddings(conn, chunk=4096):
-            sc = _score_categories(mat, [c], *params)[:, 0]
+            sc = _score_categories(mat, [c], *params, all_cats=all_cats)[:, 0]
             for cid, s in zip(ids, sc):
                 if s >= c["threshold"]:
                     n += 1
