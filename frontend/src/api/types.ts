@@ -96,16 +96,25 @@ export interface DupMember {
   redundant?: boolean; protected?: boolean; protected_reason?: string | null;
 }
 export type DerivativeClass = "archival_master" | "compressed_derivative" | "web_optimized_derivative" | "resized_derivative"
-  | "upscaled_derivative" | "exact_duplicate" | "meaningful_variant" | "uncertain_match";
+  | "upscaled_derivative" | "exact_duplicate" | "equivalent_quality_duplicate" | "meaningful_variant" | "uncertain_match";
+export type DupDecisionKind = "verified_equivalent" | "verified_higher_fidelity" | "verified_tradeoff" | "meaningful_variation" | "insufficient_evidence";
+/** Group recommendation. Identity, variation and quality preference are reported separately (all heuristic). */
+export interface DupRecommendation {
+  reasons?: string[]; confident?: boolean; scores?: Record<string, number>;
+  decision?: DupDecisionKind; explanation?: string; auto_status?: "confirmed" | "uncertain";
+  identity_confidence?: number; variation_confidence?: number; quality_gap?: number | null; preference_confidence?: number;
+  tie_break?: string | null; equivalent?: number[]; tradeoffs?: Record<string, string[]>; ambiguous?: number[]; profile?: string;
+  decision_version?: number;
+}
 export interface BulkReviewRequest { min_confidence?: number; classes?: string[]; include_protected?: boolean }
 export interface BulkReviewItem { content_id: number; classification: DerivativeClass; confidence: number; size: number; width: number | null; height: number | null; format: string | null; path: string | null; protected: boolean; thumb_url: string }
 export interface BulkReviewGroup { group_id: number; master_content_id: number; master_path: string | null; master_thumb_url: string; keep_content_ids: number[]; exclude: BulkReviewItem[]; bytes: number }
-export interface BulkReviewPreview { token: string; min_confidence: number; classes: string[]; include_protected: boolean; groups: BulkReviewGroup[]; total_groups: number; total_items: number; total_bytes: number; skipped_protected: number; skipped_low_confidence: number; skipped_uncertain_groups: number }
+export interface BulkReviewPreview { token: string; min_confidence: number; classes: string[]; include_protected: boolean; groups: BulkReviewGroup[]; total_groups: number; total_items: number; total_bytes: number; skipped_protected: number; skipped_low_confidence: number; skipped_uncertain_groups: number; skipped_stale_groups?: number }
 export interface BulkReviewResult { batch_id: string; groups_updated: number; items_excluded: number; bytes: number }
 export interface BulkReviewBatch { batch_id: string; created_at: string; groups: number; items: number; bytes: number; classes: string[]; min_confidence: number }
 export interface DupGroup {
   id: number; kind: "exact" | "visual"; status: "confirmed" | "uncertain" | "reviewed" | "dismissed"; confidence: number;
-  recommended_content_id: number | null; recommendation: { reasons?: string[]; confident?: boolean; scores?: Record<string, number> };
+  recommended_content_id: number | null; recommendation: DupRecommendation;
   member_count: number; file_count: number; recoverable_bytes: number; members: DupMember[];
 }
 export interface DupGroupPage { items: DupGroup[]; total: number; offset: number; limit: number }
@@ -116,9 +125,31 @@ export interface DupSummary {
 }
 
 export type ExportLayout = "category" | "date" | "person" | "original" | "custom";
+export type NamingTemplate = "original" | "description" | "date_description" | "category_description"
+  | "date_category_description" | "person_description" | "custom";
+export interface NamingOptions {
+  enabled: boolean; mode: "fast" | "detailed"; template: NamingTemplate; custom_template?: string | null;
+  separator: "-" | "_" | " "; case: "lower" | "title" | "sentence" | "keep"; max_length: number; max_words: number;
+  sequence: "collisions" | "always"; collision_suffix: "number" | "hash"; keep_original_name: boolean;
+}
+export interface NamingStats {
+  job_id?: number | null; state?: string; mode?: string; images?: number; cached?: number; generated?: number; failed?: number;
+  ocr?: number; concepts?: boolean; model?: string | null; device?: string | null; fp16?: boolean | null; batch_size?: number | null;
+  model_error?: string | null; seconds?: number; images_per_second?: number | null; finished_at?: string;
+}
+export interface NamingSummary {
+  export_id: number; editable: boolean; naming: NamingOptions; stats: NamingStats | null; job_id: number | null;
+  items: number; generated: number; manual: number; original: number; fallback: number; pending: number; collisions: number;
+}
+export type NameSource = "original" | "generated" | "manual" | "fallback" | "pending";
+export interface NamingItem {
+  id: number; content_id: number; src_path: string; original_name: string; base_name: string; desired_name: string;
+  dest_name: string; dest_folder: string; dest_path: string; name_mode: "auto" | "manual" | "original";
+  name_source: NameSource; description: string | null; ocr_text: string | null; collision: boolean; status: string;
+}
 export interface ExportRequest {
   dest_root: string; layout: ExportLayout; template?: string | null; filter: ImageQuery;
-  include_uncertain_duplicates: boolean; dry_run: boolean;
+  include_uncertain_duplicates: boolean; dry_run: boolean; naming?: NamingOptions | null;
 }
 export interface ExportItem {
   id: number; content_id: number; file_id: number; src_path: string; dest_path: string; size: number;
@@ -129,6 +160,7 @@ export interface Export {
   manifest_path: string | null; files_planned: number; files_copied: number; files_verified: number; bytes_planned: number;
   conflicts: number; errors: number; dest_free_bytes: number | null; created_at: string; finished_at: string | null;
   tree_preview: { path: string; count: number; bytes: number }[];
+  naming?: NamingOptions | null; naming_stats?: NamingStats | null;
 }
 export interface QuarantinePlan { generated_at: string; groups: number; files: number; bytes: number; manifest_path: string; protected_skipped?: number }
 
@@ -152,4 +184,15 @@ export interface PickFoldersResponse { paths: string[]; cancelled: boolean }
 export interface SourceBatchRequest { paths: string[]; confirm_drive?: boolean }
 export interface SourceBatchResponse {
   added: Source[]; rejected: { path: string; reason: string }[]; absorbed: { child_id: number; into_id: number }[];
+}
+
+export interface ResetPreview {
+  sources: number; files: number; images: number; duplicate_groups: number; reviewed_groups: number; categories_custom: number;
+  people_named: number; exports: number; jobs: number; thumbnails: number; thumbnail_bytes: number; manifests: number;
+  manifest_bytes: number; export_folders: string[]; active_jobs: number; database_bytes: number;
+}
+export interface ResetRequest { confirm: string; keep_settings: boolean; keep_manifests: boolean; keep_export_folders: boolean; backup: boolean }
+export interface ResetResult {
+  rows_deleted: Record<string, number>; thumbnails_deleted: number; manifests_deleted: number; skipped: string[];
+  backup_path: string | null; reserved_export_roots: string[];
 }

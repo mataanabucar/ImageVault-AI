@@ -68,6 +68,13 @@ export default function Duplicates() {
     onSuccess: (j) => { toast("ok", `Duplicate analysis job #${j.id} started; groups refresh when it finishes`); qc.invalidateQueries({ queryKey: ["jobs"] }); },
     onError: (e) => toast("err", errMsg(e)),
   });
+  const settings = useQuery({ queryKey: ["settings"], queryFn: api.settings, retry: false });
+  const profile = String(((settings.data as { prefs?: Record<string, unknown> } | undefined)?.prefs ?? {}).dedup_profile ?? "balanced");
+  const setProfile = useMutation({
+    mutationFn: (p: string) => api.putSettings({ prefs: { dedup_profile: p } }),
+    onSuccess: (d, p) => { qc.setQueryData(["settings"], d); toast("ok", `Detection profile: ${p}. Re-analyze duplicates to apply it.`); },
+    onError: (e) => toast("err", errMsg(e)),
+  });
   const [status, setStatus] = useState("");
   const summary = useQuery({ queryKey: ["dupsummary"], queryFn: api.dupSummary, retry: false, refetchInterval: 10000 });
   const list = useInfiniteQuery({
@@ -148,7 +155,14 @@ export default function Duplicates() {
           </div>
           <div className="row" style={{ gap: 4 }}>
             <button className="btn sm" onClick={() => setBulk(true)} title="Preview and confirm exclusion of high-confidence redundant derivatives from the archive"><Layers size={11} /> Bulk review derivatives...</button>
-            <button className="btn sm" disabled={rerun.isPending} onClick={() => rerun.mutate()} title="Recompute duplicate groups and recommendations (your reviewed/dismissed decisions are kept)"><RotateCcw size={11} /> Re-analyze duplicates</button>
+            <button className="btn sm" disabled={rerun.isPending} onClick={() => rerun.mutate()} title="Recompute duplicate groups and recommendations from cached fingerprints and pixel evidence (your reviewed/dismissed decisions are kept; no rescan)"><RotateCcw size={11} /> Re-analyze duplicates</button>
+          </div>
+          <div className="row" style={{ gap: 4 }}>
+            <span className="muted">Detection profile</span>
+            <select value={profile} disabled={!settings.data || setProfile.isPending} onChange={(e) => setProfile.mutate(e.target.value)}
+              title="Detection profile. Conservative: more groups need review. Balanced: default. Aggressive: accepts stronger compression/resampling differences as duplicates. Every profile still requires full-image verification, and nothing leaves the archive without your review.">
+              <option value="conservative">Conservative</option><option value="balanced">Balanced</option><option value="aggressive">Aggressive</option>
+            </select>
           </div>
         </div>
         <div className="items">
@@ -190,15 +204,26 @@ export default function Duplicates() {
               <button className="btn" disabled={decide.isPending} onClick={() => decide.mutate({ action: "reset" })}><RotateCcw size={12} /> Reset</button>
             </div>
             {g.status === "uncertain" ? (
-              <div className="notice warn" style={{ margin: "0 8px" }}><b>Uncertain group.</b> These images may be genuinely different variants (edits, crops, similar shots). Nothing is treated as redundant until you review it; by default all members are kept.</div>
+              <div className="notice warn" style={{ margin: "0 8px" }}><b>{g.recommendation.explanation ?? "Uncertain group."}</b>{" "}
+                {g.recommendation.decision === "meaningful_variation" ? "These are different versions of the image (edits, crops or other shots); all are kept." :
+                  g.recommendation.decision == null && g.kind === "visual" ? "Decided by an older analysis; Re-analyze duplicates to re-evaluate it with the current logic (cached evidence is reused)." :
+                    "Duplicate identity or a possible meaningful change could not be settled automatically."} Nothing is treated as redundant until you review it; by default all members are kept.</div>
             ) : g.status === "confirmed" ? (
-              <div className="notice" style={{ margin: "0 8px", borderLeftColor: "var(--ok)" }}><b>Confirmed {g.kind} duplicates.</b> {g.kind === "exact" ? "Byte-identical copies: one preferred copy goes to the archive." : "Unchecked versions are excluded from the consolidated archive only after you Accept / Keep selected."} Excluding from the archive never removes or modifies source files.</div>
+              <div className="notice" style={{ margin: "0 8px", borderLeftColor: "var(--ok)" }}><b>{g.recommendation.explanation ?? `Confirmed ${g.kind} duplicates.`}</b> {g.kind === "exact" ? "Byte-identical copies: one preferred copy goes to the archive." : "Unchecked versions are excluded from the consolidated archive only after you Accept / Keep selected."} Excluding from the archive never removes or modifies source files.</div>
             ) : null}
+            {g.recommendation.decision_version != null && g.recommendation.identity_confidence != null && (
+              <div style={{ margin: "6px 8px 0" }} className="row faint" title="Separate heuristic measures (uncalibrated)">
+                <span>Identity {g.recommendation.identity_confidence.toFixed(2)}</span>
+                <span>Variation {(g.recommendation.variation_confidence ?? 0).toFixed(2)}</span>
+                <span>Quality gap {g.recommendation.quality_gap != null ? g.recommendation.quality_gap.toFixed(1) : "-"}</span>
+                <span>Preference {(g.recommendation.preference_confidence ?? 1).toFixed(2)}{g.recommendation.tie_break ? ` (tie-break: ${g.recommendation.tie_break})` : ""}</span>
+                {g.recommendation.profile && <span>Profile {g.recommendation.profile}</span>}
+              </div>)}
             {g.recommendation.reasons && g.recommendation.reasons.length > 0 && (
               <div style={{ margin: "6px 8px 0" }} className="row">
                 <Badge kind="ok">Recommended</Badge>
-                <span className="muted">{g.recommendation.reasons.join("; ")}</span>
-                {g.recommendation.confident === false && <Badge kind="warn">low confidence</Badge>}
+                <span className="muted">{g.recommendation.reasons.filter((r) => r !== g.recommendation.explanation).join("; ")}</span>
+                {g.recommendation.confident === false && g.status !== "uncertain" && <Badge kind="warn" title="Close versions trade off different quality signals">quality trade-off</Badge>}
               </div>)}
             <div className="row" style={{ padding: "4px 8px" }}>
               <span className="muted">Compare:</span>

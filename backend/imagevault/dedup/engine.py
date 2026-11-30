@@ -1,6 +1,7 @@
 """Stage candidate pairs and complete-link groups before atomic publication."""
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 
@@ -8,12 +9,31 @@ from ..db.database import transaction, utcnow
 from ..quality.recommend import file_preference, recommend
 from ..quality.context import content_context
 from .candidates import HashIndex, embedding_proposals, signatures
-from .relations import (DUPLICATE_RELATIONS, LOCAL_VERIFICATION_VERSION, Relation,
-                        ThumbnailVerifier, distance, local_pixel_verifier)
+from .profiles import get_profile, variation_verdict
+from .relations import (DUPLICATE_RELATIONS, EVIDENCE_VERSION, LOCAL_VERIFICATION_VERSION, Relation,
+                        ThumbnailVerifier, distance, local_pixel_verifier, strongest_signal)
 
 ALGO_VERSION = LOCAL_VERIFICATION_VERSION
+# Version of the group decision logic stored in recommendation_json ("decision_version").
+DECISION_VERSION = 2
 _GROUP_LIMIT = 64
 _ELIGIBLE_FILE = "f.excluded=0 AND f.status NOT IN ('missing','error')"
+# Content fields that thumbnail verification depends on; a cached pair is reused only if unchanged.
+_PAIR_INPUTS = ("id", "format", "width", "height", "frames", "capture_time", "camera_make", "camera_model",
+                "upscale_score", "thumb_path")
+
+EXPLANATIONS = {
+    "verified_equivalent": "Verified duplicate; equivalent quality",
+    "verified_higher_fidelity": "Verified duplicate; higher-fidelity original selected",
+    "verified_tradeoff": "Verified duplicate; versions trade off quality signals, so both are kept for review",
+    "meaningful_variation": "Meaningful visual differences detected",
+    "insufficient_evidence": "Insufficient evidence; manual review required",
+}
+
+
+def _pair_inputs(a, b) -> str:
+    payload = json.dumps([[row[k] for k in _PAIR_INPUTS] for row in (a, b)], default=str)
+    return hashlib.blake2b(payload.encode(), digest_size=8).hexdigest()
 
 
 def _stage_contents(conn):
@@ -56,30 +76,67 @@ def _pair(conn, a, b):
     return conn.execute("SELECT * FROM ws_b_pairs WHERE a_id=? AND b_id=?", sorted((a,b))).fetchone()
 
 
+def _cached_pair(conn, a, b, inputs, profile):
+    """A pair verified by an earlier run with the same algorithm, unchanged inputs and (for
+    pixel-verified pairs) the same evidence version and profile. Re-analysis reuses it instead of
+    decoding the sources again."""
+    row = conn.execute("""SELECT * FROM main.dup_pairs WHERE a_id=? AND b_id=? AND algo_version=?""",
+                       (a["id"], b["id"], ALGO_VERSION)).fetchone()
+    if row is None:
+        return None
+    details = json.loads(row["details_json"] or "{}")
+    if details.get("inputs") != inputs:
+        return None
+    if "max_tile_mae" in details and (details["max_tile_mae"] is None or details.get("evidence") != EVIDENCE_VERSION
+                                      or details.get("profile") != profile.key):
+        return None
+    return row
+
+
 def _verify_pairs(conn, ctx, settings):
     index = HashIndex(conn, settings.prefs)
     verifier = ThumbnailVerifier(settings.data_dir, ctx.error)
     compare_pixels = local_pixel_verifier(conn, settings, ctx.error, ctx.check)
+    profile = get_profile(settings.prefs.dedup_profile)
+    reused = [0]
 
     def verify(a, b):
+        inputs = _pair_inputs(a, b)
+        cached = _cached_pair(conn, a, b, inputs, profile)
+        if cached is not None:
+            reused[0] += 1
+            conn.execute("INSERT OR IGNORE INTO ws_b_pairs VALUES (?,?,?,?,?,?,?,?)",
+                         tuple(cached[k] for k in ("a_id", "b_id", "phash_dist", "pdq_dist", "ssim", "relation",
+                                                   "confidence", "details_json")))
+            return
         result = verifier.verify(a, b)
         if result is None:
             return
         relation, confidence, ssim, details = result
+        details["inputs"] = inputs
         if relation in DUPLICATE_RELATIONS:
-            tile_delta = compare_pixels(a, b, upscaled=relation == Relation.UPSCALED or
-                                        max(a["upscale_score"] or 0, b["upscale_score"] or 0) >= 0.48)
-            details["max_tile_mae"] = tile_delta[0] if tile_delta else None
-            if tile_delta is None:
+            evidence = compare_pixels(a, b, upscaled=relation == Relation.UPSCALED or
+                                      max(a["upscale_score"] or 0, b["upscale_score"] or 0) >= 0.48)
+            if evidence is None:
+                details["max_tile_mae"] = None
                 relation, confidence = Relation.SIMILAR, 0.80
-            elif tile_delta[0] > tile_delta[1]:
-                same_second = a["capture_time"] and a["capture_time"] == b["capture_time"]
-                relation, confidence = (Relation.SIMILAR if same_second else Relation.EDITED), 0.86
+            else:
+                # Identity (thumbnail + full-frame verification) and meaningful variation are
+                # judged separately: harmless codec noise keeps the duplicate relation; a real
+                # change makes it a variant; in between the pair stays a duplicate candidate that
+                # cannot be confirmed automatically.
+                verdict = variation_verdict(evidence["variation"], profile)
+                details.update(evidence, profile=profile.key, variation_verdict=verdict)
+                if evidence["max_tile_mae"] > evidence["tile_limit"] or verdict == "meaningful":
+                    same_second = a["capture_time"] and a["capture_time"] == b["capture_time"]
+                    relation, confidence = (Relation.SIMILAR if same_second else Relation.EDITED), 0.86
         pa, da = signatures(a)
         pb, db = signatures(b)
         conn.execute("INSERT OR IGNORE INTO ws_b_pairs VALUES (?,?,?,?,?,?,?,?)",
                      (a["id"], b["id"], distance(pa, pb), distance(da, db),
                       ssim, relation, confidence, json.dumps(details)))
+
+    verify.reused = reused
 
     total = conn.execute("SELECT count(*) FROM ws_b_contents").fetchone()[0]
     ctx.progress(done=0, total=total, stage="verify")
@@ -161,7 +218,7 @@ def _clusters(conn, ctx):
                              ((key, root) for key in aa + bb))
 
 
-def _recommend_group(conn, members, variants=()):
+def _recommend_group(conn, members, variants=(), profile=None):
     upscaled = set()
     for i, a in enumerate(members):
         for b in members[i + 1:]:
@@ -169,8 +226,72 @@ def _recommend_group(conn, members, variants=()):
             if pair and pair["relation"] == Relation.UPSCALED:
                 upscaled.add(json.loads(pair["details_json"])["upscaled_id"])
     rows = [_content(conn, key) for key in members]
-    context = {row["id"]: content_context(content_files(conn, row["id"]), row["format"]) for row in rows}
-    return recommend(rows, preserve=variants, upscaled=upscaled, context=context)
+    context = {}
+    for row in rows:
+        files = content_files(conn, row["id"])
+        # Stable fallback for the tie-break: the case-folded preferred path, then the content id.
+        context[row["id"]] = content_context(files, row["format"]) | {
+            "stable_key": min((f["path"].casefold() for f in files), default="")}
+    return recommend(rows, preserve=variants, upscaled=upscaled, context=context,
+                     tolerance=(profile or get_profile(None)).tolerance)
+
+
+def _pair_identity(link, details) -> float:
+    """Identity confidence of a verified pair from independent evidence: thumbnail SSIM
+    verification (pair confidence), perceptual-hash agreement and full-image multi-scale SSIM.
+    Heuristic; compared against the profile's min_identity."""
+    phash = link["phash_dist"]
+    hash_factor = 1 - 0.06 * min(1.5, phash / 12) if phash is not None else 0.97
+    ms_ssim = details.get("ms_ssim")
+    structure = 1 - 0.08 * min(1.0, max(0.0, (0.995 - ms_ssim) / 0.03)) if ms_ssim is not None else 0.97
+    return float(link["confidence"]) * hash_factor * structure
+
+
+def _group_decision(conn, members, winner, keeps, rec, profile):
+    """Separate duplicate identity, meaningful variation and quality preference for a cluster of
+    verified duplicate edges. Comparable quality never makes the group uncertain; only
+    ambiguous identity/variation evidence does."""
+    identity, variation, info, ambiguous = 1.0, 0.0, {}, {}
+    for i, a in enumerate(members):
+        for b in members[i + 1:]:
+            link = _pair(conn, a, b)
+            details = json.loads(link["details_json"] or "{}")
+            verdict = details.get("variation_verdict") or "unverified"
+            if verdict != "harmless":
+                signal = strongest_signal(details)
+                for key in (a, b):
+                    if key != winner:
+                        ambiguous.setdefault(key, signal or "full-image evidence unavailable")
+            # Weakest identity edge anywhere in the group (complete linkage: every pair exists).
+            pair_identity = _pair_identity(link, details)
+            identity = min(identity, pair_identity)
+            if winner in (a, b):
+                other = b if a == winner else a
+                variation = max(variation, details.get("variation") or 0.0)
+                info[str(other)] = {"identity": round(pair_identity, 4),
+                                    "variation": details.get("variation"), "verdict": verdict,
+                                    "signal": strongest_signal(details)}
+    others = [key for key in members if key != winner]
+    if ambiguous or identity < profile.min_identity:
+        decision, status = "insufficient_evidence", "uncertain"
+        keeps = set(members)
+    elif rec.get("tradeoffs"):
+        decision, status = "verified_tradeoff", "confirmed"
+    elif set(others) <= set(rec.get("equivalent", [])):
+        decision, status = "verified_equivalent", "confirmed"
+    else:
+        decision, status = "verified_higher_fidelity", "confirmed"
+    explanation = EXPLANATIONS[decision]
+    if decision == "insufficient_evidence":
+        detail = "; ".join(f"#{key}: {signal}" for key, signal in sorted(ambiguous.items()))
+        explanation += f" (possible meaningful change: {detail})" if detail else " (weak identity evidence)"
+    rec = rec | {"decision": decision, "explanation": explanation, "auto_status": status,
+                 "confident": status == "confirmed" and not rec.get("tradeoffs"),
+                 "identity_confidence": round(identity, 4), "variation_confidence": round(variation, 4),
+                 "ambiguous": sorted(ambiguous), "members": info, "profile": profile.name,
+                 "decision_version": DECISION_VERSION}
+    rec["reasons"] = [explanation, *rec.get("reasons", [])]
+    return status, keeps, rec, identity
 
 
 def _stage_group(conn, kind, anchor, winner, confidence, status, recommendation, members, file_id=None):
@@ -186,7 +307,8 @@ def _stage_group(conn, kind, anchor, winner, confidence, status, recommendation,
                          ((group.lastrowid, *member) for member in members))
 
 
-def _make_groups(conn, ctx, verify):
+def _make_groups(conn, ctx, verify, profile=None):
+    profile = profile or get_profile(None)
     conn.execute("DROP TABLE IF EXISTS ws_b_groups")
     conn.execute("DROP TABLE IF EXISTS ws_b_members")
     conn.execute("""CREATE TEMP TABLE ws_b_groups (
@@ -216,7 +338,7 @@ def _make_groups(conn, ctx, verify):
         elif pair["relation"] == Relation.CROPPED:
             anchor = max((a, b), key=lambda key: (_content(conn, key)["width"] * _content(conn, key)["height"], -key))
         else:
-            anchor, _, _ = _recommend_group(conn, [a, b])
+            anchor, _, _ = _recommend_group(conn, [a, b], profile=profile)
         variant = b if a == anchor else a
         if variant in roots and len(roots) == 1 and not is_raw_pair:
             continue
@@ -226,13 +348,12 @@ def _make_groups(conn, ctx, verify):
     for (root,) in conn.execute("SELECT DISTINCT root FROM ws_b_clusters ORDER BY root"):
         ctx.check()
         members = [r[0] for r in conn.execute("SELECT id FROM ws_b_clusters WHERE root=?", (root,))]
-        winner, keeps, rec = _recommend_group(conn, members)
+        winner, keeps, rec = _recommend_group(conn, members, profile=profile)
+        status, keeps, rec, confidence = _group_decision(conn, members, winner, keeps, rec, profile)
         visual = [(winner, "anchor", 1.0, "keep")]
-        confidence = 1.0
         for key in members:
             if key != winner:
                 link = _pair(conn, winner, key)
-                confidence = min(confidence, link["confidence"])
                 visual.append((key, link["relation"], link["ssim"], "keep" if key in keeps else "duplicate"))
         for variant, _, _ in conn.execute(
                 "SELECT * FROM ws_b_variants WHERE root=? ORDER BY id LIMIT ?", (root, _GROUP_LIMIT)):
@@ -252,13 +373,17 @@ def _make_groups(conn, ctx, verify):
                 link = _pair(conn, variant, winner)
                 visual.append((variant, link["relation"], link["ssim"], "variant"))
                 conn.execute("UPDATE ws_b_variants SET root=-1 WHERE id=?", (variant,))
-        _stage_group(conn, "visual", winner, winner, confidence,
-                     "confirmed" if rec["confident"] else "uncertain", rec, visual)
+        _stage_group(conn, "visual", winner, winner, confidence, status, rec, visual)
 
     for variant, anchor, root in conn.execute("SELECT * FROM ws_b_variants WHERE root IS NULL OR root<>-1"):
         ctx.check()
         pair = _pair(conn, anchor, variant)
-        rec = {"reasons": ["Retain both versions for review"], "confident": False, "scores": {}}
+        signal = strongest_signal(json.loads(pair["details_json"] or "{}"))
+        explanation = EXPLANATIONS["meaningful_variation"] + (f" ({pair['relation']}: {signal})" if signal
+                                                              else f" ({pair['relation']})")
+        rec = {"reasons": [explanation, "Retain both versions for review"], "confident": False, "scores": {},
+               "decision": "meaningful_variation", "explanation": explanation, "auto_status": "uncertain",
+               "profile": profile.name, "decision_version": DECISION_VERSION}
         _stage_group(conn, "visual", anchor, anchor, pair["confidence"], "uncertain", rec,
                      [(anchor, "anchor", 1.0, "keep"), (variant, pair["relation"], pair["ssim"], "variant")])
 
@@ -376,12 +501,15 @@ def run_dedup(conn, ctx, settings) -> dict:
     verify = _verify_pairs(conn, ctx, settings)
     _backfill_blockiness(conn, ctx, settings)
     _clusters(conn, ctx)
-    _make_groups(conn, ctx, verify)
+    _make_groups(conn, ctx, verify, get_profile(settings.prefs.dedup_profile))
     ctx.check()
     ctx.progress(stage="publish")
     _publish(conn)
-    return {key: conn.execute(sql).fetchone()[0] for key, sql in {
+    result = {key: conn.execute(sql).fetchone()[0] for key, sql in {
         "pairs": "SELECT count(*) FROM dup_pairs",
         "exact_groups": "SELECT count(*) FROM dup_groups WHERE kind='exact'",
         "visual_groups": "SELECT count(*) FROM dup_groups WHERE kind='visual'",
     }.items()}
+    result["pairs_reused"] = verify.reused[0]
+    result["profile"] = get_profile(settings.prefs.dedup_profile).name
+    return result

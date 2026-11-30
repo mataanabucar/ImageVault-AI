@@ -284,7 +284,8 @@ def thumbnail(content_id: int, conn=Depends(get_conn), settings=Depends(settings
     safety.assert_app_owned(path, settings.data_dir.resolve())
     if not path.is_file():
         raise HTTPException(404, "Thumbnail not found")
-    return FileResponse(path, media_type="image/webp")
+    # Content ids restart after a library reset: always revalidate (cheap 304 via ETag).
+    return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "no-cache"})
 
 
 @router.get("/contents/{content_id}/preview")

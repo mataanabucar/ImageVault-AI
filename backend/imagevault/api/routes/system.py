@@ -14,9 +14,10 @@ import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ...config import get_settings, set_settings
+from ...dedup.profiles import PROFILES
 from ...scanner.pipeline import MAX_READ_RETRIES
 from ..deps import get_conn, settings_dep
-from ..schemas import ActivityEntry, GpuInfo, Health, Stats, SystemMetrics
+from ..schemas import ActivityEntry, GpuInfo, Health, ResetRequest, Stats, SystemMetrics
 
 router = APIRouter()
 _MB = 1024 * 1024
@@ -141,6 +142,9 @@ def update_settings(patch: dict, conn=Depends(get_conn)):
                             raise ValueError(f"Invalid value for {field}")
             if settings.prefs.thumbnail_quality > 100:
                 raise ValueError("Thumbnail quality must be between 0 and 100")
+            if settings.prefs.dedup_profile.strip().lower() not in PROFILES:
+                raise ValueError(f"dedup_profile must be one of {sorted(PROFILES)}")
+            settings.prefs.dedup_profile = settings.prefs.dedup_profile.strip().lower()
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(422, str(exc)) from exc
         conn.execute(
@@ -205,3 +209,33 @@ def activity(level: str | None = None, limit: int = Query(100, ge=1, le=1000), c
     )
     return [ActivityEntry(**dict(row), data=json.loads(row["data_json"]) if row["data_json"] else None)
             for row in rows]
+
+
+@router.get("/system/reset-preview")
+def reset_preview(conn=Depends(get_conn)):
+    from ...maintenance import preview
+    return preview(conn, get_settings())
+
+
+@router.post("/system/reset")
+def reset_all(body: ResetRequest, conn=Depends(get_conn)):
+    """Clear all library data so the user can start from scratch (typed confirmation required)."""
+    from dataclasses import asdict
+    from ...config import ProcessingPrefs, ResourceLimits
+    from ...jobs.runner import get_runner
+    from ...maintenance import ResetOptions, ResetRefused, reset_library
+
+    if body.confirm != "RESET":
+        raise HTTPException(422, 'Type RESET to confirm')
+    options = ResetOptions(keep_settings=body.keep_settings, keep_manifests=body.keep_manifests,
+                           keep_export_folders=body.keep_export_folders, backup=body.backup)
+    with _settings_lock:
+        try:
+            result = reset_library(conn, get_settings(), options, lock=get_runner()._lock)
+        except ResetRefused as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not body.keep_settings:
+            settings = deepcopy(get_settings())
+            settings.limits, settings.prefs = ResourceLimits(), ProcessingPrefs()
+            set_settings(settings)
+    return asdict(result)

@@ -12,15 +12,23 @@ export const CLASS_LABEL: Record<DerivativeClass, string> = {
   resized_derivative: "Resized derivative",
   upscaled_derivative: "Upscaled derivative",
   exact_duplicate: "Exact duplicate",
+  equivalent_quality_duplicate: "Equivalent-quality duplicate",
   meaningful_variant: "Meaningful variant",
   uncertain_match: "Uncertain match",
 };
 export const CLASS_KIND: Record<DerivativeClass, "ok" | "warn" | "info" | "accent" | undefined> = {
   archival_master: "ok", meaningful_variant: "info", uncertain_match: "warn",
   compressed_derivative: undefined, web_optimized_derivative: undefined, resized_derivative: undefined,
-  upscaled_derivative: undefined, exact_duplicate: undefined,
+  upscaled_derivative: undefined, exact_duplicate: undefined, equivalent_quality_duplicate: undefined,
 };
-const REDUNDANT: DerivativeClass[] = ["compressed_derivative", "web_optimized_derivative", "resized_derivative", "upscaled_derivative", "exact_duplicate"];
+const REDUNDANT: DerivativeClass[] = ["compressed_derivative", "web_optimized_derivative", "resized_derivative", "upscaled_derivative", "exact_duplicate", "equivalent_quality_duplicate"];
+
+/** Settings saved before the equivalent-quality class existed hold exactly the five older classes. */
+function withEquivalent(s: Set<string>): Set<string> {
+  const legacy = REDUNDANT.filter((c) => c !== "equivalent_quality_duplicate");
+  if (s.size === legacy.length && legacy.every((c) => s.has(c))) s.add("equivalent_quality_duplicate");
+  return s;
+}
 
 /** Bulk review of high-confidence redundant derivatives: preview -> explicit confirmation -> apply (undoable).
  *  Only records archive-exclusion decisions; never removes or modifies source files. */
@@ -33,7 +41,7 @@ export default function BulkReview({ onClose }: { onClose: () => void }) {
   const [classes, setClasses] = useState<Set<string> | null>(null);
   const [incProt, setIncProt] = useState<boolean | null>(null);
   const effMin = minConf ?? Number(prefs.bulk_review_min_confidence ?? 0.9);
-  const effClasses = classes ?? new Set(String(prefs.bulk_review_classes ?? REDUNDANT.join(",")).split(",").filter(Boolean));
+  const effClasses = classes ?? withEquivalent(new Set(String(prefs.bulk_review_classes ?? REDUNDANT.join(",")).split(",").filter(Boolean)));
   const effProt = incProt ?? Boolean(prefs.bulk_review_include_protected ?? true);
   const [preview, setPreview] = useState<BulkReviewPreview | null>(null);
   const [ack, setAck] = useState(false);
@@ -87,7 +95,7 @@ export default function BulkReview({ onClose }: { onClose: () => void }) {
               const s = new Set(effClasses); e.target.checked ? s.add(c) : s.delete(c); setClasses(s); changed();
             }} />{CLASS_LABEL[c]}</label>))}
         </div>
-        <div className="faint">Never included: archival masters, meaningful variants (edits, crops, bursts, RAW/JPEG pairs), uncertain matches and uncertain groups. Defaults are configurable in Settings (bulk_review_*).</div>
+        <div className="faint">Covers verified exact, recompressed, format-converted, resized and equivalent-quality duplicates. Never included: archival masters, meaningful variants (edits, crops, bursts, RAW/JPEG pairs), uncertain matches and uncertain groups. Close contenders with a quality trade-off stay below the default confidence threshold. Defaults are configurable in Settings (bulk_review_*).</div>
 
         {preview && (
           <>
@@ -98,6 +106,7 @@ export default function BulkReview({ onClose }: { onClose: () => void }) {
               {preview.skipped_low_confidence > 0 && <Badge kind="warn">{fmtNum(preview.skipped_low_confidence)} below confidence</Badge>}
               {preview.skipped_protected > 0 && <Badge kind="info">{fmtNum(preview.skipped_protected)} protected skipped</Badge>}
               {preview.skipped_uncertain_groups > 0 && <Badge kind="warn">{fmtNum(preview.skipped_uncertain_groups)} uncertain groups need manual review</Badge>}
+              {(preview.skipped_stale_groups ?? 0) > 0 && <Badge kind="warn">{fmtNum(preview.skipped_stale_groups ?? 0)} groups from an older analysis: Re-analyze duplicates first</Badge>}
             </div>
             <div style={{ maxHeight: 340, overflow: "auto", border: "1px solid var(--line)" }}>
               <table className="t">

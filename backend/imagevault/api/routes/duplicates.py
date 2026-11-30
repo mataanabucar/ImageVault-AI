@@ -16,7 +16,7 @@ from ...config import get_settings
 from ...db.database import transaction, utcnow
 from ...dedup.engine import content_files
 from ...dedup.relations import LOCAL_VERIFICATION_VERSION
-from ...quality.classify import ARCHIVAL_MASTER, REDUNDANT, classify_group
+from ...quality.classify import ARCHIVAL_MASTER, EQUIVALENT, REDUNDANT, classify_group
 from ...quality.context import content_context
 from ..deps import get_conn
 from ..schemas import (BulkReviewApply, BulkReviewPreview, BulkReviewRequest, BulkReviewResult, DupDecision,
@@ -188,7 +188,10 @@ def decide(group_id: int, decision: DupDecision, conn=Depends(get_conn)):
         else:
             recommendation = json.loads(group["recommendation_json"] or "{}")
             verified = group["kind"] == "exact" or group["algo_version"] == LOCAL_VERIFICATION_VERSION
-            status = "confirmed" if verified and recommendation.get("confident") else "uncertain"
+            # Decision v2 separates identity from quality preference (a quality tie stays confirmed).
+            automatic = recommendation.get("auto_status") or (
+                "confirmed" if recommendation.get("confident") else "uncertain")
+            status = "confirmed" if verified and automatic == "confirmed" else "uncertain"
             reviewed = None
         conn.execute("UPDATE dup_groups SET status=?,user_keep_json=?,reviewed_at=? WHERE id=?",
                      (status, explicit, reviewed, group_id))
@@ -215,11 +218,17 @@ class BulkUndo(BaseModel):
     batch_id: str
 
 
+_LEGACY_BULK_DEFAULT = {"compressed_derivative", "web_optimized_derivative", "resized_derivative",
+                        "upscaled_derivative", "exact_duplicate"}
+
+
 def _bulk_params(req: BulkReviewRequest):
     prefs = get_settings().prefs
     min_conf = prefs.bulk_review_min_confidence if req.min_confidence is None else float(req.min_confidence)
     classes = req.classes if req.classes is not None else [
         c.strip() for c in prefs.bulk_review_classes.split(",") if c.strip()]
+    if req.classes is None and set(classes) == _LEGACY_BULK_DEFAULT:
+        classes.append(EQUIVALENT)  # settings saved before the equivalent-quality class existed
     bad = sorted(set(classes) - REDUNDANT)
     if bad or not classes:
         raise HTTPException(422, f"Only redundant derivative classes can be bulk-excluded: "
@@ -243,7 +252,13 @@ def _bulk_plan(conn, req: BulkReviewRequest) -> dict:
         f"SELECT count(*) FROM ({_SIZES}) WHERE kind='visual' AND effective_status='uncertain'").fetchone()[0]
     rows = conn.execute(
         f"SELECT * FROM ({_SIZES}) WHERE kind='visual' AND effective_status='confirmed' ORDER BY id").fetchall()
+    skipped_stale = 0
     for row in rows:
+        # Groups decided before identity/variation/preference were separated are re-checked by
+        # the next duplicate analysis before they can be bulk-reviewed.
+        if (json.loads(row["recommendation_json"] or "{}").get("decision_version") or 0) < 2:
+            skipped_stale += 1
+            continue
         members = _members(conn, row)
         by_id, contexts = _classify(conn, row, members)
         master = row["recommended_content_id"]
@@ -255,7 +270,10 @@ def _bulk_plan(conn, req: BulkReviewRequest) -> dict:
         keep, exclude = [], []
         for m in members:
             c, ctx = by_id.get(m["id"], {}), contexts.get(m["id"], {})
-            if m["id"] != master and c.get("redundant") and c.get("classification") in classes:
+            # Members the decision keeps by default (trade-off contenders) are never bulk-excluded,
+            # whatever confidence threshold the user picks; they need an explicit per-group review.
+            if (m["id"] != master and m.get("role") != "keep" and c.get("redundant")
+                    and c.get("classification") in classes):
                 if c["confidence"] < min_conf:
                     skipped_low += 1
                 elif ctx.get("protected") and not include_protected:
@@ -280,7 +298,8 @@ def _bulk_plan(conn, req: BulkReviewRequest) -> dict:
             "classes": classes, "include_protected": include_protected, "groups": groups,
             "total_groups": len(groups), "total_items": sum(len(g["exclude"]) for g in groups),
             "total_bytes": sum(g["bytes"] for g in groups), "skipped_protected": skipped_protected,
-            "skipped_low_confidence": skipped_low, "skipped_uncertain_groups": skipped_uncertain}
+            "skipped_low_confidence": skipped_low, "skipped_uncertain_groups": skipped_uncertain,
+            "skipped_stale_groups": skipped_stale}
 
 
 @router.post("/duplicates/bulk-review/preview", response_model=BulkReviewPreview)

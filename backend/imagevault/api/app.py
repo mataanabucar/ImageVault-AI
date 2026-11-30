@@ -15,7 +15,7 @@ from ..jobs.runner import get_runner, stop_runner
 from ..safety import SafetyError
 from ..scanner.rules import seed_rules
 from .deps import origin_allowed
-from .routes import ai, categories, duplicates, exclusions, exports, images, jobs, native, people, sources, system
+from .routes import ai, categories, duplicates, exclusions, exports, images, jobs, naming, native, people, sources, system
 
 
 @asynccontextmanager
@@ -64,7 +64,7 @@ def create_app() -> FastAPI:
         messages = [f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors()]
         return JSONResponse(status_code=422, content={"detail": "; ".join(messages)})
 
-    for mod in (system, sources, jobs, images, exclusions, duplicates, exports, categories, ai, people, native):
+    for mod in (system, sources, jobs, images, exclusions, duplicates, exports, naming, categories, ai, people, native):
         app.include_router(mod.router, prefix="/api")
 
     dist = (PROJECT_ROOT / "frontend" / "dist").resolve()

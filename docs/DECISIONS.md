@@ -9,7 +9,7 @@
 - D-7 Backend binds 127.0.0.1 only.
 - D-8 Review-first export: byte-identical copies are exported once automatically; non-identical (visual) duplicates are omitted only from groups the user reviewed (R-C5, S-11). Automatic "confirmed" status is advisory.
 - D-9 Zero-shot categories use the relative share (softmax over each category's best-prompt SigLIP logit across all categories; default threshold 0.15). Absolute SigLIP sigmoids for generic prompts are tiny and scale-fragile. Scores are labelled uncalibrated.
-- D-10 Person counting uses torchvision fasterrcnn_mobilenet_v3_large_fpn (COCO weights; no explicit weight license, local use only). Faces use OpenCV Zoo YuNet (MIT) + SFace (Apache-2.0). Florence-2 is deferred.
+- D-10 Person counting uses torchvision fasterrcnn_mobilenet_v3_large_fpn (COCO weights; no explicit weight license, local use only). Faces use OpenCV Zoo YuNet (MIT) + SFace (Apache-2.0). Florence-2 is used only for export filenames (D-18).
 - D-11 Mutating API calls require a loopback client and an allowed Origin (configured port, Vite dev, or same loopback Host). Export execution also requires the export-session cookie.
 - D-12 Archival-master evidence:
   - Lossless formats get +9 (outranks a q100 JPEG at equal detail and metadata), but only when the pixels show no JPEG/WebP 8×8 block history (`details.blockiness` < 1.15; never compressed ≈ 1.0, JPEG q95 ≈ 1.25).
@@ -26,3 +26,50 @@
   - Never listed in removal/quarantine plans.
   - They may be excluded from the archive (default on, configurable), because that doesn't touch them.
 - D-16 Resolution-mismatch pairs scale the local-difference anti-alias blur with the resize ratio (≤ σ2.0). Same-size pairs are unchanged, so retouch/burst detection is unaffected.
+- D-17 Duplicate identity, meaningful variation and quality preference are decided separately. This revises D-13's confidence rule.
+  - Identity: thumbnail SSIM verification, discounted by perceptual-hash distance and full-image multi-scale SSIM. It is the weakest pair in the group and is compared with the profile's `min_identity`.
+  - Variation: `relations.pixel_evidence()` combines independent signals, each insensitive to codec noise. The strongest one is the variation score (0..1):
+    - localized tile difference
+    - multi-scale and worst-tile SSIM
+    - strong-vs-weak edge mismatch
+    - global/regional Lab colour
+    - phase-correlation framing shift
+    - legacy hard tile limit
+  - Same-size pairs also get a full-detail pass (`fine_evidence`, up to 2048 px, ~32 px tiles), so a small spot, a changed digit or small text is not mistaken for codec noise at the 768 px overview.
+  - Raw tile magnitude counts below the legacy limit only when it is concentrated in one area, because diffuse codec noise grows with compression strength.
+  - Profiles (`prefs.dedup_profile`: conservative / balanced / aggressive) set the harmless / ambiguous / meaningful cut-offs and the minimum identity.
+  - Preference: comparable quality never makes a verified group uncertain. Contenders within 2.75 points go to a deterministic tie-break in this order: fidelity, metadata, genuine resolution, compression, source context, file size (±0.5%), capture info, then preferred path and id.
+    - A contender equal within noise on every axis is an `equivalent_quality_duplicate` (redundant).
+    - A contender better on some axis is a trade-off: kept by default, with redundancy confidence capped at 0.85. Bulk review never excludes `keep`-role members.
+    - A decisively worse copy that alone holds better metadata, capture info, fidelity or resolution is also capped at 0.85.
+  - Uncertain only when identity or variation is ambiguous.
+  - Redundancy confidence = identity × (1 − variation), not the fidelity gap.
+  - Groups decided before this change (`decision_version` < 2) are skipped by bulk review until they are re-analyzed.
+  - Verified pairs are cached in `dup_pairs` with an input digest, evidence version and profile thresholds. Re-analysis reuses them without decoding sources, and reviewed/dismissed groups are untouched.
+- D-18 Intelligent file naming renames destination copies only. Source files are never renamed.
+  - Names are applied to `export_items.dest_path` while a plan is still a preview (state `planned`, no copy job). They freeze once copying starts, and the copy engine is unchanged: exclusive create, no overwrite, BLAKE3 re-verification.
+  - The source file's own extension is always kept, because copies are never re-encoded. A manual name with a different image extension is refused.
+  - Model: `florence-community/Florence-2-base`, the native transformers port (MIT), pinned revision `00921df…`.
+    - Validated on transformers 5.24 / torch 2.8 cu128: about 450 MB of VRAM in fp16, about 0.25 s per image at batch 8.
+    - It needs no `trust_remote_code`; the original remote-code checkpoint was the earlier compatibility problem.
+    - BLIP and Moondream were not needed. Moondream is larger and needs remote code.
+  - Fast mode runs no new image inference. It scores the stored SigLIP 2 embeddings against a fixed concept vocabulary; the text embeddings are cached once in `settings`. It adds categories (no system or path-rule categories) and the people count.
+  - Detailed mode captions the SSD thumbnail (`<CAPTION>`) and runs `<OCR>` only for text-like images. The caption model is loaded on demand as the single large model, with adaptive batches, OOM halving and CPU fallback, and unloaded afterwards.
+  - Supported details only (`clean_caption`). These are removed unless the recognised text contains them:
+    - capitalised names, brands and places
+    - numbers and dates
+    - month names
+    - quoted text
+  - Dates come only from EXIF capture time. Person names come only from face clusters the user named, never guessed.
+  - Only the planned (unique) items are described; omitted duplicate copies are skipped.
+  - Descriptions are cached per content in `content_descriptions`. Detailed captions are reused unless the user regenerates them. Fast descriptions are cheap and recomputed on each run.
+  - Fallbacks never fail the job:
+    - an image whose caption fails or whose thumbnail is unreadable gets the fast description, then the original name;
+    - if the model cannot load, every image falls back that way.
+  - Windows rules:
+    - invalid characters become the separator; control characters are dropped;
+    - trailing dots and spaces are stripped;
+    - reserved device names get a `_` prefix;
+    - the full path is kept within MAX_PATH (259), leaving 15 characters for collision suffixes, and description words are dropped first.
+  - Collisions are resolved deterministically against the plan and the disk: manual names first, then plan order, with `-N` or a short content-hash suffix.
+  - The manifest journal records, per copy: `original_name`, `planned_name`, `generated_name` and `name_source`. The `run` event records the naming options.

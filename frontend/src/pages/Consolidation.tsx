@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
-import type { Export, ExportLayout, ImageQuery, Job } from "../api/types";
+import type { Export, ExportLayout, ImageQuery, Job, NamingOptions } from "../api/types";
 import FilterPanel from "../components/FilterPanel";
 import { Badge, Bar, Dialog, FolderPicker, NotReady, PageHead, Q, errMsg, fmtBytes, fmtDate, fmtNum, isActiveJob, useToast } from "../components/common";
 import { JobProgress } from "../components/jobs";
+import NamingPanel, { DEFAULT_NAMING, DestinationSample, NamingOptionsForm } from "../components/NamingPanel";
 
 const STATUSES = ["", "planned", "copied", "verified", "skipped", "conflict", "error"];
 
@@ -48,12 +49,13 @@ function Plan({ ex, onExecuted }: { ex: Export; onExecuted: (j: Job) => void }) 
     onError: (er) => { toast("err", errMsg(er)); setDlg(false); },
   });
   const busy = job.data ? isActiveJob(job.data.state) : false;
+  const naming = ["queued", "running"].includes(e.naming_stats?.state ?? "");
   const done = e.state === "completed" || e.state === "verified";
   return (
     <>
       <div className="panel">
         <div className="ph"><h3>Plan #{e.id}</h3><Badge kind={e.dry_run ? "info" : "accent"}>{e.dry_run ? "dry run" : "real copy"}</Badge><Badge>{e.state}</Badge><div className="grow" />
-          <button className="btn danger" disabled={busy || done || e.files_planned === 0 || exec.isPending} onClick={() => { setAck(false); setTyped(""); setDlg(true); }}>Execute copy...</button></div>
+          <button className="btn danger" title={naming ? "Wait for filename generation to finish" : undefined} disabled={busy || naming || done || e.files_planned === 0 || exec.isPending} onClick={() => { setAck(false); setTyped(""); setDlg(true); }}>Execute copy...</button></div>
         <div className="pb col">
           <div className="tiles">
             <div className="tile"><div className="l">Files planned</div><div className="v">{fmtNum(e.files_planned)}</div></div>
@@ -74,6 +76,7 @@ function Plan({ ex, onExecuted }: { ex: Export; onExecuted: (j: Job) => void }) 
           <div className="faint">Copy-only: sources are never modified, moved or deleted. Existing destination files are never overwritten.</div>
         </div>
       </div>
+      <NamingPanel ex={e} />
       <Items id={e.id} />
       {dlg && (
         <Dialog title="Confirm copy to destination" onClose={() => setDlg(false)} footer={
@@ -81,6 +84,7 @@ function Plan({ ex, onExecuted }: { ex: Export; onExecuted: (j: Job) => void }) 
             <button className="btn danger solid" disabled={!ack || typed !== "COPY" || exec.isPending} onClick={() => exec.mutate()}>Copy {fmtNum(e.files_planned)} files</button></>}>
           <div className="col">
             <p>This will <b>copy {fmtNum(e.files_planned)} files ({fmtBytes(e.bytes_planned)})</b> to <span className="mono">{e.dest_root}</span>.</p>
+            <DestinationSample exportId={e.id} />
             {e.dry_run && <div className="notice warn">This plan was created as a dry run; confirming converts it into a real copy.</div>}
             <p className="muted">Originals stay untouched. Every copy is checksum-verified and recorded in a manifest. Files are never overwritten; name conflicts get a unique suffix.</p>
             <label className="chk"><input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} /> I reviewed the plan and the destination folder</label>
@@ -103,11 +107,15 @@ export default function Consolidation() {
   const [dry, setDry] = useState(true);
   const [pick, setPick] = useState(false);
   const [planId, setPlanId] = useState<number | null>(null);
+  const [naming, setNaming] = useState<NamingOptions>(DEFAULT_NAMING);
   const hist = useQuery({ queryKey: ["exports"], queryFn: api.exports, retry: false });
   const plan = useQuery({ queryKey: ["export", planId], queryFn: () => api.exportById(planId!), enabled: planId != null, retry: false });
   const mk = useMutation({
-    mutationFn: () => api.planExport({ dest_root: dest.trim(), layout, template: layout === "custom" ? template : null, filter: { ...filter, sort: undefined }, include_uncertain_duplicates: incUnc, dry_run: dry }),
-    onSuccess: (e) => { setPlanId(e.id); qc.setQueryData(["export", e.id], e); qc.invalidateQueries({ queryKey: ["exports"] }); toast("ok", `Plan #${e.id} created`); },
+    mutationFn: () => api.planExport({ dest_root: dest.trim(), layout, template: layout === "custom" ? template : null, filter: { ...filter, sort: undefined }, include_uncertain_duplicates: incUnc, dry_run: dry, naming }),
+    onSuccess: (e) => {
+      setPlanId(e.id); qc.setQueryData(["export", e.id], e); qc.invalidateQueries({ queryKey: ["exports"] }); toast("ok", `Plan #${e.id} created`);
+      if (naming.enabled) api.generateNames(e.id, {}).then(() => qc.invalidateQueries({ queryKey: ["naming", e.id] })).catch((er) => toast("err", errMsg(er)));
+    },
     onError: (e) => toast("err", errMsg(e)),
   });
   const qp = useMutation({ mutationFn: api.quarantinePlan, onError: (e) => toast("err", errMsg(e)) });
@@ -135,6 +143,10 @@ export default function Consolidation() {
             <button className="btn sm" onClick={() => setShowFilter(!showFilter)}>{showFilter ? "Hide" : "Show"} filter</button>
           </div>
           {showFilter && <div style={{ maxHeight: 320, overflow: "auto", border: "1px solid var(--line)" }}><FilterPanel q={filter} onChange={setFilter} hideSort /></div>}
+          <div style={{ borderTop: "1px solid var(--line)", paddingTop: 8 }}>
+            <h3 style={{ margin: "0 0 6px" }}>Intelligent file naming</h3>
+            <NamingOptionsForm value={naming} onChange={setNaming} />
+          </div>
           <div className="row">
             <button className="btn primary" disabled={!dest.trim() || mk.isPending} onClick={() => mk.mutate()}>{mk.isPending ? "Planning..." : "Create plan"}</button>
             <span className="faint">Creating a plan copies nothing. Byte-identical copies are exported once. Visual duplicates are skipped only in groups you reviewed (Accept/Keep selected) in Duplicates; unreviewed groups export every member.</span>

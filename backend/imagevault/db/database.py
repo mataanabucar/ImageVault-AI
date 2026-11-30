@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2   # 2: intelligent file naming (export naming columns, content_descriptions)
 _SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 _init_lock = threading.Lock()
 
@@ -60,12 +60,29 @@ def init_db(db_path: Path | str) -> None:
         conn = connect(db_path)
         try:
             conn.executescript(_SCHEMA_FILE.read_text(encoding="utf-8"))
+            _add_missing_columns(conn)
             cur = conn.execute("PRAGMA user_version").fetchone()[0]
             if cur < SCHEMA_VERSION:
-                # future: run numbered migrations from cur+1..SCHEMA_VERSION here
                 conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         finally:
             conn.close()
+
+
+# Columns added after v1. CREATE TABLE IF NOT EXISTS leaves them absent in older libraries.
+_ADDED_COLUMNS = {
+    "export_items": (("base_name", "TEXT"), ("desired_name", "TEXT"),
+                     ("name_mode", "TEXT NOT NULL DEFAULT 'auto'"), ("name_override", "TEXT"),
+                     ("name_source", "TEXT")),
+    "exports": (("naming_json", "TEXT"), ("naming_stats_json", "TEXT")),
+}
+
+
+def _add_missing_columns(conn: sqlite3.Connection) -> None:
+    for table, columns in _ADDED_COLUMNS.items():
+        present = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, kind in columns:
+            if name not in present:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 def log_activity(conn: sqlite3.Connection, level: str, component: str, message: str, data_json: str | None = None) -> None:

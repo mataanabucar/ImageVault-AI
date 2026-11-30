@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 
 
 def load_all():
-    for name in ("dedup", "export", "ai"):
+    for name in ("dedup", "export", "ai", "naming"):
         module = f"imagevault.{name}.jobs"
         try:
             import_module(module)

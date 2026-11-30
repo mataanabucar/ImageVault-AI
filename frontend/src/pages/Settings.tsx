@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { SettingsMap } from "../api/types";
 import { Badge, NotReady, PageHead, Q, errMsg, fmtBytes, fmtDate, useTheme, useToast } from "../components/common";
+import ResetPanel from "../components/ResetPanel";
 
 function SettingField({ k, v, onChange }: { k: string; v: unknown; onChange: (v: unknown) => void }) {
   const label = k.replace(/_/g, " ");
@@ -119,6 +120,7 @@ export default function SettingsPage() {
       <Hardware />
       <ActivityLog />
       <JobErrorsPanel />
+      <ResetPanel />
     </div>
   );
 }

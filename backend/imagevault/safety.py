@@ -267,8 +267,14 @@ def forbidden_scan_roots(conn, data_dir: str | os.PathLike) -> list[str]:
 
 
 def reserved_export_roots(conn) -> list[str]:
-    return [row[0] for row in conn.execute(
+    roots = [row[0] for row in conn.execute(
         "SELECT DISTINCT dest_root FROM exports WHERE state <> 'planned'")]
+    # Export folders remembered across a library reset (maintenance.RESERVED_ROOTS_KEY).
+    row = conn.execute("SELECT value_json FROM settings WHERE key='reserved_export_roots'").fetchone()
+    if row:
+        import json
+        roots.extend(r for r in json.loads(row[0]) if r not in roots)
+    return roots
 
 
 def create_new_file(path: str | os.PathLike, *, staged=False) -> BinaryIO:

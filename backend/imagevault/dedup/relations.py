@@ -42,8 +42,10 @@ def local_pixel_verifier(conn, settings, report_error, check):
                     if (info.st_size, info.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                         raise ValueError("Source changed during visual verification")
                 image = decoded.image
+                image.thumbnail((FINE_EDGE, FINE_EDGE), Image.Resampling.LANCZOS)
+                fine = np.asarray(image.convert("RGBA"))
                 image.thumbnail((768, 768), Image.Resampling.LANCZOS)
-                return np.asarray(image.convert("RGBA"))
+                return np.asarray(image.convert("RGBA")), fine
             except (OSError, ValueError, SafetyError) as exc:
                 report_error(row["path"], "verify", str(exc))
         return None
@@ -52,32 +54,232 @@ def local_pixel_verifier(conn, settings, report_error, check):
         first, second = pixels(a["id"]), pixels(b["id"])
         if first is None or second is None:
             return None
-        # Align the same full-frame geometry at the smaller native resolution.
-        h, w = min((first.shape[:2], second.shape[:2]), key=lambda dims: dims[0] * dims[1])
-        if min(h, w) < 64:
+        evidence = pixel_evidence(first[0], second[0], upscaled=upscaled)
+        if evidence is None:
             return None
-        aa, bb = (cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA) for image in (first, second))
-        # Suppress codec ringing and resampler phase differences. An
-        # upscaled file has less native detail than its dimensions imply.
-        sigma = max(0.8, max(h, w) / 256) if upscaled else 0.8
-        # Different native sizes: the larger image was resampled twice (thumbnail + align), so
-        # resampler phase/ringing differences grow with the scale ratio. Scale the anti-alias blur
-        # with it (capped). Same-size pairs (where retouches/burst frames are judged) are unchanged;
-        # localized edits differ by an order of magnitude more than resampling noise.
-        ratio = max(first.shape[0] * first.shape[1], second.shape[0] * second.shape[1]) / max(1, h * w)
-        if not upscaled and ratio > 1.05:
-            sigma = min(2.0, 0.8 * ratio ** 0.5)
-        aa, bb = (cv2.GaussianBlur(image, (0, 0), sigma) for image in (aa, bb))
-        delta = cv2.absdiff(aa, bb)
-        # Overlap tiles so a change at a tile boundary receives equal scrutiny.
-        tile = min(h, w, max(8, round(max(h, w) / 24)))
-        ys = np.array([*range(0, h - tile, tile // 2), h - tile])[:, None]
-        xs = np.array([*range(0, w - tile, tile // 2), w - tile])
-        sums = cv2.integral(delta, sdepth=cv2.CV_32S)
-        tile_sums = sums[ys + tile, xs + tile] - sums[ys + tile, xs] - sums[ys, xs + tile] + sums[ys, xs]
-        return float(tile_sums.max()) / (tile * tile), (11 if upscaled or max(h, w) < 512 else 8)
+        fine = None if upscaled else fine_evidence(first[1], second[1])
+        if fine is not None:
+            evidence.update({k: v for k, v in fine.items() if k not in ("components", "variation")})
+            evidence["components"].update(fine["components"])
+            evidence["variation"] = max(evidence["variation"], fine["variation"])
+        return evidence
 
     return compare
+
+
+# Bumped whenever pixel_evidence()/fine_evidence() gain or change signals; cached pairs without
+# the current version are re-verified.
+EVIDENCE_VERSION = 5
+
+
+def _tile_grid(h, w, divisions=24):
+    # Overlap tiles so a change at a tile boundary receives equal scrutiny.
+    tile = min(h, w, max(8, round(max(h, w) / divisions)))
+    ys = np.array([*range(0, h - tile, tile // 2), h - tile])[:, None]
+    xs = np.array([*range(0, w - tile, tile // 2), w - tile])
+    return tile, ys, xs
+
+
+def _tile_means(values, tile, ys, xs):
+    """Mean of ``values`` (HxW or HxWxC) over every overlapping tile -> (ny, nx[, C])."""
+    sums = cv2.integral(values, sdepth=cv2.CV_64F)
+    return (sums[ys + tile, xs + tile] - sums[ys + tile, xs] - sums[ys, xs + tile] + sums[ys, xs]) / (tile * tile)
+
+
+def _ssim_map(a, b):
+    mean_a = cv2.GaussianBlur(a, (11, 11), 1.5)
+    mean_b = cv2.GaussianBlur(b, (11, 11), 1.5)
+    ma, mb = mean_a ** 2, mean_b ** 2
+    covariance = cv2.GaussianBlur(a * b, (11, 11), 1.5) - mean_a * mean_b
+    va = cv2.GaussianBlur(a * a, (11, 11), 1.5) - ma
+    vb = cv2.GaussianBlur(b * b, (11, 11), 1.5) - mb
+    return ((2 * mean_a * mean_b + 6.5025) * (2 * covariance + 58.5225)
+            / ((ma + mb + 6.5025) * (va + vb + 58.5225)))
+
+
+def _composite(rgba):
+    rgb = rgba[..., :3].astype(np.float32)
+    if rgba.shape[2] == 4 and rgba[..., 3].min() < 255:
+        alpha = rgba[..., 3:4].astype(np.float32) / 255
+        rgb = rgb * alpha + 127 * (1 - alpha)
+    return rgb
+
+
+def _ramp(value, low, high):
+    return float(np.clip((value - low) / (high - low), 0.0, 1.0))
+
+
+def pixel_evidence(first, second, *, upscaled):
+    """Full-frame comparison of two decoded images (RGBA arrays, longest edge <= 768).
+
+    Several independent signals, each insensitive to codec noise but sensitive to a different
+    kind of real change, so no single perceptual-similarity threshold decides alone:
+      tile_ratio      max anti-aliased tile MAE / limit (localized pixel change; legacy hard rule)
+      localization    how concentrated the difference is (edits are local, codec noise is diffuse)
+      ms_ssim         structural similarity at 3 scales; min_tile_ssim = worst local structure
+      edge_mismatch   edges present in one image but not the other (added/removed objects)
+      color_shift     global Lab shift (grading); max_tile_de = worst local colour change
+      shift_px        phase-correlation translation (re-framing / slight crop + rescale)
+    ``variation`` (0 harmless .. 1 meaningful) is the strongest component. Returns None if too small.
+    """
+    # Align the same full-frame geometry at the smaller native resolution.
+    h, w = min((first.shape[:2], second.shape[:2]), key=lambda dims: dims[0] * dims[1])
+    if min(h, w) < 64:
+        return None
+    aa, bb = (cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA) for image in (first, second))
+    # Suppress codec ringing and resampler phase differences. An
+    # upscaled file has less native detail than its dimensions imply.
+    sigma = max(0.8, max(h, w) / 256) if upscaled else 0.8
+    # Different native sizes: the larger image was resampled twice (thumbnail + align), so
+    # resampler phase/ringing differences grow with the scale ratio. Scale the anti-alias blur
+    # with it (capped). Same-size pairs (where retouches/burst frames are judged) are unchanged;
+    # localized edits differ by an order of magnitude more than resampling noise.
+    ratio = max(first.shape[0] * first.shape[1], second.shape[0] * second.shape[1]) / max(1, h * w)
+    if not upscaled and ratio > 1.05:
+        sigma = min(2.0, 0.8 * ratio ** 0.5)
+    limit = 11 if upscaled or max(h, w) < 512 else 8
+    ba, bb_ = (cv2.GaussianBlur(image, (0, 0), sigma) for image in (aa, bb))
+    delta = cv2.absdiff(ba, bb_)
+    tile, ys, xs = _tile_grid(h, w)
+    sums = cv2.integral(delta, sdepth=cv2.CV_32S)
+    tile_sums = sums[ys + tile, xs + tile] - sums[ys + tile, xs] - sums[ys, xs + tile] + sums[ys, xs]
+    max_tile = float(tile_sums.max()) / (tile * tile)
+    per_tile = tile_sums.max(axis=-1) / (tile * tile) if tile_sums.ndim == 3 else tile_sums / (tile * tile)
+    median_tile = float(np.median(per_tile))
+
+    ca, cb = _composite(aa), _composite(bb)
+    la, lb = (cv2.cvtColor(c, cv2.COLOR_RGB2GRAY) for c in (ca, cb))
+    # Structure at three scales (fine scale blurred like the tile check to ignore codec noise).
+    scales, ga, gb = [], cv2.GaussianBlur(la, (0, 0), sigma), cv2.GaussianBlur(lb, (0, 0), sigma)
+    fine_map = _ssim_map(ga, gb)
+    for level in range(3):
+        if level:
+            ga, gb = cv2.pyrDown(ga), cv2.pyrDown(gb)
+        if min(ga.shape) < 16:
+            break
+        scales.append(float(np.clip((fine_map if level == 0 else _ssim_map(ga, gb)).mean(), 0, 1)))
+    ms_ssim = float(np.prod(scales) ** (1 / len(scales)))
+    min_tile_ssim = float(_tile_means(fine_map.astype(np.float64), tile, ys, xs).min())
+
+    # Strong edges in one image with not even a weak edge nearby (2 px) in the other: an object
+    # was added or removed. Softening (compression, resampling, upscaling) only weakens edges.
+    edge_sigma = max(1.2, sigma)
+    kernel = np.ones((5, 5), np.uint8)
+    strong, weak = [], []
+    for g in (la, lb):
+        smooth = np.clip(cv2.GaussianBlur(g, (0, 0), edge_sigma), 0, 255).astype(np.uint8)
+        strong.append(cv2.Canny(smooth, 40, 120) > 0)
+        weak.append(cv2.dilate(cv2.Canny(smooth, 10, 30), kernel) > 0)
+    missing = (strong[0] & ~weak[1]) | (strong[1] & ~weak[0])
+    edges = int(strong[0].sum() + strong[1].sum())
+    edge_mismatch = float(missing.sum()) / edges if edges >= 200 else 0.0
+    max_tile_edge = float(_tile_means(missing.astype(np.float64), tile, ys, xs).max())
+
+    # Colour: global grade and regional colour change on coarse tiles (Lab, heavily blurred so
+    # chroma noise and detail lost to resampling do not count; small local edits are caught by
+    # the structure/localized signals).
+    lab_a, lab_b = (cv2.cvtColor(cv2.GaussianBlur(c, (0, 0), max(4.0, 2 * sigma)) / 255, cv2.COLOR_RGB2Lab)
+                    for c in (ca, cb))
+    diff = lab_a - lab_b
+    color_shift = float(np.linalg.norm(diff.reshape(-1, 3).mean(axis=0)))
+    coarse, cys, cxs = _tile_grid(h, w, 8)
+    max_tile_de = float(_tile_means(np.sqrt((diff ** 2).sum(-1)).astype(np.float64), coarse, cys, cxs).max())
+
+    # Composition: translation between frames (a slight re-crop rescaled to the same size).
+    window = cv2.createHanningWindow((w, h), cv2.CV_32F)
+    (dx, dy), _ = cv2.phaseCorrelate(cv2.GaussianBlur(la, (0, 0), 1.0), cv2.GaussianBlur(lb, (0, 0), 1.0), window)
+    shift_px = float(np.hypot(dx, dy))
+    if shift_px > 0.1 * max(h, w):
+        shift_px = 0.0  # correlation failure on near-flat content; the other signals decide
+
+    tile_ratio = max_tile / limit
+    localization = max_tile / (median_tile + 0.5)
+    components = {
+        # Pixel magnitude alone rises with compression strength, so below the hard legacy limit it
+        # only counts when concentrated: codec noise is diffuse (localization ~1-3.6 measured on
+        # q30..q95, resized, upscaled and format-converted copies), edits are local (>= ~4).
+        "tile": 1.0 if tile_ratio > 1.0 else 0.0,
+        "localized": min(_ramp(localization, 3.0, 6.0), _ramp(tile_ratio, 0.25, 0.6)),
+        "structure": max(_ramp(0.985 - ms_ssim, 0.0, 0.04), _ramp(0.93 - min_tile_ssim, 0.0, 0.15)),
+        # Measured 0.000 on every codec/resample case; 0.03-0.12 for added/removed/moved objects.
+        "edges": max(_ramp(edge_mismatch, 0.01, 0.08), _ramp(max_tile_edge, 0.025, 0.10)),
+        "color": max(_ramp(color_shift, 1.5, 4.0), _ramp(max_tile_de, 3.0, 7.0)),
+        # Smooth images show a ~0.5 px phase-correlation baseline even when identical.
+        "composition": _ramp(shift_px, 1.0, 2.0),
+    }
+    variation = max(components.values())
+    r = lambda value: round(float(value), 4)  # noqa: E731
+    return {"max_tile_mae": max_tile, "tile_limit": limit, "tile_ratio": r(tile_ratio),
+            "median_tile_mae": r(median_tile), "localization": r(localization),
+            "ms_ssim": r(ms_ssim), "min_tile_ssim": r(min_tile_ssim), "edge_mismatch": r(edge_mismatch),
+            "max_tile_edge": r(max_tile_edge), "color_shift": r(color_shift), "max_tile_de": r(max_tile_de),
+            "shift_px": r(shift_px), "components": {k: r(v) for k, v in components.items()},
+            "variation": r(variation), "evidence": EVIDENCE_VERSION}
+
+
+FINE_EDGE = 2048  # longest edge of the fine-detail comparison for same-size pairs
+
+
+def fine_evidence(first, second):
+    """Detail-scale comparison (longest edge <= FINE_EDGE) for same-size pairs, so edits too small
+    to survive the 768 px overview (a spot, a changed digit, small text) are not mistaken for
+    codec noise. Fixed ~32 px tiles keep a small change from being diluted. Returns None when the
+    pair is not the same size or the overview already ran at native resolution."""
+    (ha, wa), (hb, wb) = first.shape[:2], second.shape[:2]
+    if max(ha * wa, hb * wb) > 1.05 * min(ha * wa, hb * wb) or max(ha, wa, hb, wb) <= 1.3 * 768:
+        return None
+    h, w = min(ha, hb), min(wa, wb)
+    la, lb = (cv2.cvtColor(_composite(cv2.resize(image, (w, h), interpolation=cv2.INTER_AREA)
+                                      if image.shape[:2] != (h, w) else image), cv2.COLOR_RGB2GRAY)
+              for image in (first, second))
+    ga, gb = cv2.GaussianBlur(la, (0, 0), 1.0), cv2.GaussianBlur(lb, (0, 0), 1.0)
+    tile, ys, xs = _tile_grid(h, w, max(24, round(max(h, w) / 32)))
+    per_tile = _tile_means(np.abs(ga - gb).astype(np.float64), tile, ys, xs)
+    max_tile, median_tile = float(per_tile.max()), float(np.median(per_tile))
+    localization = max_tile / (median_tile + 0.5)
+    min_tile_ssim = float(_tile_means(_ssim_map(ga, gb).astype(np.float64), tile, ys, xs).min())
+    kernel = np.ones((5, 5), np.uint8)
+    strong, weak = [], []
+    for g in (la, lb):
+        smooth = np.clip(cv2.GaussianBlur(g, (0, 0), 1.2), 0, 255).astype(np.uint8)
+        strong.append(cv2.Canny(smooth, 40, 120) > 0)
+        weak.append(cv2.dilate(cv2.Canny(smooth, 10, 30), kernel) > 0)
+    missing = (strong[0] & ~weak[1]) | (strong[1] & ~weak[0])
+    max_tile_edge = float(_tile_means(missing.astype(np.float64), tile, ys, xs).max())
+    components = {
+        "fine_localized": min(_ramp(localization, FINE_LOC[0], FINE_LOC[1]), _ramp(max_tile, FINE_MAG[0], FINE_MAG[1])),
+        "fine_structure": _ramp(FINE_SSIM[0] - min_tile_ssim, 0.0, FINE_SSIM[1]),
+        "fine_edges": _ramp(max_tile_edge, FINE_EDGES[0], FINE_EDGES[1]),
+    }
+    r = lambda value: round(float(value), 4)  # noqa: E731
+    return {"fine_size": [w, h], "fine_max_tile": r(max_tile), "fine_localization": r(localization),
+            "fine_min_tile_ssim": r(min_tile_ssim), "fine_max_tile_edge": r(max_tile_edge),
+            "components": {k: r(v) for k, v in components.items()}, "variation": r(max(components.values()))}
+
+
+# Ramps (start, full) for fine_evidence. Measured on q30..q95 JPEG, lossy WebP and PNG->JPEG copies
+# of photo, smooth-portrait and document content: localization <= 2.5, worst-tile SSIM >= 0.957,
+# edge mismatch 0; real q71 re-encodes reach a 3.1 grey-level local tile difference with intact
+# structure (library group #144). A 12 px spot, changed digit or 14 px text: 4.5-9.4 grey levels,
+# localization 5-13, SSIM 0.67-0.88.
+FINE_LOC, FINE_MAG, FINE_SSIM, FINE_EDGES = (3.0, 7.0), (3.5, 6.0), (0.93, 0.12), (0.02, 0.08)
+
+
+SIGNAL_LABELS = {
+    "tile": "localized pixel change", "localized": "change concentrated in one area",
+    "structure": "structural difference", "edges": "edges added or removed",
+    "color": "colour/tone change", "composition": "framing shift or crop",
+    "fine_localized": "small localized change at full detail", "fine_structure": "small structural change at full detail",
+    "fine_edges": "small detail added or removed",
+}
+
+
+def strongest_signal(details: dict) -> str | None:
+    components = details.get("components") or {}
+    if not components:
+        return None
+    key = max(components, key=components.get)
+    return f"{SIGNAL_LABELS.get(key, key)} ({components[key]:.2f})" if components[key] > 0 else None
 
 
 class Relation(StrEnum):

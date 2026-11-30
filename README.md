@@ -21,7 +21,7 @@ Then open **http://127.0.0.1:8765**. The backend serves the built UI.
    - Use **Exclude subfolder…** for nested folders you don't want indexed.
 2. **Scan** (incremental by default; unchanged files are skipped) → exact and visual duplicate detection runs automatically.
 3. **Duplicates**: compare side by side and **Accept** or choose keepers. Confirmed and uncertain groups are shown separately.
-   - Each version is classified (archival master, compressed / web-optimized / resized / upscaled derivative, exact duplicate, meaningful variant, uncertain match).
+   - Each version is classified (archival master, compressed / web-optimized / resized / upscaled derivative, exact duplicate, equivalent-quality duplicate, meaningful variant, uncertain match). Comparable quality picks one representative deterministically; "uncertain" means duplicate identity or a possible meaningful change is unresolved. Detection profile: conservative / balanced (default) / aggressive.
    - **Bulk review derivatives…** excludes high-confidence redundant copies from the *archive* after a preview and an explicit confirmation, and can be undone.
    - Source files are never removed. Website/project assets are marked *protected* and never appear in removal plans.
    - **Re-analyze duplicates** recomputes groups and keeps your decisions.
@@ -29,10 +29,15 @@ Then open **http://127.0.0.1:8765**. The backend serves the built UI.
 5. **Consolidation**: dry-run plan → review → type COPY → verified copies plus a JSONL manifest in `data\manifests`.
    - Byte-identical copies are exported once.
    - Visual duplicates are skipped only in groups you reviewed.
+   - Optional **intelligent file naming** renames the destination copies (never the originals).
+     - Fast mode builds names from categories, capture date and SigLIP concepts.
+     - Detailed mode uses local Florence-2 base captions (GPU, CPU fallback), plus text recognition for documents and screenshots.
+     - Preview original vs proposed names side by side, edit any name, regenerate, or restore the originals before copying.
+     - The manifest records the original, planned and generated names.
 
 ## Tests
 ```
-.venv\Scripts\python.exe -m pytest                 # 75 backend tests (incl. real GPU inference)
+.venv\Scripts\python.exe -m pytest                 # 119 backend tests (incl. real GPU inference)
 .venv\Scripts\python.exe tools\validate_e2e.py http://127.0.0.1:<port> <empty work dir>   # API e2e on a synthetic library
 cd frontend && node e2e\ui-smoke.mjs http://127.0.0.1:<port> <shot dir>                 # Playwright UI
 ```
@@ -46,5 +51,5 @@ Docs: `docs/REQUIREMENTS.md` (authoritative), `ARCHITECTURE` via `AGENTS.md`, `d
 - Accuracy figures come from synthetic fixtures. Zero-shot category thresholds and dedup thresholds are heuristics; tune them per library (Categories → threshold).
 - AI-generated, origin, quality, upscale and watermark scores are uncalibrated heuristics.
 - RAW support uses embedded previews/rawpy and was tested only with synthetic headers. HEIC needs pillow-heif (its binary wheel is GPLv2, which matters only for redistribution).
-- Faces run on 384 px thumbnails, so small faces are missed. Florence-2 descriptions are not implemented.
+- Faces run on 384 px thumbnails, so small faces are missed. Florence-2 captions are used only for export filenames (not search).
 - Sources registered before identity tracking must be re-added. Destructive operations (delete/move/quarantine execution) are intentionally not implemented (S-12).

@@ -460,6 +460,7 @@ class BulkReviewPreview(BaseModel):
     skipped_protected: int
     skipped_low_confidence: int
     skipped_uncertain_groups: int
+    skipped_stale_groups: int = 0             # confirmed by an older analysis; re-analyze duplicates first
 
 
 class BulkReviewApply(BulkReviewRequest):
@@ -486,6 +487,28 @@ class DupSummary(BaseModel):
 
 
 # ---------- export / consolidation ----------
+NamingTemplate = Literal["original", "description", "date_description", "category_description",
+                         "date_category_description", "person_description", "custom"]
+
+
+class NamingOptions(BaseModel):
+    """Intelligent file naming for destination copies (sources are never renamed).
+    Template fields: {date} {year} {month} {category} {description} {person} {original_name}
+    {sequence} {short_hash} {text}. Separators (- _ space) between fields become ``separator``;
+    empty fields collapse."""
+    enabled: bool = False
+    mode: Literal["fast", "detailed"] = "fast"
+    template: NamingTemplate = "date_description"
+    custom_template: Optional[str] = Field(None, max_length=200)
+    separator: Literal["-", "_", " "] = "-"
+    case: Literal["lower", "title", "sentence", "keep"] = "lower"
+    max_length: int = Field(80, ge=16, le=200)            # stem length, before the extension
+    max_words: int = Field(6, ge=1, le=16)                # description words
+    sequence: Literal["collisions", "always"] = "collisions"
+    collision_suffix: Literal["number", "hash"] = "number"
+    keep_original_name: bool = False                      # append the original stem
+
+
 class ExportRequest(BaseModel):
     dest_root: str
     layout: Literal["category", "date", "person", "original", "custom"] = "date"
@@ -493,6 +516,7 @@ class ExportRequest(BaseModel):
     filter: ImageQuery = ImageQuery()
     include_uncertain_duplicates: bool = True   # keep all members of non-confirmed groups
     dry_run: bool = True
+    naming: Optional[NamingOptions] = None      # None/disabled = keep original filenames
 
 
 class ExportItem(BaseModel):
@@ -526,6 +550,52 @@ class Export(BaseModel):
     created_at: str
     finished_at: Optional[str]
     tree_preview: list[dict[str, Any]] = []   # [{path, count, bytes}] top directories
+    naming: Optional[NamingOptions] = None
+    naming_stats: Optional[dict[str, Any]] = None
+
+
+class NamingItem(BaseModel):
+    """One planned destination copy, original vs proposed filename."""
+    id: int
+    content_id: int
+    src_path: str
+    original_name: str                 # source file name (never changed)
+    base_name: str                     # name the layout planned (restore target)
+    desired_name: str                  # proposed name before collision suffixes
+    dest_name: str                     # final proposed filename
+    dest_folder: str
+    dest_path: str
+    name_mode: Literal["auto", "manual", "original"]
+    name_source: str                   # original|generated|manual|fallback|pending
+    description: Optional[str] = None
+    ocr_text: Optional[str] = None
+    collision: bool = False
+    status: str
+
+
+class NamingSummary(BaseModel):
+    export_id: int
+    editable: bool
+    naming: NamingOptions
+    stats: Optional[dict[str, Any]] = None
+    job_id: Optional[int] = None
+    items: int = 0
+    generated: int = 0
+    manual: int = 0
+    original: int = 0
+    fallback: int = 0
+    pending: int = 0
+    collisions: int = 0
+
+
+class NamingItemPatch(BaseModel):
+    mode: Literal["auto", "manual", "original"]
+    name: Optional[str] = Field(None, max_length=255)   # required for 'manual'; extension is kept
+
+
+class NamingGenerate(BaseModel):
+    force: bool = False                      # ignore cached captions (bulk regeneration)
+    item_ids: Optional[list[int]] = None     # only these items (default: all planned)
 
 
 class QuarantinePlan(BaseModel):
@@ -613,3 +683,13 @@ class ActivityEntry(BaseModel):
     component: str
     message: str
     data: Optional[dict[str, Any]] = None
+
+
+# ---------- maintenance ----------
+class ResetRequest(BaseModel):
+    """Full library reset. Source images, export destinations and AI models are never touched."""
+    confirm: str                       # must be exactly "RESET"
+    keep_settings: bool = True
+    keep_manifests: bool = True
+    keep_export_folders: bool = True
+    backup: bool = True

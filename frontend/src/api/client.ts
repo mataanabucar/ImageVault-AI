@@ -54,6 +54,8 @@ export const api = {
   putSettings: (s: T.SettingsMap) => put<T.SettingsMap>("/settings", s),
   stats: () => get<T.Stats>("/stats"),
   activity: (level?: string, limit = 200) => get<T.ActivityEntry[]>("/activity" + qs({ level, limit })),
+  resetPreview: () => get<T.ResetPreview>("/system/reset-preview"),
+  resetAll: (b: T.ResetRequest) => post<T.ResetResult>("/system/reset", b),
 
   sources: () => get<T.Source[]>("/sources"),
   addSource: (b: T.SourceIn) => post<T.Source>("/sources", b),
@@ -102,6 +104,14 @@ export const api = {
     get<{ items: T.ExportItem[]; total: number }>(`/exports/${id}/items` + qs({ status, offset, limit })),
   executeExport: (id: number, confirm = false) => post<T.Job>(`/exports/${id}/execute` + qs({ confirm: confirm ? 1 : undefined })),
   quarantinePlan: () => post<T.QuarantinePlan>("/exports/quarantine-plan"),
+  naming: (id: number) => get<T.NamingSummary>(`/exports/${id}/naming`),
+  putNaming: (id: number, o: T.NamingOptions) => put<T.NamingSummary>(`/exports/${id}/naming`, o),
+  namingItems: (id: number, filter = "all", offset = 0, limit = 100) =>
+    get<{ items: T.NamingItem[]; total: number }>(`/exports/${id}/naming/items` + qs({ filter, offset, limit })),
+  patchNamingItem: (id: number, itemId: number, b: { mode: "auto" | "manual" | "original"; name?: string | null }) =>
+    patch<T.NamingItem>(`/exports/${id}/naming/items/${itemId}`, b),
+  generateNames: (id: number, b: { force?: boolean; item_ids?: number[] | null }) => post<T.Job>(`/exports/${id}/naming/generate`, b),
+  restoreNames: (id: number) => post<T.NamingSummary>(`/exports/${id}/naming/restore`),
 
   categories: () => get<T.Category[]>("/categories"),
   addCategory: (b: T.CategoryIn) => post<T.Category>("/categories", b),

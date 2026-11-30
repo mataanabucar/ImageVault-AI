@@ -296,7 +296,9 @@ CREATE TABLE IF NOT EXISTS exports (
   conflicts      INTEGER NOT NULL DEFAULT 0,
   errors         INTEGER NOT NULL DEFAULT 0,
   created_at     TEXT NOT NULL,
-  finished_at    TEXT
+  finished_at    TEXT,
+  naming_json    TEXT,                         -- NamingOptions JSON (NULL = AI naming off)
+  naming_stats_json TEXT                       -- last naming run metrics
 );
 
 CREATE TABLE IF NOT EXISTS export_items (
@@ -310,9 +312,30 @@ CREATE TABLE IF NOT EXISTS export_items (
   size        INTEGER NOT NULL,
   status      TEXT NOT NULL,                   -- 'planned'|'copied'|'verified'|'skipped_exists'|'conflict'|'error'
   note        TEXT,
-  error       TEXT
+  error       TEXT,
+  -- Intelligent file naming (destination copies only; sources are never renamed)
+  base_name     TEXT,                          -- filename the layout planned (restore target)
+  desired_name  TEXT,                          -- proposed filename before collision suffixes
+  name_mode     TEXT NOT NULL DEFAULT 'auto',  -- 'auto'|'manual'|'original'
+  name_override TEXT,                          -- user-edited stem (name_mode='manual')
+  name_source   TEXT                           -- 'original'|'generated'|'manual'|'fallback'|'pending'
 );
 CREATE INDEX IF NOT EXISTS ix_export_items_export ON export_items(export_id, status);
+
+-- Cached image descriptions for filename generation, keyed on content (BLAKE3) so re-exports and
+-- regenerated previews reuse them. generator = 'fast' | '<caption model>:<version>'.
+CREATE TABLE IF NOT EXISTS content_descriptions (
+  content_id    INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  generator     TEXT NOT NULL,
+  status        TEXT NOT NULL,                 -- 'ok'|'empty'|'error'
+  description   TEXT,                          -- cleaned, supported-details-only phrase
+  raw_caption   TEXT,                          -- model output before cleaning (audit)
+  ocr_text      TEXT,                          -- recognized text (detailed mode, text-like images)
+  concepts_json TEXT,                          -- fast mode: [[concept, share], ...]
+  error         TEXT,
+  created_at    TEXT NOT NULL,
+  PRIMARY KEY (content_id, generator)
+);
 
 CREATE TABLE IF NOT EXISTS activity_log (
   id         INTEGER PRIMARY KEY,

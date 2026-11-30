@@ -101,4 +101,4 @@ def crop(fid: int, conn: sqlite3.Connection = Depends(get_conn)):
         c.thumbnail((160, 160))
         buf = io.BytesIO()
         c.save(buf, "JPEG", quality=88)
-    return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "max-age=3600"})
+    return Response(buf.getvalue(), media_type="image/jpeg", headers={"Cache-Control": "no-cache"})

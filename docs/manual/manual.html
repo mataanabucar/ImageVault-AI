@@ -1,0 +1,601 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ImageVault AI — User Manual</title>
+<style>
+  @page { size: A4; margin: 18mm 16mm 20mm 16mm; }
+  :root { --ink: #1d232b; --muted: #5b6573; --line: #d9dee5; --accent: #2f6fdf; --ok: #1f8a4c; --warn: #b7791f; --bg: #f5f7fa; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", system-ui, -apple-system, Arial, sans-serif; color: var(--ink); font-size: 10.5pt; line-height: 1.5; margin: 0; }
+  h1 { font-size: 22pt; margin: 0 0 4mm; letter-spacing: -0.3px; }
+  h2 { font-size: 16pt; margin: 0 0 3mm; padding-bottom: 2mm; border-bottom: 2px solid var(--accent); }
+  h3 { font-size: 12pt; margin: 6mm 0 2mm; }
+  h4 { font-size: 10.5pt; margin: 4mm 0 1mm; }
+  h3, h4 { break-after: avoid-page; page-break-after: avoid; }
+  figure.small img { width: 82%; margin: 0 auto; }
+  p { margin: 0 0 2.5mm; }
+  ul, ol { margin: 0 0 3mm; padding-left: 6mm; }
+  li { margin-bottom: 1mm; }
+  section.chapter { break-before: page; }
+  .num { color: var(--accent); margin-right: 2mm; }
+  .lead { font-size: 11.5pt; color: #2b3440; }
+  figure { margin: 4mm 0 5mm; break-inside: avoid; }
+  figure img { width: 100%; border: 1px solid var(--line); border-radius: 4px; display: block; }
+  figure.narrow img { width: 42%; margin: 0 auto; }
+  figcaption { font-size: 9pt; color: var(--muted); margin-top: 1.5mm; text-align: center; }
+  table { border-collapse: collapse; width: 100%; margin: 2mm 0 4mm; font-size: 9.5pt; break-inside: auto; }
+  th, td { border: 1px solid var(--line); padding: 1.6mm 2.2mm; text-align: left; vertical-align: top; }
+  th { background: var(--bg); font-weight: 600; }
+  tr { break-inside: avoid; }
+  .box { border: 1px solid var(--line); border-left: 4px solid var(--accent); background: var(--bg); padding: 3mm 4mm; margin: 3mm 0 4mm; border-radius: 3px; break-inside: avoid; }
+  .box.safe { border-left-color: var(--ok); }
+  .box.warn { border-left-color: var(--warn); }
+  .box b:first-child { display: block; margin-bottom: 1mm; }
+  kbd { font-family: Consolas, monospace; font-size: 8.5pt; border: 1px solid #b8c0cc; border-bottom-width: 2px; border-radius: 3px; padding: 0 1.2mm; background: #fff; }
+  code { font-family: Consolas, monospace; font-size: 9pt; background: var(--bg); padding: 0 1mm; border-radius: 2px; }
+  .ui { font-weight: 600; }
+  .cover { height: 250mm; display: flex; flex-direction: column; justify-content: center; }
+  .cover .tag { color: var(--accent); font-weight: 600; letter-spacing: 1px; text-transform: uppercase; font-size: 10pt; }
+  .cover h1 { font-size: 34pt; margin: 3mm 0 4mm; }
+  .cover .sub { font-size: 14pt; color: var(--muted); max-width: 140mm; }
+  .cover .meta { margin-top: 18mm; color: var(--muted); font-size: 10pt; }
+  .cover img { width: 100%; margin-top: 12mm; border: 1px solid var(--line); border-radius: 6px; }
+  .toc { columns: 2; column-gap: 10mm; padding: 0; list-style: none; }
+  .toc li { break-inside: avoid; margin-bottom: 1.8mm; }
+  .toc a { color: var(--ink); text-decoration: none; }
+  .toc a span { color: var(--accent); font-weight: 600; display: inline-block; width: 8mm; }
+  .flow { display: flex; gap: 2mm; align-items: stretch; margin: 4mm 0 5mm; break-inside: avoid; }
+  .flow div { flex: 1; border: 1px solid var(--line); border-top: 4px solid var(--accent); border-radius: 3px; padding: 2.5mm; font-size: 9pt; background: #fff; }
+  .flow div b { display: block; font-size: 9.5pt; margin-bottom: 1mm; }
+  .flow div i { font-style: normal; color: var(--muted); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 5mm; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+
+<!-- COVER -->
+<div class="cover">
+  <div class="tag">User manual · version 0.1.0</div>
+  <h1>ImageVault AI</h1>
+  <div class="sub">How to find, de-duplicate, organise and safely copy every photo on your computer, one page at a time.</div>
+  <img src="img/05-duplicates.png" alt="">
+  <div class="meta">November 2026 · Screenshots use a synthetic demo library, not real photos.</div>
+</div>
+
+<!-- CONTENTS -->
+<section class="chapter">
+  <h2>Contents</h2>
+  <ol class="toc">
+    <li><a href="#s1"><span>1</span>What the app does</a></li>
+    <li><a href="#s2"><span>2</span>Quick start: the whole workflow</a></li>
+    <li><a href="#s3"><span>3</span>Starting the app and the screen layout</a></li>
+    <li><a href="#s4"><span>4</span>Dashboard</a></li>
+    <li><a href="#s5"><span>5</span>Sources</a></li>
+    <li><a href="#s6"><span>6</span>Library</a></li>
+    <li><a href="#s7"><span>7</span>Search</a></li>
+    <li><a href="#s8"><span>8</span>Duplicates</a></li>
+    <li><a href="#s9"><span>9</span>Bulk review</a></li>
+    <li><a href="#s10"><span>10</span>Categories</a></li>
+    <li><a href="#s11"><span>11</span>People</a></li>
+    <li><a href="#s12"><span>12</span>Exclusions</a></li>
+    <li><a href="#s13"><span>13</span>Consolidation</a></li>
+    <li><a href="#s14"><span>14</span>Intelligent file naming</a></li>
+    <li><a href="#s15"><span>15</span>Settings &amp; Activity</a></li>
+    <li><a href="#s16"><span>16</span>Safety: what the app never does</a></li>
+    <li><a href="#s17"><span>17</span>Troubleshooting &amp; FAQ</a></li>
+    <li><a href="#s18"><span>18</span>Glossary</a></li>
+  </ol>
+</section>
+
+<!-- 1 -->
+<section class="chapter" id="s1">
+  <h2><span class="num">1</span>What the app does</h2>
+  <p class="lead">ImageVault AI reads the folders you point it at, works out which images are duplicates, tags what is in each picture, and copies one clean, organised set to a new folder. Everything runs on your own computer, using your graphics card when one is available.</p>
+  <div class="box safe"><b>The one rule to remember</b>Your original files are only ever <i>read</i>. Nothing is deleted, moved, renamed or modified. The final "Consolidation" step makes <i>copies</i> in a separate folder and checks every copy byte for byte.</div>
+  <p>The app does five jobs, and the pages in the left sidebar follow the same order:</p>
+  <table>
+    <tr><th style="width:24%">Job</th><th>What happens</th><th style="width:22%">Where</th></tr>
+    <tr><td>1. Find images</td><td>Scans the folders you choose, including all subfolders. Skips system, program and cache folders automatically.</td><td>Sources, Exclusions</td></tr>
+    <tr><td>2. Detect duplicates</td><td>Groups byte-identical copies and visually identical images (re-saved, resized or converted versions), and recommends the best original.</td><td>Duplicates</td></tr>
+    <tr><td>3. Understand content</td><td>Local AI tags images with categories (People, Nature, Documents…) and can group faces.</td><td>Categories, People</td></tr>
+    <tr><td>4. Browse and search</td><td>Filter the whole collection, or search by description ("dog on a beach") or by a similar image.</td><td>Library, Search</td></tr>
+    <tr><td>5. Consolidate</td><td>Copies one copy of each image into a new, organised folder structure, optionally with descriptive AI filenames.</td><td>Consolidation</td></tr>
+  </table>
+</section>
+
+<!-- 2 -->
+<section class="chapter" id="s2">
+  <h2><span class="num">2</span>Quick start: the whole workflow</h2>
+  <p class="lead">If you only read one page, read this one. These steps take you from nothing to a finished, verified archive.</p>
+  <div class="flow">
+    <div><b>1 Add folders</b><i>Sources</i></div>
+    <div><b>2 Scan</b><i>automatic duplicate check</i></div>
+    <div><b>3 Run AI</b><i>Categories</i></div>
+    <div><b>4 Review duplicates</b><i>Duplicates</i></div>
+    <div><b>5 Plan the copy</b><i>Consolidation</i></div>
+    <div><b>6 Copy &amp; verify</b><i>type COPY</i></div>
+  </div>
+  <ol>
+    <li><b>Add your photo folders.</b> Open <span class="ui">Sources</span>, click <span class="ui">Add folders…</span> and choose one or more folders. Prefer specific photo folders over whole drives.</li>
+    <li><b>Scan.</b> Still on <span class="ui">Sources</span>, click <span class="ui">Rescan all (incremental)</span> at the top right (adding a folder does not start a scan by itself). The first scan reads everything; later scans only process new or changed files. When the scan finishes, duplicate detection runs by itself. Watch progress in the top bar.</li>
+    <li><b>Run the AI analysis.</b> Open <span class="ui">Categories</span> and click <span class="ui">Run AI analysis</span>. This tags images and enables description search. It only needs doing once; new images are picked up on later runs.</li>
+    <li><b>Review duplicates.</b> Open <span class="ui">Duplicates</span>. For each group, check the side-by-side comparison and click <span class="ui">Accept recommendation</span>, or tick the versions you want and click <span class="ui">Keep selected</span>. For large libraries, use <span class="ui">Bulk review derivatives…</span> to approve hundreds of obvious copies at once (section 9).</li>
+    <li><b>Plan the copy.</b> Open <span class="ui">Consolidation</span>, choose an <i>empty</i> destination folder and a layout (by date, category, person…). Optionally turn on <span class="ui">Intelligent file naming</span>. Click <span class="ui">Create plan</span>. Nothing is copied yet.</li>
+    <li><b>Check and copy.</b> Look at the plan, the destination tree and the proposed filenames. Click <span class="ui">Execute copy…</span>, tick the confirmation box, type <code>COPY</code> and confirm. Every file is checksum-verified and logged in a manifest.</li>
+  </ol>
+  <div class="box"><b>Why reviewing duplicates matters</b>Byte-identical copies are always exported only once. A <i>visually</i> duplicated image (for example a smaller re-saved copy) is left out of the export <b>only</b> if you reviewed its group. Unreviewed groups export every version, so nothing is lost by accident.</div>
+</section>
+
+<!-- 3 -->
+<section class="chapter" id="s3">
+  <h2><span class="num">3</span>Starting the app and the screen layout</h2>
+  <h3>Starting</h3>
+  <ol>
+    <li>Double-click <code>start.bat</code> in the ImageVault-AI folder (or run <code>powershell -File scripts\start.ps1</code>).</li>
+    <li>Open <b>http://127.0.0.1:8765</b> in your browser. The app is only reachable from your own computer.</li>
+    <li>To stop it, close the console window the start script opened.</li>
+  </ol>
+  <h3>The screen</h3>
+  <table>
+    <tr><th style="width:24%">Area</th><th>What it shows</th></tr>
+    <tr><td>Left sidebar</td><td>The ten pages: Dashboard, Sources, Library, Duplicates, Categories, People, Search, Exclusions, Consolidation, Settings &amp; Activity.</td></tr>
+    <tr><td>Top bar</td><td>The job running right now (scan, dedup, AI, naming or copy), with a progress bar and <span class="ui">Pause / Resume / Cancel</span> buttons. The sun/moon icon on the right switches between dark and light themes.</td></tr>
+    <tr><td>Status bar (bottom)</td><td>Backend version and the data folder (database, thumbnails, AI models, manifests), plus the reminder that sources are read-only.</td></tr>
+  </table>
+  <h3>Background jobs</h3>
+  <p>Long tasks run as <b>jobs</b>, one at a time, in the background. You can keep using the app while a job runs. A paused or interrupted job resumes where it stopped. Job history and any per-file errors are listed on the <span class="ui">Sources</span> page and under <span class="ui">Settings &amp; Activity</span>.</p>
+  <table>
+    <tr><th style="width:18%">Job</th><th>Started by</th><th>What it does</th></tr>
+    <tr><td>scan</td><td>Sources</td><td>Finds files, fingerprints them (BLAKE3 hash), reads metadata, makes thumbnails.</td></tr>
+    <tr><td>dedup</td><td>After every scan; Duplicates → Re-analyze</td><td>Finds and verifies duplicate groups, picks the recommended original.</td></tr>
+    <tr><td>ai</td><td>Categories → Run AI analysis</td><td>Categories, people counts, description search, optional faces.</td></tr>
+    <tr><td>naming</td><td>Consolidation → Generate filename previews</td><td>Writes descriptive filenames for the planned copies.</td></tr>
+    <tr><td>export</td><td>Consolidation → Execute copy</td><td>Copies and verifies the files.</td></tr>
+  </table>
+</section>
+
+<!-- 4 -->
+<section class="chapter" id="s4">
+  <h2><span class="num">4</span>Dashboard</h2>
+  <p class="lead">The Dashboard is a read-only overview: how many images you have, how much space duplicates take, and what your computer is doing right now.</p>
+  <figure><img src="img/01-dashboard.png" alt=""><figcaption>Dashboard: library totals (top), the active job and live system load (middle), formats (bottom).</figcaption></figure>
+  <table>
+    <tr><th style="width:30%">Tile</th><th>Meaning</th></tr>
+    <tr><td>Files discovered</td><td>All image files found in your sources, and how many are included (not excluded).</td></tr>
+    <tr><td>Unique images</td><td>Distinct images after merging byte-identical copies.</td></tr>
+    <tr><td>Exact duplicate files</td><td>Extra byte-identical copies, and the space they use.</td></tr>
+    <tr><td>Visual groups</td><td>Groups of visually identical images: confirmed automatically, or uncertain (need your review).</td></tr>
+    <tr><td>Excluded files</td><td>Files and folders skipped by the exclusion rules (system folders, caches, icons…).</td></tr>
+    <tr><td>Uncertain origin</td><td>Images the app could not confidently classify as yours or as system/app images. Review them under Exclusions.</td></tr>
+    <tr><td>Recoverable storage</td><td>Space the duplicates occupy. Nothing is deleted; this is just what the clean archive saves.</td></tr>
+    <tr><td>Corrupt / errors</td><td>Unreadable files, plus how many images the AI has processed.</td></tr>
+  </table>
+  <p>The <b>System</b> panel shows CPU, memory, GPU, video memory, disk speed and images per second, refreshed every 2 seconds.</p>
+</section>
+
+<!-- 5 -->
+<section class="chapter" id="s5">
+  <h2><span class="num">5</span>Sources</h2>
+  <p class="lead">Sources are the folders ImageVault reads from. Everything inside them, including subfolders, is scanned; nothing outside them is.</p>
+  <figure><img src="img/02-sources.png" alt=""><figcaption>Sources: add folders at the top, manage each source in the table, and see past jobs below.</figcaption></figure>
+  <h3>Adding folders</h3>
+  <ul>
+    <li><span class="ui">Add folders…</span> opens the Windows folder picker; you can select several folders.</li>
+    <li><span class="ui">Browse in app…</span> is an alternative picker inside the app. You can also type or paste a path and click <span class="ui">Add path</span>.</li>
+    <li>A folder that is already inside a source is rejected. Adding a parent folder absorbs the child sources without re-reading them.</li>
+    <li>Choosing a whole drive (for example <code>D:\</code>) asks for confirmation, because it reads every folder on the drive.</li>
+  </ul>
+  <h3>Scanning</h3>
+  <p>Adding a folder only registers it. To read it, click <span class="ui">Rescan all (incremental)</span> at the top right, or <span class="ui">Rescan</span> on that source's row. Duplicate detection runs automatically when the scan finishes. <span class="ui">Full rescan all</span> re-reads every file in every source.</p>
+  <h3>Managing a source</h3>
+  <table>
+    <tr><th style="width:24%">Control</th><th>What it does</th></tr>
+    <tr><td>Status</td><td><i>idle</i>, <i>scanning</i>, or <i>offline</i> (drive disconnected; its images stay in the index).</td></tr>
+    <tr><td>Type (ssd / hdd / …)</td><td>Tells the scanner how gently to read. Hard disks (hdd) are read with one worker to avoid slow seeking; SSDs use several.</td></tr>
+    <tr><td>Enabled</td><td>Untick to leave a source out of scans and views without removing it.</td></tr>
+    <tr><td>Rescan</td><td>Incremental scan: only new or changed files are processed. Use this normally.</td></tr>
+    <tr><td>Full</td><td>Re-reads every file. Use it if something looks wrong.</td></tr>
+    <tr><td>Subfolders</td><td><span class="ui">Exclude subfolder…</span> skips a folder inside this source (for example a "Do not import" folder). Undo at any time.</td></tr>
+    <tr><td>Remove</td><td>Forgets the source in the app (index, thumbnails, analysis). <b>Your files on disk are not touched.</b></td></tr>
+  </table>
+  <h3>Job history</h3>
+  <p>Every scan, dedup, AI, naming and copy job is listed with progress, speed, time remaining and errors. Click the arrow next to a job with errors to see which files failed and why (for example a corrupt or truncated image).</p>
+</section>
+
+<!-- 6 -->
+<section class="chapter" id="s6">
+  <h2><span class="num">6</span>Library</h2>
+  <p class="lead">The Library shows every unique image once, with filters on the left and details on the right.</p>
+  <figure><img src="img/03-library.png" alt=""><figcaption>Library: filters (left), gallery with the selection bar (middle), details of the selected image (right).</figcaption></figure>
+  <h3>Filters (left)</h3>
+  <p>Filename or path text, sort order, format, date range (capture date, else file date), minimum size, minimum quality, number of people, origin, duplicate status, source and categories. Filters combine: an image must match all of them.</p>
+  <h3>Gallery (middle)</h3>
+  <table>
+    <tr><th style="width:30%">Action</th><th>How</th></tr>
+    <tr><td>Move between images</td><td>Arrow keys, or click</td></tr>
+    <tr><td>Select</td><td><kbd>Space</kbd>, or <kbd>Shift</kbd>/<kbd>Ctrl</kbd>-click for several</td></tr>
+    <tr><td>Show details</td><td><kbd>Enter</kbd>, or the <span class="ui">Details</span> button</td></tr>
+    <tr><td>Clear selection</td><td><kbd>Esc</kbd></td></tr>
+    <tr><td>Thumbnail size</td><td>The <span class="ui">Size</span> slider</td></tr>
+  </table>
+  <p>A small <b>x2 dup</b> badge on a thumbnail means the image exists more than once.</p>
+  <h3>Selection bar</h3>
+  <p>With images selected, you can <span class="ui">Assign</span> or <span class="ui">Remove</span> a category, or <span class="ui">Include</span> / <span class="ui">Exclude</span> them. An exclusion here is a manual override: excluded images leave the library and exports, but their files stay on disk. <span class="ui">Clear override</span> returns them to the automatic rules.</p>
+  <h3>Details panel (right)</h3>
+  <p>Shows a large preview, format, size and resolution, <span class="ui">Find similar</span>, quality measures, categories with their scores, camera and capture data, every file path holding this image, and the EXIF metadata.</p>
+  <div class="box"><b>About the numbers</b>Quality, origin and category scores are <i>heuristics</i>: useful for sorting and filtering, but not percentages or probabilities.</div>
+</section>
+
+<!-- 7 -->
+<section class="chapter" id="s7">
+  <h2><span class="num">7</span>Search</h2>
+  <p class="lead">Search finds images by what they show, not by filename. It needs the AI analysis to have run (Categories → Run AI analysis).</p>
+  <figure><img src="img/04-search.png" alt=""><figcaption>Searching for "a red truck in a forest". Results are ordered by similarity; the score is shown under each image.</figcaption></figure>
+  <ul>
+    <li><b>Text search:</b> type a description such as <i>sunset over a beach with people</i> and press <kbd>Enter</kbd> or <span class="ui">Search</span>.</li>
+    <li><b>Reference image:</b> click <span class="ui">Reference image…</span>, choose any picture (it can be outside your library), then <span class="ui">Find similar</span>.</li>
+    <li><b>From the Library:</b> the <span class="ui">Find similar</span> link in the details panel opens Search with that image.</li>
+    <li>The filters on the left (categories, dates, quality, people, duplicates, origin) narrow the results.</li>
+  </ul>
+  <p>Scores are similarity values: higher means closer, but they are not percentages.</p>
+</section>
+
+<!-- 8 -->
+<section class="chapter" id="s8">
+  <h2><span class="num">8</span>Duplicates</h2>
+  <p class="lead">This page is where you decide which version of each image goes into your archive. It is the most detailed page, but each group needs only one click in most cases.</p>
+  <figure><img src="img/05-duplicates.png" alt=""><figcaption>Duplicates: group list (left); the selected group with its verdict, side-by-side comparison and member table (right).</figcaption></figure>
+  <h3>Two kinds of group</h3>
+  <table>
+    <tr><th style="width:18%">Kind</th><th>Meaning</th></tr>
+    <tr><td>exact</td><td>Byte-identical files: the same file stored in several places. One copy is exported automatically; no review needed.</td></tr>
+    <tr><td>visual</td><td>Different files that show the same picture: re-saved at another quality, resized, converted to PNG or WebP, and so on. These need your decision before any version is left out of the export.</td></tr>
+  </table>
+  <h3>Group status</h3>
+  <table>
+    <tr><th style="width:18%">Status</th><th>Meaning</th><th style="width:30%">What to do</th></tr>
+    <tr><td>confirmed</td><td>The app verified the images are the same picture. The recommendation is advisory until you accept it.</td><td>Accept (or bulk review).</td></tr>
+    <tr><td>uncertain</td><td>The app could not rule out a real difference (a small edit, a crop, a burst shot).</td><td>Compare carefully, then decide.</td></tr>
+    <tr><td>reviewed</td><td>You decided. Your choice is what the export uses.</td><td>Nothing; <span class="ui">Reset</span> to change.</td></tr>
+    <tr><td>dismissed</td><td>You said these are not duplicates. All of them are exported.</td><td>Nothing.</td></tr>
+  </table>
+  <h3>Working through a group</h3>
+  <ol>
+    <li>Pick a group on the left. Use the filters above the list (kind, status) to work through, for example, only <i>uncertain</i> groups.</li>
+    <li>Read the <b>verdict banner</b>. For example, "Verified duplicate; higher-fidelity original selected" or "Meaningful visual differences detected".</li>
+    <li>Compare the images. Scroll to zoom, drag to pan (both images move together), or use <span class="ui">Fit</span> / <span class="ui">2x</span>. The <span class="ui">Compare</span> checkboxes choose which versions are shown.</li>
+    <li>Decide:
+      <ul>
+        <li><span class="ui">Accept recommendation</span> keeps the recommended version (and any meaningful variants).</li>
+        <li>Toggle <span class="ui">Keep</span> on the versions you want, then <span class="ui">Keep selected</span>.</li>
+        <li><span class="ui">Not duplicates</span> dismisses the group; every image is exported.</li>
+        <li><span class="ui">Reset</span> undoes your decision.</li>
+      </ul>
+    </li>
+  </ol>
+  <p><b>Keyboard:</b> <kbd>←</kbd>/<kbd>→</kbd> previous/next group, <kbd>1</kbd>–<kbd>9</kbd> toggle keep on a version, <kbd>A</kbd> accept, <kbd>Enter</kbd> apply the selected keepers.</p>
+  <h3>Verdicts you will see</h3>
+  <table>
+    <tr><th style="width:42%">Banner</th><th>Meaning</th></tr>
+    <tr><td>Verified duplicate; equivalent quality</td><td>Same picture, practically the same quality. One copy was picked by a fixed tie-break, so any copy is fine.</td></tr>
+    <tr><td>Verified duplicate; higher-fidelity original selected</td><td>Same picture; the recommended copy has more genuine detail or less compression.</td></tr>
+    <tr><td>Verified compressed derivative</td><td>The others are smaller or more compressed copies of the original.</td></tr>
+    <tr><td>Meaningful visual differences detected</td><td>Edits, crops or burst shots. These are kept as variants.</td></tr>
+    <tr><td>Insufficient evidence; manual review required</td><td>The app is not sure. Look closely before deciding.</td></tr>
+  </table>
+  <p>The grey line under the banner gives the measures behind the verdict: <b>Identity</b> (how surely they are the same picture), <b>Variation</b> (how much real change was found; 0 = none), <b>Quality gap</b>, <b>Preference</b> (how clear-cut the choice of original is) and the active <b>Profile</b>.</p>
+  <h3>Labels on each version</h3>
+  <table>
+    <tr><th style="width:34%">Label</th><th>Meaning</th></tr>
+    <tr><td>Archival master</td><td>The best original: kept.</td></tr>
+    <tr><td>Exact duplicate</td><td>Byte-identical to the master.</td></tr>
+    <tr><td>Equivalent-quality duplicate</td><td>Same picture, same quality, different file.</td></tr>
+    <tr><td>Compressed derivative</td><td>Re-saved with stronger compression.</td></tr>
+    <tr><td>Web-optimized derivative</td><td>A smaller, web-sized or lossy-format copy.</td></tr>
+    <tr><td>Resized derivative</td><td>A smaller version.</td></tr>
+    <tr><td>Upscaled derivative</td><td>Enlarged from a smaller image; no real extra detail.</td></tr>
+    <tr><td>Meaningful variant</td><td>An edit, crop, burst shot or RAW/JPEG pair: kept.</td></tr>
+    <tr><td>Uncertain match</td><td>Needs your judgment.</td></tr>
+  </table>
+  <h3>Detection profile and re-analysis</h3>
+  <table>
+    <tr><th style="width:22%">Profile</th><th>Behaviour</th></tr>
+    <tr><td>Conservative</td><td>Sends more groups to manual review. Choose this if you are cautious.</td></tr>
+    <tr><td>Balanced (default)</td><td>The recommended setting.</td></tr>
+    <tr><td>Aggressive</td><td>Accepts stronger compression or resizing differences as duplicates. Every profile still verifies the full image.</td></tr>
+  </table>
+  <p><span class="ui">Re-analyze duplicates</span> recomputes the groups from stored fingerprints. It does not rescan your drives, and it keeps every group you already reviewed or dismissed. Run it after changing the profile.</p>
+</section>
+
+<!-- 9 -->
+<section class="chapter" id="s9">
+  <h2><span class="num">9</span>Bulk review</h2>
+  <p class="lead">Bulk review approves many obvious duplicates at once instead of clicking through every group. Open it with <span class="ui">Bulk review derivatives…</span> on the Duplicates page.</p>
+  <figure><img src="img/06-bulk-review.png" alt=""><figcaption>Bulk review: settings at the top, the preview list, then the two-step confirmation.</figcaption></figure>
+  <ol>
+    <li>Set the <b>minimum confidence</b> (default 0.90). Lower values include more groups.</li>
+    <li>Choose which <b>classes</b> to include (exact, equivalent-quality, compressed, web-optimized, resized, upscaled).</li>
+    <li>Click <span class="ui">Preview</span>. Each row shows the master that is kept and the copies that will be left out of the archive.</li>
+    <li>Tick <i>I reviewed this preview</i>, type the number of copies shown, then click <span class="ui">Exclude … from archive</span>.</li>
+  </ol>
+  <div class="box safe"><b>What bulk review does and doesn't do</b>It only marks copies as "not copied into the archive". Source files stay exactly where they are. Archival masters, meaningful variants, uncertain matches and uncertain groups are never included. Each batch can be undone under <i>Previous bulk reviews</i>, and groups you changed by hand afterwards are left alone.</div>
+  <p>The badges above the list explain what was skipped, for example "3 below confidence" or "2 uncertain groups need manual review".</p>
+</section>
+
+<!-- 10 -->
+<section class="chapter" id="s10">
+  <h2><span class="num">10</span>Categories</h2>
+  <p class="lead">Categories are AI tags such as People, Nature, Documents or Screenshots. An image can belong to several. Tagging is done by a local AI model (SigLIP 2) on your graphics card.</p>
+  <figure><img src="img/07-categories.png" alt=""><figcaption>Categories: one row per category with its image count, sensitivity slider, on/off switch and prompts.</figcaption></figure>
+  <ul>
+    <li><span class="ui">Run AI analysis</span> (top right) tags every new image. Run it after each scan that adds images.</li>
+    <li><b>Images:</b> the count; click it (or <span class="ui">Open</span>) to see those images in the Library.</li>
+    <li><b>Threshold slider:</b> lower = more images tagged (less strict); higher = fewer, more certain matches. Changes apply right away, without re-running the AI.</li>
+    <li><b>On:</b> untick to hide a category you don't need.</li>
+    <li><b>Prompts:</b> the text descriptions the AI compares images with. Edit them to tune a category.</li>
+  </ul>
+  <h3>Making your own category</h3>
+  <ol>
+    <li>Under <span class="ui">Create custom category</span>, type a name, for example <i>Mountains</i>.</li>
+    <li>Add a few prompts, one per line, for example <i>a photo of a mountain landscape</i> and <i>snow-capped peaks</i>.</li>
+    <li>Click <span class="ui">Create</span>, then <span class="ui">Run AI analysis</span>. Adjust the threshold by looking at the results.</li>
+  </ol>
+  <p>Tags can also be added or removed by hand from the Library selection bar. Your manual choices are never overwritten by later AI runs.</p>
+</section>
+
+<!-- 11 -->
+<section class="chapter" id="s11">
+  <h2><span class="num">11</span>People</h2>
+  <p class="lead">People groups faces that look like the same person, so you can name them and find all their photos.</p>
+  <figure><img src="img/08-people.png" alt=""><figcaption>People before face grouping has run (the demo library has no faces).</figcaption></figure>
+  <h3>Turning it on</h3>
+  <ol>
+    <li>Open <span class="ui">Settings &amp; Activity</span>. In the <i>prefs (JSON)</i> box, change <code>"face_grouping_enabled":false</code> to <code>true</code>, and click <span class="ui">Save</span>.</li>
+    <li>Open <span class="ui">Categories</span> and click <span class="ui">Run AI analysis</span>.</li>
+  </ol>
+  <h3>Using it</h3>
+  <ul>
+    <li>Each card is one person. Type a name and click <span class="ui">Save</span>.</li>
+    <li><span class="ui">Faces</span> shows every face in the group. Use the dropdown under a face to move it to the right person.</li>
+    <li><span class="ui">Images</span> opens all photos of that person in the Library.</li>
+  </ul>
+  <p>Names you give are used by the "By person" consolidation layout and by the "Person + description" filename template. The app never guesses a name.</p>
+  <div class="box warn"><b>Limitation</b>Faces are detected on small thumbnails, so small faces in group photos can be missed.</div>
+</section>
+
+<!-- 12 -->
+<section class="chapter" id="s12">
+  <h2><span class="num">12</span>Exclusions</h2>
+  <p class="lead">Exclusions decide what counts as <i>your</i> image. Built-in rules skip Windows, program, browser-cache and game folders, icons and similar files. This page lets you check and adjust them. It has five tabs.</p>
+  <figure><img src="img/09-exclusions-uncertain.png" alt=""><figcaption>The Uncertain origin tab: images the rules could not classify confidently.</figcaption></figure>
+  <table>
+    <tr><th style="width:22%">Tab</th><th>Use it to…</th></tr>
+    <tr><td>Uncertain origin</td><td>Go through images that might be yours or might be app/system files. Select them, then <span class="ui">Include (mine)</span> or <span class="ui">Exclude</span>.</td></tr>
+    <tr><td>Rules</td><td>See every rule, switch rules on or off, add your own rule, and <b>test a path</b> to see whether, and why, it would be excluded.</td></tr>
+    <tr><td>Folder overrides</td><td>Always include or always exclude a folder, whatever the rules say. Overrides beat rules; the most specific folder wins.</td></tr>
+    <tr><td>Excluded folders</td><td>Folders the scanner skipped, with the rule and reason.</td></tr>
+    <tr><td>Excluded files</td><td>Individual excluded files, with thumbnails.</td></tr>
+  </table>
+  <figure><img src="img/10-exclusions-rules.png" alt=""><figcaption>The Rules tab: test a path, add a custom rule, and the list of built-in rules.</figcaption></figure>
+  <h3>Custom rules</h3>
+  <p>A rule has a <b>kind</b> (what it matches) and an <b>action</b> (what happens):</p>
+  <div class="two">
+    <table>
+      <tr><th>Kind</th><th>Matches</th></tr>
+      <tr><td>dir_name</td><td>a folder name, e.g. <code>Thumbnails</code></td></tr>
+      <tr><td>path_glob</td><td>a wildcard path, e.g. <code>*\Temp\*</code></td></tr>
+      <tr><td>path_regex</td><td>a regular expression on the path</td></tr>
+      <tr><td>name_regex</td><td>a regular expression on the filename</td></tr>
+      <tr><td>ext</td><td>a file extension</td></tr>
+      <tr><td>min_dimension</td><td>images smaller than N pixels</td></tr>
+    </table>
+    <table>
+      <tr><th>Action</th><th>Effect</th></tr>
+      <tr><td>prune</td><td>skip the whole folder</td></tr>
+      <tr><td>exclude</td><td>leave the file out</td></tr>
+      <tr><td>uncertain</td><td>send it to Uncertain origin</td></tr>
+      <tr><td>include</td><td>always keep it</td></tr>
+      <tr><td>boost / penalize</td><td>nudge the origin score by the weight</td></tr>
+    </table>
+  </div>
+  <p>Rule and override changes apply on the next scan (Sources → Rescan).</p>
+</section>
+
+<!-- 13 -->
+<section class="chapter" id="s13">
+  <h2><span class="num">13</span>Consolidation</h2>
+  <p class="lead">Consolidation copies one clean set of your images into a new folder. It always works in two stages: first a <b>plan</b> you can inspect, then the <b>copy</b> you explicitly confirm.</p>
+  <figure><img src="img/11-consolidation-form.png" alt=""><figcaption>Step 1: destination, layout, options and Intelligent file naming.</figcaption></figure>
+  <h3>Step 1: create a plan</h3>
+  <table>
+    <tr><th style="width:30%">Setting</th><th>What to choose</th></tr>
+    <tr><td>Destination folder</td><td>A new or empty folder, ideally on another drive. It may not be inside a source folder (the app refuses that).</td></tr>
+    <tr><td>Layout</td><td><b>By date</b> (year/month), <b>By category</b>, <b>By person</b>, <b>Original structure</b>, or <b>Custom template</b> using <code>{year} {month:02} {day:02} {category} {person} {name} {ext}</code>, for example <code>{year}/{category}/{name}</code>.</td></tr>
+    <tr><td>Keep all members of uncertain duplicate groups</td><td>Leave on: uncertain groups export every version.</td></tr>
+    <tr><td>Dry run</td><td>Plan only. You can still convert the plan into a real copy later.</td></tr>
+    <tr><td>Show filter</td><td>Export only part of the library, using the same filters as the Library page.</td></tr>
+    <tr><td>Intelligent file naming</td><td>Optional descriptive filenames for the copies. See section 14.</td></tr>
+  </table>
+  <p>Click <span class="ui">Create plan</span>. Creating a plan copies nothing.</p>
+  <h3>Step 2: check the plan</h3>
+  <figure><img src="img/13-plan.png" alt=""><figcaption>The plan summary: files, total size and free space, conflicts, progress and errors.</figcaption></figure>
+  <ul>
+    <li><b>Files planned / Total size:</b> make sure the destination has enough free space; a red notice appears if it doesn't.</li>
+    <li><b>Conflicts:</b> names that would clash get a suffix (<code>-1</code>, <code>-2</code>). Existing files are never overwritten.</li>
+    <li><b>Destination tree preview:</b> the top-level folders that will be created.</li>
+    <li><b>Items:</b> every planned file, from source to destination, with its status.</li>
+  </ul>
+  <h3>Step 3: copy</h3>
+  <figure class="narrow"><img src="img/14-confirm.png" alt=""><figcaption>The confirmation shows the destination and the first full destination paths.</figcaption></figure>
+  <ol>
+    <li>Click <span class="ui">Execute copy…</span>.</li>
+    <li>Check the destination and sample paths, tick <i>I reviewed the plan and the destination folder</i>, and type <code>COPY</code>.</li>
+    <li>Confirm. Progress shows in the plan panel and the top bar. You can pause, and an interrupted copy resumes safely.</li>
+  </ol>
+  <p>Each file is copied to a temporary name, re-read and checked against the original's BLAKE3 checksum, then given its final name. A manifest (a log of every copy) is saved in <code>data\manifests</code>; its path is shown on the plan.</p>
+  <h3>Duplicate quarantine plan</h3>
+  <p>The panel at the bottom right writes a <b>dry-run list</b> of the redundant copies that <i>could</i> be cleaned up later. Nothing is moved, renamed or deleted; it is a report only.</p>
+</section>
+
+<!-- 14 -->
+<section class="chapter" id="s14">
+  <h2><span class="num">14</span>Intelligent file naming</h2>
+  <p class="lead">Instead of keeping names like <code>IMG_4821.jpg</code>, the copies can get descriptive names such as <code>2023-07-14-dog-playing-on-beach.jpg</code>. Only the copies are renamed; your originals keep their names.</p>
+  <figure><img src="img/12-naming-panel.png" alt=""><figcaption>The naming panel on a plan: options, buttons, run metrics, and original vs proposed names side by side.</figcaption></figure>
+  <h3>Options</h3>
+  <table>
+    <tr><th style="width:26%">Option</th><th>Choices</th></tr>
+    <tr><td>Naming mode</td><td><b>Fast:</b> uses categories, capture date and concepts the AI already detected. Takes seconds. <b>Detailed:</b> a local captioning model (Florence-2) describes each image, and reads visible text in documents and screenshots. About 16 images per second on your GPU.</td></tr>
+    <tr><td>Filename template</td><td>Original filename · AI description · Capture date + description · Category + description · Date + category + description · Person + description · Custom.</td></tr>
+    <tr><td>Custom template</td><td>Fields: <code>{date} {year} {month} {category} {description} {person} {original_name} {sequence} {short_hash} {text}</code>. Empty fields are dropped. Folders come from the layout, not the template.</td></tr>
+    <tr><td>Separator / Capitalization</td><td>Hyphen, underscore or space; lowercase, Title Case, Sentence case or as generated.</td></tr>
+    <tr><td>Max length / Description words</td><td>Long names are shortened by dropping description words first. Paths always stay within the Windows limit.</td></tr>
+    <tr><td>Sequence numbers</td><td>Only when names collide, or always appended.</td></tr>
+    <tr><td>Collision suffix</td><td>Number (<code>-1</code>, <code>-2</code>) or a short content hash.</td></tr>
+    <tr><td>Preserve the original filename</td><td>Adds the original name to the new one, e.g. <code>woman-in-red-dress-IMG_4821.jpg</code>.</td></tr>
+  </table>
+  <h3>How to use it</h3>
+  <ol>
+    <li>Tick <span class="ui">Enable AI filename generation</span> before creating the plan. Names are generated automatically once the plan exists.</li>
+    <li>Or, on an existing plan, change the options and click <span class="ui">Generate filename previews</span>.</li>
+    <li>Check the table: <i>Original filename</i> next to <i>Proposed filename</i>, with the folder, the source of the name and the AI description.</li>
+    <li>Fix any name with the pencil button, then <kbd>Enter</kbd>. <span class="ui">Original</span> keeps the original name for that file; <span class="ui">Auto</span> returns to the AI name.</li>
+    <li>Then execute the copy as usual.</li>
+  </ol>
+  <table>
+    <tr><th style="width:30%">Button</th><th>Effect</th></tr>
+    <tr><td>Apply options</td><td>Re-renders names with new settings from saved descriptions; no AI needed.</td></tr>
+    <tr><td>Regenerate all / selected</td><td>Describes the images again, ignoring saved descriptions. Your manual names are kept.</td></tr>
+    <tr><td>Restore original filenames</td><td>Turns AI naming off for this plan and discards manual edits.</td></tr>
+  </table>
+  <h3>Badges in the table</h3>
+  <p><b>AI</b> = generated name · <b>manual</b> = your edit · <b>fallback</b> = the AI could not describe it, so the fast description or original name is used · <b>not generated</b> = still waiting · <b>collision</b> = a suffix was added because another file wanted the same name.</p>
+  <div class="box"><b>Accuracy safeguards</b>Dates come only from camera capture data. Person names come only from people you named. Names of people, brands or places, and numbers, are removed from AI captions unless the image's own text shows them. The original extension is always kept, and names lock once copying starts.</div>
+  <div class="box warn"><b>Tip</b>If your current filenames are already descriptive (for example product names from a shop), AI names may say less. Use "Preserve the original filename", or leave naming off.</div>
+</section>
+
+<!-- 15 -->
+<section class="chapter" id="s15">
+  <h2><span class="num">15</span>Settings &amp; Activity</h2>
+  <figure class="small"><img src="img/15-settings.png" alt=""><figcaption>Settings &amp; Activity: theme, preferences, hardware, the activity log and job errors.</figcaption></figure>
+  <table>
+    <tr><th style="width:28%">Panel</th><th>Contents</th></tr>
+    <tr><td>Appearance</td><td>Dark or light theme.</td></tr>
+    <tr><td>Resource limits and preferences</td><td>Advanced settings, shown as two JSON boxes: <i>limits</i> and <i>prefs</i>. Edit a value carefully, keeping the quotes and commas, then click <span class="ui">Save</span>.</td></tr>
+    <tr><td>Hardware and runtime</td><td>CPU, memory, GPU and CUDA status, video memory, loaded AI models, data folder, database and version.</td></tr>
+    <tr><td>Activity log</td><td>What the app did and when (scans, AI runs, naming, copies), filterable by level.</td></tr>
+    <tr><td>Job errors</td><td>Files a job could not process, with the reason.</td></tr>
+    <tr><td>Danger zone</td><td><span class="ui">Reset all data…</span>: start from scratch (below).</td></tr>
+  </table>
+  <h3>Reset all data (start from scratch)</h3>
+  <p>The <b>Danger zone</b> panel at the bottom of the page clears everything the app has learned, so you can begin again with an empty library.</p>
+  <table>
+    <tr><th style="width:50%">Deleted</th><th>Not touched</th></tr>
+    <tr><td>Sources, scan results, duplicate groups and your reviews, AI categories and tags, face groups and names, exclusion overrides and custom rules, consolidation plans, job history, the activity log, and all thumbnails.</td>
+        <td>Your photos and every file in your source folders, archives you already copied, and the downloaded AI models.</td></tr>
+  </table>
+  <ol>
+    <li>Make sure no job is running (the top bar says <i>No active job</i>).</li>
+    <li>Click <span class="ui">Reset all data…</span>. The dialog lists exactly what will be deleted and what is kept.</li>
+    <li>Choose the options. All are on by default:
+      <ul>
+        <li><b>Back up the database first:</b> saves a copy in <code>dataackups</code>, so the old index can be restored if needed.</li>
+        <li><b>Keep my settings:</b> untick to return every setting to its default.</li>
+        <li><b>Keep export manifests:</b> the logs of copies you already made.</li>
+        <li><b>Keep excluding past export folders from scans:</b> stops a future scan from indexing your consolidated copies as new images.</li>
+      </ul></li>
+    <li>Type <code>RESET</code> and click <span class="ui">Reset everything</span>. The app opens the Sources page, ready for you to add folders again.</li>
+  </ol>
+  <h3>Useful settings</h3>
+  <table>
+    <tr><th style="width:36%">Setting</th><th>Effect</th></tr>
+    <tr><td><code>limits.allow_gpu</code></td><td><code>false</code> forces CPU only (slower).</td></tr>
+    <tr><td><code>limits.gpu_memory_budget_gb</code></td><td>Video memory the AI may use (default 5 GB of 8).</td></tr>
+    <tr><td><code>limits.ai_batch_size</code></td><td>Starting batch size; the app adapts it automatically.</td></tr>
+    <tr><td><code>prefs.face_grouping_enabled</code></td><td>Turns on face grouping for the People page.</td></tr>
+    <tr><td><code>prefs.dedup_profile</code></td><td>conservative / balanced / aggressive (also on the Duplicates page).</td></tr>
+    <tr><td><code>prefs.bulk_review_min_confidence</code></td><td>Default confidence for bulk review (0.9).</td></tr>
+    <tr><td><code>prefs.thumbnail_size</code></td><td>Thumbnail size in pixels (384).</td></tr>
+  </table>
+</section>
+
+<!-- 16 -->
+<section class="chapter" id="s16">
+  <h2><span class="num">16</span>Safety: what the app never does</h2>
+  <div class="box safe"><b>Guarantees</b>
+    <ul style="margin:0">
+      <li>Never deletes, moves, renames or edits a file in your source folders.</li>
+      <li>Never overwrites a file at the destination; clashes get a new name.</li>
+      <li>Never copies into a source folder, or into its own data folder.</li>
+      <li>Never uploads images: all AI runs locally, and the app only accepts connections from your own computer.</li>
+      <li>Never leaves out a visually different image unless you reviewed its group.</li>
+    </ul>
+  </div>
+  <h3>What "Remove", "Exclude" and "Excluded from archive" mean</h3>
+  <table>
+    <tr><th style="width:30%">Action</th><th>Effect on your files</th></tr>
+    <tr><td>Remove a source</td><td>None. The app forgets the folder.</td></tr>
+    <tr><td>Exclude an image or folder</td><td>None. It is hidden from the library and not exported.</td></tr>
+    <tr><td>Excluded from archive (Duplicates / bulk review)</td><td>None. That copy is simply not copied into the new archive.</td></tr>
+    <tr><td>Quarantine plan</td><td>None. It writes a report only.</td></tr>
+    <tr><td>Execute copy</td><td>Creates new files in the destination only.</td></tr>
+  </table>
+  <p><b>Website and project folders</b> (folders with <code>package.json</code>, <code>.git</code>, <code>wp-config.php</code>, <code>wwwroot</code> and similar) are marked <i>protected</i>. They are never listed in any clean-up plan.</p>
+</section>
+
+<!-- 17 -->
+<section class="chapter" id="s17">
+  <h2><span class="num">17</span>Troubleshooting &amp; FAQ</h2>
+  <table>
+    <tr><th style="width:38%">Problem</th><th>What to do</th></tr>
+    <tr><td>"Backend offline" or "Backend unreachable"</td><td>The app isn't running. Start it with <code>start.bat</code> and reload the page.</td></tr>
+    <tr><td>A source shows <i>offline</i></td><td>The drive is disconnected or its letter changed. Reconnect it; its images remain in the index meanwhile.</td></tr>
+    <tr><td>Search returns nothing or an error</td><td>Run <span class="ui">Categories → Run AI analysis</span> first.</td></tr>
+    <tr><td>People page is empty</td><td>Enable <code>face_grouping_enabled</code> in Settings, then run the AI analysis.</td></tr>
+    <tr><td>Images I want are missing from the Library</td><td>Check <span class="ui">Exclusions</span>: test the path on the Rules tab, and look in Uncertain origin. Add an "Always include" folder override, then rescan.</td></tr>
+    <tr><td>Too many uncertain duplicate groups</td><td>Try the <i>Balanced</i> or <i>Aggressive</i> profile, then <span class="ui">Re-analyze duplicates</span>. Your reviewed groups are kept.</td></tr>
+    <tr><td>The export contains duplicates</td><td>Visual duplicates are only left out after you review their groups. Review them (or bulk review), then create a new plan.</td></tr>
+    <tr><td>Corrupt or unsupported files in Job errors</td><td>Those files could not be decoded. They are listed, never changed, and simply not analysed.</td></tr>
+    <tr><td>A copy was interrupted</td><td>Open the plan again and execute it. The copy resumes, and files already verified are not copied twice.</td></tr>
+    <tr><td>I want to start over completely</td><td><span class="ui">Settings &amp; Activity → Danger zone → Reset all data…</span>. Your photos are not touched (section 15).</td></tr>
+    <tr><td>The computer is sluggish during AI work</td><td>Pause the job from the top bar, or lower <code>gpu_memory_budget_gb</code> / <code>ai_batch_size</code> in Settings.</td></tr>
+  </table>
+  <h3>Frequently asked</h3>
+  <h4>Will consolidation free up disk space?</h4>
+  <p>Not by itself: it creates a clean copy. Once you have checked the new archive, you decide what to do with the old folders yourself. The quarantine plan can help by listing redundant copies.</p>
+  <h4>Can I run consolidation twice?</h4>
+  <p>Yes. Each plan is separate, and earlier plans are listed under <i>Previous plans</i>. Choose a new, empty destination each time, or use the same one: existing files are never overwritten.</p>
+  <h4>Does re-scanning lose my decisions?</h4>
+  <p>No. Duplicate reviews, category edits, names and exclusions are kept.</p>
+</section>
+
+<!-- 18 -->
+<section class="chapter" id="s18">
+  <h2><span class="num">18</span>Glossary</h2>
+  <table>
+    <tr><th style="width:28%">Term</th><th>Meaning</th></tr>
+    <tr><td>Source</td><td>A folder you added for the app to read.</td></tr>
+    <tr><td>Scan</td><td>Reading the sources to find and fingerprint images.</td></tr>
+    <tr><td>Incremental / full scan</td><td>Only new or changed files / every file.</td></tr>
+    <tr><td>Unique image</td><td>One distinct image, however many identical copies exist.</td></tr>
+    <tr><td>Exact duplicate</td><td>A byte-for-byte identical file.</td></tr>
+    <tr><td>Visual duplicate</td><td>A different file showing the same picture (re-saved, resized, converted).</td></tr>
+    <tr><td>Archival master</td><td>The best original in a duplicate group.</td></tr>
+    <tr><td>Derivative</td><td>A lower-quality copy made from the master.</td></tr>
+    <tr><td>Meaningful variant</td><td>A genuinely different version (edit, crop, burst shot), always kept.</td></tr>
+    <tr><td>Reviewed group</td><td>A group you decided on; only these affect what is left out of the export.</td></tr>
+    <tr><td>Detection profile</td><td>How strict duplicate detection is: conservative, balanced or aggressive.</td></tr>
+    <tr><td>Origin</td><td>Whether an image looks like yours (user) or like an app/system file.</td></tr>
+    <tr><td>Exclusion rule / override</td><td>Automatic rule / your own always-include or always-exclude choice.</td></tr>
+    <tr><td>Protected asset</td><td>A file inside a website or software project; never listed in clean-up plans.</td></tr>
+    <tr><td>Plan / dry run</td><td>A preview of a copy. Nothing is copied until you execute it.</td></tr>
+    <tr><td>Manifest</td><td>The log of every copied file, with source, destination, names and checksum.</td></tr>
+    <tr><td>Checksum (BLAKE3)</td><td>A fingerprint of a file's bytes, used to prove a copy is identical.</td></tr>
+    <tr><td>Job</td><td>A background task (scan, dedup, AI, naming, export).</td></tr>
+  </table>
+</section>
+
+</body>
+</html>

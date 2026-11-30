@@ -8,3 +8,4 @@ __pycache__/
 fixtures_out/
 *.log
 .pytest_tmp/
+data_backup_*/

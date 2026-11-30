@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import hmac
+import json
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from shutil import disk_usage
@@ -81,7 +82,10 @@ def _details(conn, row, preview=True):
                 top = "(other folders)"
             tree[top]["count"] += 1
             tree[top]["bytes"] += size
-    return dict(row) | {"dest_free_bytes": free,
+    keys = row.keys()
+    naming = json.loads(row["naming_json"]) if "naming_json" in keys and row["naming_json"] else None
+    stats = json.loads(row["naming_stats_json"]) if "naming_stats_json" in keys and row["naming_stats_json"] else None
+    return dict(row) | {"dest_free_bytes": free, "naming": naming, "naming_stats": stats,
                         "tree_preview": [{"path": path, **values} for path, values in sorted(tree.items())]}
 
 

@@ -44,6 +44,9 @@ def _new_name(path, occupied):
 
 def plan_export(conn, req, settings) -> int:
     validate_template(req)
+    if req.naming is not None and req.naming.enabled:
+        from ..naming.service import check_options
+        check_options(req.naming)          # reject a bad filename template before planning anything
     if conn.execute("PRAGMA temp_store").fetchone()[0] != 1:
         conn.execute("PRAGMA temp_store=FILE")
     with transaction(conn):
@@ -68,7 +71,12 @@ def plan_export(conn, req, settings) -> int:
                 conn.execute("INSERT INTO ws_b_export_names VALUES (?)", (_case_key(dest),))
         conn.execute("UPDATE exports SET filter_json=json_set(filter_json,'$.tracks_omissions',1) WHERE id=?",
                      (export_id,))
+        if req.naming is not None:
+            conn.execute("UPDATE exports SET naming_json=? WHERE id=?", (req.naming.model_dump_json(), export_id))
         _refresh_plan_totals(conn, export_id)
+    if req.naming is not None and req.naming.enabled:
+        from ..naming.service import apply_names
+        apply_names(conn, export_id)   # uses cached descriptions; the naming job fills the rest
     return export_id
 
 
@@ -85,9 +93,11 @@ def _plan_item(conn, req, export_id, root, row, occupied, *, omitted=False, chan
     if changed:
         note = f"{_CHANGED} | {note}" if note else _CHANGED
     conn.execute("""
-        INSERT INTO export_items(export_id,content_id,file_id,src_path,dest_path,blake3,size,status,note)
-        VALUES(?,?,?,?,?,?,?,?,?)
-    """, (export_id, key, row["id"], row["path"], str(dest), row["blake3"], row["byte_size"], "omitted" if omitted else "planned", note))
+        INSERT INTO export_items(export_id,content_id,file_id,src_path,dest_path,blake3,size,status,note,
+                                 base_name,desired_name,name_source)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,'original')
+    """, (export_id, key, row["id"], row["path"], str(dest), row["blake3"], row["byte_size"],
+          "omitted" if omitted else "planned", note, desired.name, desired.name))
     if collision:
         conn.execute("UPDATE exports SET conflicts=conflicts+1 WHERE id=?", (export_id,))
     return dest
@@ -405,9 +415,14 @@ def _copy_item(conn, ctx, settings, root, sources, item, journal):
     dest = Path(item["dest_path"])
     note = item["note"]
     changed = (note or "").startswith(_CHANGED)
+    renamed = item["name_source"] in ("generated", "fallback", "manual")
     event = {"item_id": item["id"], "src_path": str(src_path), "blake3": item["blake3"],
              "size": item["size"], "capture_time": item["capture_time"],
-             "categories": categories(conn, item["content_id"]), "note": note}
+             "categories": categories(conn, item["content_id"]), "note": note,
+             # Naming audit: the source keeps its name; only the destination copy is named.
+             "original_name": src_path.name, "planned_name": item["base_name"],
+             "generated_name": item["desired_name"] if renamed else None,
+             "name_source": item["name_source"] or "original"}
     chunk = max(64 * 1024, min(8 * 1024 * 1024, settings.prefs.hash_chunk_bytes))
     try:
         if not item["source_root"] or item["current_content"] != item["content_id"] or item["current_path"] != str(src_path):
@@ -474,6 +489,11 @@ def executable_export(conn, export_id):
         job = conn.execute("SELECT state FROM jobs WHERE id=?", (export["job_id"],)).fetchone()
         if job and job["state"] in _ACTIVE_JOBS:
             raise ValueError("Export already has a job. Resume the existing job if interrupted.")
+    naming = json.loads(export["naming_stats_json"] or "{}").get("job_id")
+    if naming:
+        job = conn.execute("SELECT state FROM jobs WHERE id=?", (naming,)).fetchone()
+        if job and job["state"] in _ACTIVE_JOBS:
+            raise ValueError("Filename generation is still running for this plan")
     return export
 
 
@@ -524,7 +544,8 @@ def execute_export(conn, export_id, ctx, settings) -> dict:
             """, (export_id,)).fetchone()
             ctx.progress(done=done, total=total, stage="copy")
             _journal(journal, {"event": "run", "export_id": export_id, "dest_root": str(root),
-                               "job_id": ctx.job_id or None, "at": utcnow()})
+                               "job_id": ctx.job_id or None, "at": utcnow(),
+                               "naming": json.loads(export["naming_json"]) if export["naming_json"] else None})
             last = 0
             while True:
                 rows = conn.execute("""
