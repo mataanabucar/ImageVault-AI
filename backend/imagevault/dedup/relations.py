@@ -60,6 +60,13 @@ def local_pixel_verifier(conn, settings, report_error, check):
         # Suppress codec ringing and resampler phase differences. An
         # upscaled file has less native detail than its dimensions imply.
         sigma = max(0.8, max(h, w) / 256) if upscaled else 0.8
+        # Different native sizes: the larger image was resampled twice (thumbnail + align), so
+        # resampler phase/ringing differences grow with the scale ratio. Scale the anti-alias blur
+        # with it (capped). Same-size pairs (where retouches/burst frames are judged) are unchanged;
+        # localized edits differ by an order of magnitude more than resampling noise.
+        ratio = max(first.shape[0] * first.shape[1], second.shape[0] * second.shape[1]) / max(1, h * w)
+        if not upscaled and ratio > 1.05:
+            sigma = min(2.0, 0.8 * ratio ** 0.5)
         aa, bb = (cv2.GaussianBlur(image, (0, 0), sigma) for image in (aa, bb))
         delta = cv2.absdiff(aa, bb)
         # Overlap tiles so a change at a tile boundary receives equal scrutiny.

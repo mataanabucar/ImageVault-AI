@@ -40,6 +40,11 @@ class ProcessingPrefs:
     dedup_pdq_radius: int = 70
     classification_model: str = "google/siglip2-base-patch16-224"
     face_grouping_enabled: bool = False
+    # Bulk review of redundant derivatives (archive exclusion only; never source removal)
+    bulk_review_min_confidence: float = 0.9
+    bulk_review_classes: str = ("compressed_derivative,web_optimized_derivative,resized_derivative,"
+                                "upscaled_derivative,exact_duplicate")
+    bulk_review_include_protected: bool = True   # archive exclusion is harmless; protected assets are never removal-planned
 
 
 @dataclass

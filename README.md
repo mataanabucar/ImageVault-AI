@@ -21,6 +21,10 @@ Then open **http://127.0.0.1:8765**. The backend serves the built UI.
    - Use **Exclude subfolder…** for nested folders you don't want indexed.
 2. **Scan** (incremental by default; unchanged files are skipped) → exact and visual duplicate detection runs automatically.
 3. **Duplicates**: compare side by side and **Accept** or choose keepers. Confirmed and uncertain groups are shown separately.
+   - Each version is classified (archival master, compressed / web-optimized / resized / upscaled derivative, exact duplicate, meaningful variant, uncertain match).
+   - **Bulk review derivatives…** excludes high-confidence redundant copies from the *archive* after a preview and an explicit confirmation, and can be undone.
+   - Source files are never removed. Website/project assets are marked *protected* and never appear in removal plans.
+   - **Re-analyze duplicates** recomputes groups and keeps your decisions.
 4. **Settings → run AI** (or `POST /api/ai/run`) for categories, people counts, semantic search and optional faces.
 5. **Consolidation**: dry-run plan → review → type COPY → verified copies plus a JSONL manifest in `data\manifests`.
    - Byte-identical copies are exported once.

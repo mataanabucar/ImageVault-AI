@@ -92,7 +92,17 @@ export interface DupMember {
   format: string | null; width: number | null; height: number | null; size: number; quality_score: number | null;
   sharpness: number | null; jpeg_quality_est: number | null; upscale_score: number | null; watermark_score: number | null;
   capture_time: string | null; camera_model: string | null; has_exif: boolean; files: FileRecord[]; thumb_url: string; preview_url: string;
+  classification?: DerivativeClass | null; classification_confidence?: number | null; classification_reasons?: string[];
+  redundant?: boolean; protected?: boolean; protected_reason?: string | null;
 }
+export type DerivativeClass = "archival_master" | "compressed_derivative" | "web_optimized_derivative" | "resized_derivative"
+  | "upscaled_derivative" | "exact_duplicate" | "meaningful_variant" | "uncertain_match";
+export interface BulkReviewRequest { min_confidence?: number; classes?: string[]; include_protected?: boolean }
+export interface BulkReviewItem { content_id: number; classification: DerivativeClass; confidence: number; size: number; width: number | null; height: number | null; format: string | null; path: string | null; protected: boolean; thumb_url: string }
+export interface BulkReviewGroup { group_id: number; master_content_id: number; master_path: string | null; master_thumb_url: string; keep_content_ids: number[]; exclude: BulkReviewItem[]; bytes: number }
+export interface BulkReviewPreview { token: string; min_confidence: number; classes: string[]; include_protected: boolean; groups: BulkReviewGroup[]; total_groups: number; total_items: number; total_bytes: number; skipped_protected: number; skipped_low_confidence: number; skipped_uncertain_groups: number }
+export interface BulkReviewResult { batch_id: string; groups_updated: number; items_excluded: number; bytes: number }
+export interface BulkReviewBatch { batch_id: string; created_at: string; groups: number; items: number; bytes: number; classes: string[]; min_confidence: number }
 export interface DupGroup {
   id: number; kind: "exact" | "visual"; status: "confirmed" | "uncertain" | "reviewed" | "dismissed"; confidence: number;
   recommended_content_id: number | null; recommendation: { reasons?: string[]; confident?: boolean; scores?: Record<string, number> };
@@ -120,7 +130,7 @@ export interface Export {
   conflicts: number; errors: number; dest_free_bytes: number | null; created_at: string; finished_at: string | null;
   tree_preview: { path: string; count: number; bytes: number }[];
 }
-export interface QuarantinePlan { generated_at: string; groups: number; files: number; bytes: number; manifest_path: string }
+export interface QuarantinePlan { generated_at: string; groups: number; files: number; bytes: number; manifest_path: string; protected_skipped?: number }
 
 export interface Category { id: number; name: string; kind: string; prompts: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number }
 export interface CategoryIn { name: string; prompts: string[]; threshold: number; color?: string | null }

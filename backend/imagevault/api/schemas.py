@@ -381,6 +381,15 @@ class DupMember(BaseModel):
     files: list[FileRecord]
     thumb_url: str
     preview_url: str
+    # archival/derivative classification (heuristic confidence, uncalibrated)
+    classification: Optional[str] = None      # archival_master|compressed_derivative|web_optimized_derivative|
+                                              # resized_derivative|upscaled_derivative|exact_duplicate|
+                                              # meaningful_variant|uncertain_match
+    classification_confidence: Optional[float] = None
+    classification_reasons: list[str] = []
+    redundant: bool = False                   # may be excluded from the archive after review
+    protected: bool = False                   # active website/project asset: never auto-excluded or removal-planned
+    protected_reason: Optional[str] = None
 
 
 class DupGroup(BaseModel):
@@ -406,6 +415,63 @@ class DupGroupPage(BaseModel):
 class DupDecision(BaseModel):
     action: Literal["accept", "override", "dismiss", "reset"]
     keep_content_ids: Optional[list[int]] = None  # required for 'override'
+
+
+class BulkReviewRequest(BaseModel):
+    """Exclude high-confidence redundant derivatives from the consolidated ARCHIVE (export only).
+    Never removes, moves or modifies source files."""
+    min_confidence: Optional[float] = None    # default: settings prefs.bulk_review_min_confidence
+    classes: Optional[list[str]] = None       # default: settings prefs.bulk_review_classes
+    include_protected: Optional[bool] = None  # default: prefs.bulk_review_include_protected (True). Protection always blocks removal planning.
+
+
+class BulkReviewItem(BaseModel):
+    content_id: int
+    classification: str
+    confidence: float
+    size: int
+    width: Optional[int]
+    height: Optional[int]
+    format: Optional[str]
+    path: Optional[str]
+    protected: bool
+    thumb_url: str
+
+
+class BulkReviewGroup(BaseModel):
+    group_id: int
+    master_content_id: int
+    master_path: Optional[str]
+    master_thumb_url: str
+    keep_content_ids: list[int]
+    exclude: list[BulkReviewItem]
+    bytes: int
+
+
+class BulkReviewPreview(BaseModel):
+    token: str                                # must be echoed back to apply exactly this preview
+    min_confidence: float
+    classes: list[str]
+    include_protected: bool
+    groups: list[BulkReviewGroup]
+    total_groups: int
+    total_items: int
+    total_bytes: int
+    skipped_protected: int
+    skipped_low_confidence: int
+    skipped_uncertain_groups: int
+
+
+class BulkReviewApply(BulkReviewRequest):
+    token: str
+    confirm: bool = False
+
+
+class BulkReviewResult(BaseModel):
+    batch_id: str
+    groups_updated: int
+    items_excluded: int
+    bytes: int
 
 
 class DupSummary(BaseModel):
@@ -469,6 +535,7 @@ class QuarantinePlan(BaseModel):
     files: int
     bytes: int
     manifest_path: str
+    protected_skipped: int = 0               # active website/project assets never listed
 
 
 # ---------- categories / AI / people ----------

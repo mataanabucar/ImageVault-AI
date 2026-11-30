@@ -89,6 +89,10 @@ export const api = {
     get<T.DupGroupPage>("/duplicates/groups" + qs({ ...p, expand: p.expand ? 1 : undefined })),
   dupGroup: (id: number) => get<T.DupGroup>(`/duplicates/groups/${id}`),
   dupDecision: (id: number, b: T.DupDecision) => post<T.DupGroup>(`/duplicates/groups/${id}/decision`, b),
+  bulkPreview: (b: T.BulkReviewRequest) => post<T.BulkReviewPreview>("/duplicates/bulk-review/preview", b),
+  bulkApply: (b: T.BulkReviewRequest & { token: string; confirm: boolean }) => post<T.BulkReviewResult>("/duplicates/bulk-review/apply", b),
+  bulkBatches: () => get<T.BulkReviewBatch[]>("/duplicates/bulk-review/batches"),
+  bulkUndo: (batch_id: string) => post<{ batch_id: string; restored: number; skipped_changed: number }>("/duplicates/bulk-review/undo", { batch_id }),
   runDedup: () => post<T.Job>("/dedup/run"),
 
   planExport: (b: T.ExportRequest) => post<T.Export>("/exports/plan", b),

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { Check, RotateCcw, ThumbsDown, Maximize, ZoomIn } from "lucide-react";
+import { Check, RotateCcw, ThumbsDown, Maximize, ZoomIn, ShieldCheck, Layers } from "lucide-react";
 import { api, previewUrl, thumbUrl } from "../api/client";
 import type { DupDecision, DupGroup, DupMember } from "../api/types";
 import { Badge, NotReady, errMsg, fmtBytes, fmtDate, fmtDims, fmtNum, fmtScore, useToast } from "../components/common";
+import BulkReview, { CLASS_KIND, CLASS_LABEL } from "../components/BulkReview";
 
 interface View { zoom: number; px: number; py: number }
 
@@ -44,6 +45,8 @@ function Pane({ m, idx, view, setView, keep, onToggleKeep }: { m: DupMember; idx
         <span className="badge">{idx + 1}</span>
         {keep ? <span className="badge keepb">KEEP</span> : <span className="badge">not kept</span>}
         {m.recommended && <span className="badge">recommended</span>}
+        {m.classification && <span className="badge" title={(m.classification_reasons ?? []).join(" | ")}>{CLASS_LABEL[m.classification]}</span>}
+        {m.protected && <span className="badge" title={m.protected_reason ?? ""}>protected</span>}
         <button className="btn sm" onMouseDown={(e) => e.stopPropagation()} onClick={onToggleKeep}>{keep ? "Unkeep" : "Keep"}</button>
       </div>
       <img src={previewUrl(m.content_id)} alt="" draggable={false} onLoad={(e) => setNat([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
@@ -59,6 +62,12 @@ export default function Duplicates() {
   const toast = useToast();
   const [sp, setSp] = useSearchParams();
   const [kind, setKind] = useState("");
+  const [bulk, setBulk] = useState(false);
+  const rerun = useMutation({
+    mutationFn: api.runDedup,
+    onSuccess: (j) => { toast("ok", `Duplicate analysis job #${j.id} started; groups refresh when it finishes`); qc.invalidateQueries({ queryKey: ["jobs"] }); },
+    onError: (e) => toast("err", errMsg(e)),
+  });
   const [status, setStatus] = useState("");
   const summary = useQuery({ queryKey: ["dupsummary"], queryFn: api.dupSummary, retry: false, refetchInterval: 10000 });
   const list = useInfiniteQuery({
@@ -118,6 +127,7 @@ export default function Duplicates() {
   const cmpMembers = members.filter((m) => cmp.includes(m.content_id));
   return (
     <div className="dup">
+      {bulk && <BulkReview onClose={() => setBulk(false)} />}
       <div className="dup-list">
         <div style={{ padding: 8, borderBottom: "1px solid var(--line)" }} className="col">
           {summary.isError ? <NotReady error={summary.error} /> : s && (
@@ -135,6 +145,10 @@ export default function Duplicates() {
               <option value="">All status</option><option value="confirmed">Confirmed</option><option value="uncertain">Uncertain</option><option value="reviewed">Reviewed</option><option value="dismissed">Dismissed</option>
             </select>
             <span className="muted">{list.data ? `${fmtNum(list.data.pages[0].total)} groups` : ""}</span>
+          </div>
+          <div className="row" style={{ gap: 4 }}>
+            <button className="btn sm" onClick={() => setBulk(true)} title="Preview and confirm exclusion of high-confidence redundant derivatives from the archive"><Layers size={11} /> Bulk review derivatives...</button>
+            <button className="btn sm" disabled={rerun.isPending} onClick={() => rerun.mutate()} title="Recompute duplicate groups and recommendations (your reviewed/dismissed decisions are kept)"><RotateCcw size={11} /> Re-analyze duplicates</button>
           </div>
         </div>
         <div className="items">
@@ -178,7 +192,7 @@ export default function Duplicates() {
             {g.status === "uncertain" ? (
               <div className="notice warn" style={{ margin: "0 8px" }}><b>Uncertain group.</b> These images may be genuinely different variants (edits, crops, similar shots). Nothing is treated as redundant until you review it; by default all members are kept.</div>
             ) : g.status === "confirmed" ? (
-              <div className="notice" style={{ margin: "0 8px", borderLeftColor: "var(--ok)" }}><b>Confirmed {g.kind} duplicates.</b> The recommended image is the proposed keeper; no file is ever deleted.</div>
+              <div className="notice" style={{ margin: "0 8px", borderLeftColor: "var(--ok)" }}><b>Confirmed {g.kind} duplicates.</b> {g.kind === "exact" ? "Byte-identical copies: one preferred copy goes to the archive." : "Unchecked versions are excluded from the consolidated archive only after you Accept / Keep selected."} Excluding from the archive never removes or modifies source files.</div>
             ) : null}
             {g.recommendation.reasons && g.recommendation.reasons.length > 0 && (
               <div style={{ margin: "6px 8px 0" }} className="row">
@@ -203,7 +217,7 @@ export default function Duplicates() {
             </div>
             <div style={{ padding: "0 8px 12px", overflowX: "auto" }}>
               <table className="t">
-                <thead><tr><th>#</th><th>Keep</th><th>Resolution</th><th className="num">Size</th><th>Format</th><th className="num">Quality</th><th className="num">Sharp</th><th className="num">JPEG q</th><th className="num" title="Heuristic">Upscale</th><th className="num" title="Heuristic">Watermark</th><th>Relation</th><th className="num" title="Cosine similarity, not a probability">Similarity</th><th>EXIF</th><th>Captured</th><th>Files</th></tr></thead>
+                <thead><tr><th>#</th><th>Keep</th><th title="Archival/derivative classification (heuristic)">Class</th><th>Resolution</th><th className="num">Size</th><th>Format</th><th className="num">Quality</th><th className="num">Sharp</th><th className="num">JPEG q</th><th className="num" title="Heuristic">Upscale</th><th className="num" title="Heuristic">Watermark</th><th>Relation</th><th className="num" title="Cosine similarity, not a probability">Similarity</th><th>EXIF</th><th>Captured</th><th>Files</th></tr></thead>
                 <tbody>
                   {members.map((m, i) => (
                     <tr key={m.content_id}>
@@ -211,6 +225,12 @@ export default function Duplicates() {
                       <td>
                         <input type="checkbox" checked={keepers.has(m.content_id)} onChange={() => toggleKeep(m.content_id)} />{" "}
                         {m.recommended && <Badge kind="ok">rec</Badge>}{" "}{m.role !== "candidate" && <Badge>{m.role}</Badge>}
+                      </td>
+                      <td title={(m.classification_reasons ?? []).join(" | ")}>
+                        {m.classification ? <Badge kind={CLASS_KIND[m.classification]}>{CLASS_LABEL[m.classification]}</Badge> : "-"}
+                        {m.classification_confidence != null && <span className="faint"> {m.classification_confidence.toFixed(2)}</span>}
+                        {m.protected && <div><Badge kind="info" title={m.protected_reason ?? ""}><ShieldCheck size={10} /> protected</Badge></div>}
+                        {(m.classification_reasons ?? []).length > 0 && <div className="faint" style={{ maxWidth: 260, whiteSpace: "normal" }}>{(m.classification_reasons ?? []).slice(0, 2).join("; ")}</div>}
                       </td>
                       <td>{fmtDims(m.width, m.height)}</td><td className="num">{fmtBytes(m.size)}</td><td>{m.format}</td>
                       <td className="num">{fmtScore(m.quality_score, 1)}</td><td className="num">{fmtScore(m.sharpness, 1)}</td><td className="num">{m.jpeg_quality_est ?? "-"}</td>
@@ -223,7 +243,7 @@ export default function Duplicates() {
                     </tr>))}
                 </tbody>
               </table>
-              <div className="faint" style={{ marginTop: 4 }}>Similarity values are raw visual-hash/embedding similarity, not probabilities. Quality, upscale and watermark scores are heuristics.</div>
+              <div className="faint" style={{ marginTop: 4 }}>Similarity values are raw visual-hash/embedding similarity, not probabilities. Quality, upscale, watermark and classification confidences are heuristics. Protected = inside an active website/project: never planned for removal.</div>
             </div>
           </>
         )}

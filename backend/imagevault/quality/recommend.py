@@ -4,6 +4,19 @@ from __future__ import annotations
 import json
 import math
 
+from .context import BLOCKY_THRESHOLD
+
+LOSSLESS_FORMATS = frozenset({"png", "tiff", "bmp", "raw"})
+
+
+def is_lossless(row, ctx: dict | None = None) -> bool:
+    return row["format"] in LOSSLESS_FORMATS or (row["format"] == "webp" and bool((ctx or {}).get("webp_lossless")))
+
+
+def compression_history(row) -> float | None:
+    details = json.loads(row["quality_json"] or "{}").get("details", {})
+    return details.get("blockiness")
+
 
 def file_preference(alias: str = "f") -> str:
     """SQL sort for eligible copies of a byte-identical content."""
@@ -16,7 +29,9 @@ def file_preference(alias: str = "f") -> str:
     """
 
 
-def recommend(rows, *, preserve=(), upscaled=()) -> tuple[int, set[int], dict]:
+def recommend(rows, *, preserve=(), upscaled=(), context: dict | None = None) -> tuple[int, set[int], dict]:
+    """Rank group members. ``context`` maps content id -> quality.context.content_context()."""
+    context = context or {}
     preserved = set(preserve)
     enlarged = set(upscaled)
     scores = {}
@@ -34,13 +49,31 @@ def recommend(rows, *, preserve=(), upscaled=()) -> tuple[int, set[int], dict]:
         why = [f"Estimated genuine detail {detail:.2f} MP"]
         if upscale >= 0.35:
             why.append("Interpolation evidence reduced the ranking")
+        ctx = context.get(key, {})
         jpeg = row["jpeg_quality_est"]
+        history = compression_history(row)
         if jpeg is not None:
             score += (jpeg - 75) * 0.31
             why.append(f"Estimated JPEG quality {jpeg}")
-        elif row["format"] in {"raw", "png", "tiff"}:
-            score += 2.0
-            why.append(f"{row['format'].upper()} source format")
+        elif is_lossless(row, ctx):
+            if history is not None and history >= BLOCKY_THRESHOLD:
+                # Lossless container holding previously compressed pixels: no fidelity bonus.
+                why.append(f"{row['format'].upper()} file but JPEG/WebP block artifacts (converted from a compressed copy)")
+            else:
+                score += 9.0  # outranks even q100 JPEG (+7.75) at equal detail and metadata
+                why.append(f"Lossless {row['format'].upper()} with no compression artifacts")
+        elif row["format"] in {"webp", "avif"}:
+            score -= 1.5
+            why.append(f"Lossy {row['format'].upper()} (web-optimized encoding)")
+        elif row["format"] == "gif":
+            score -= 3.0
+            why.append("GIF palette encoding")
+        if ctx.get("archival"):
+            score += 1.5
+            why.append("Stored in an archival/original folder")
+        elif ctx.get("derivative"):
+            score -= 1.5
+            why.append("Stored in a web/export/derivative folder")
         camera_metadata = bool(row["capture_time"] and (row["camera_model"] or row["camera_make"]))
         score += 8 if camera_metadata else 1.5 if row["exif_json"] not in (None, "", "{}") else 0
         if camera_metadata:

@@ -11,3 +11,18 @@
 - D-9 Zero-shot categories use the relative share (softmax over each category's best-prompt SigLIP logit across all categories; default threshold 0.15). Absolute SigLIP sigmoids for generic prompts are tiny and scale-fragile. Scores are labelled uncalibrated.
 - D-10 Person counting uses torchvision fasterrcnn_mobilenet_v3_large_fpn (COCO weights; no explicit weight license, local use only). Faces use OpenCV Zoo YuNet (MIT) + SFace (Apache-2.0). Florence-2 is deferred.
 - D-11 Mutating API calls require a loopback client and an allowed Origin (configured port, Vite dev, or same loopback Host). Export execution also requires the export-session cookie.
+- D-12 Archival-master evidence:
+  - Lossless formats get +9 (outranks a q100 JPEG at equal detail and metadata), but only when the pixels show no JPEG/WebP 8×8 block history (`details.blockiness` < 1.15; never compressed ≈ 1.0, JPEG q95 ≈ 1.25).
+  - Lossy WebP/AVIF get −1.5 and GIF −3. Archival folders get +1.5; web/export folders −1.5.
+  - Camera EXIF (+8) keeps a camera JPEG ahead of a PNG converted from it.
+  - Blockiness is backfilled read-only during dedup for older contents.
+- D-13 Eight member classes (archival_master, compressed/web_optimized/resized/upscaled derivative, exact_duplicate, meaningful_variant, uncertain_match) are computed at read time from verified group data.
+  - Redundant = the five derivative/duplicate classes.
+  - Confidence = min(group confidence, pair similarity) × fidelity-gap evidence (heuristic).
+- D-14 Archive exclusion ≠ source removal. Bulk review only records "reviewed" keep-sets that copy-only export honours.
+  - Preview token + `confirm` required; undo per batch (leaves manually changed groups alone).
+  - Only confirmed groups whose master is an available archival master qualify.
+- D-15 Protected assets = files inside an active website/project (package.json, .git, wp-config.php, *.csproj… in an ancestor up to the source root, or wwwroot/htdocs/public_html/wp-content).
+  - Never listed in removal/quarantine plans.
+  - They may be excluded from the archive (default on, configurable), because that doesn't touch them.
+- D-16 Resolution-mismatch pairs scale the local-difference anti-alias blur with the resize ratio (≤ σ2.0). Same-size pairs are unchanged, so retouch/burst detection is unaffected.

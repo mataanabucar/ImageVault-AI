@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from ..db.database import transaction, utcnow
 from ..quality.recommend import file_preference, recommend
+from ..quality.context import content_context
 from .candidates import HashIndex, embedding_proposals, signatures
 from .relations import (DUPLICATE_RELATIONS, LOCAL_VERIFICATION_VERSION, Relation,
                         ThumbnailVerifier, distance, local_pixel_verifier)
@@ -37,6 +38,14 @@ def _stage_contents(conn):
         ) WITHOUT ROWID
     """)
     conn.execute("CREATE INDEX ws_b_pair_order ON ws_b_pairs(relation, confidence DESC, a_id, b_id)")
+
+
+def content_files(conn, content_id, limit=16):
+    """Eligible indexed files of a content with their source roots (for directory context)."""
+    return [dict(r) for r in conn.execute(
+        """SELECT f.id, f.path, s.path AS source_root FROM files f JOIN sources s ON s.id=f.source_id
+           WHERE f.content_id=? AND f.excluded=0 AND f.status NOT IN ('missing','error')
+           ORDER BY f.id LIMIT ?""", (content_id, limit))]
 
 
 def _content(conn, key):
@@ -159,7 +168,9 @@ def _recommend_group(conn, members, variants=()):
             pair = _pair(conn, a, b)
             if pair and pair["relation"] == Relation.UPSCALED:
                 upscaled.add(json.loads(pair["details_json"])["upscaled_id"])
-    return recommend((_content(conn, key) for key in members), preserve=variants, upscaled=upscaled)
+    rows = [_content(conn, key) for key in members]
+    context = {row["id"]: content_context(content_files(conn, row["id"]), row["format"]) for row in rows}
+    return recommend(rows, preserve=variants, upscaled=upscaled, context=context)
 
 
 def _stage_group(conn, kind, anchor, winner, confidence, status, recommendation, members, file_id=None):
@@ -314,9 +325,56 @@ def _publish(conn):
                      AND id IN (SELECT id FROM ws_b_previous)""")
 
 
+def _backfill_blockiness(conn, ctx, settings):
+    """Contents analyzed before the JPEG-history metric existed lack details.blockiness. Compute it
+    (read-only decode of the source) for lossless-format members of verified duplicate pairs, so a
+    PNG converted from a JPEG is not mistaken for a clean archival master."""
+    import os
+    import stat as _stat
+    from pathlib import Path
+
+    import numpy as np
+
+    from ..media.decode import decode_stream
+    from ..quality.score import blockiness
+    from ..safety import open_source_readonly
+    relations = tuple(DUPLICATE_RELATIONS)
+    marks = ",".join("?" * len(relations))
+    rows = conn.execute(f"""
+        SELECT DISTINCT c.id, c.quality_json FROM ws_b_contents c JOIN ws_b_pairs p ON c.id IN (p.a_id, p.b_id)
+        WHERE p.relation IN ({marks}) AND c.format IN ('png','tiff','bmp','webp')
+          AND json_extract(coalesce(c.quality_json,'{{}}'), '$.details.blockiness') IS NULL
+    """, relations).fetchall()
+    for row in rows:
+        ctx.check()
+        f = conn.execute(f"""SELECT f.path, f.size, f.mtime_ns FROM files f WHERE f.content_id=? AND {_ELIGIBLE_FILE}
+                             ORDER BY f.id LIMIT 1""", (row["id"],)).fetchone()
+        if f is None:
+            continue
+        try:
+            with open_source_readonly(f["path"]) as handle:
+                info = os.fstat(handle.fileno())
+                if not _stat.S_ISREG(info.st_mode) or (info.st_size, info.st_mtime_ns) != (f["size"], f["mtime_ns"]):
+                    continue
+                decoded = decode_stream(handle, Path(f["path"]).suffix,
+                                        max_pixels=min(settings.prefs.max_decode_pixels, 45_000_000))
+            if decoded.analysis_scale < 0.999:
+                continue
+            value = blockiness(np.asarray(decoded.image.convert("L"), np.float32))
+        except Exception as exc:  # decode problems never block dedup
+            ctx.error(f["path"], "blockiness", str(exc))
+            continue
+        quality = json.loads(row["quality_json"] or "{}")
+        quality.setdefault("details", {})["blockiness"] = value
+        payload = json.dumps(quality)
+        conn.execute("UPDATE contents SET quality_json=? WHERE id=?", (payload, row["id"]))
+        conn.execute("UPDATE ws_b_contents SET quality_json=? WHERE id=?", (payload, row["id"]))
+
+
 def run_dedup(conn, ctx, settings) -> dict:
     _stage_contents(conn)
     verify = _verify_pairs(conn, ctx, settings)
+    _backfill_blockiness(conn, ctx, settings)
     _clusters(conn, ctx)
     _make_groups(conn, ctx, verify)
     ctx.check()

@@ -11,6 +11,8 @@ from uuid import UUID, uuid4
 
 from blake3 import blake3
 
+from ..quality.context import protection
+
 from ..api.schemas import ExportRequest, ImageQuery, QuarantinePlan
 from ..db.database import transaction, utcnow
 from ..jobs.context import JobCancelled
@@ -595,12 +597,16 @@ def plan_quarantine(conn, settings) -> QuarantinePlan:
         matching_files(conn, ImageQuery())
         apply_groups(conn)
         has_current_keeper = _quarantine_checks(conn)
-        groups = files = bytes_total = 0
+        groups = files = bytes_total = protected_skipped = 0
         last_group = None
         conn.execute("DROP TABLE IF EXISTS ws_b_quarantine")
         conn.execute("CREATE TEMP TABLE ws_b_quarantine(group_id INTEGER,path TEXT,size INTEGER,content_id INTEGER)")
         for row in selection_rows(conn):
             if not (row["visual_omit"] or row["exact_omit"]):
+                continue
+            # Active website/project assets are never planned for removal (archive exclusion only).
+            if protection(row["path"], row["source_root"])[0]:
+                protected_skipped += 1
                 continue
             if not check_indexed_file(row, full_hash=True):
                 continue
@@ -637,4 +643,4 @@ def plan_quarantine(conn, settings) -> QuarantinePlan:
     finally:
         conn.rollback()
     return QuarantinePlan(generated_at=generated, groups=groups, files=files, bytes=bytes_total,
-                          manifest_path=str(manifest))
+                          manifest_path=str(manifest), protected_skipped=protected_skipped)

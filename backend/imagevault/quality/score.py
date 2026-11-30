@@ -74,6 +74,21 @@ def _watermark(gray: np.ndarray, residual: np.ndarray) -> float:
     return support
 
 
+def blockiness(gray: np.ndarray) -> float | None:
+    """Ratio of luminance steps on the 8x8 JPEG block grid to steps elsewhere.
+    ~1.0 for pixels never JPEG-compressed; clearly >1 when a (possibly lossless) file carries
+    JPEG compression history. Only meaningful at native resolution (grid intact)."""
+    h, w = gray.shape
+    if h < 32 or w < 32:
+        return None
+    dx = np.abs(np.diff(gray, axis=1))
+    dy = np.abs(np.diff(gray, axis=0))
+    bx, by = dx[:, 7::8].mean(), dy[7::8, :].mean()
+    ox = np.delete(dx, np.s_[7::8], axis=1).mean()
+    oy = np.delete(dy, np.s_[7::8], axis=0).mean()
+    return float(((bx + by) / 2) / max(1e-3, (ox + oy) / 2))
+
+
 def measure_quality(gray_u8: np.ndarray, decoded: DecodedImage) -> QualityMetrics:
     gray = gray_u8.astype(np.float32)
     laplacian = cv2.Laplacian(gray, cv2.CV_32F, ksize=1)
@@ -94,6 +109,8 @@ def measure_quality(gray_u8: np.ndarray, decoded: DecodedImage) -> QualityMetric
              + 7 * min(4, math.log1p(max(0, sharpness - noise ** 2) / 12))
              + ((jpeg - 70) * 0.25 if jpeg is not None else 0))
     score -= 30 * upscale + 14 * watermark + min(12, noise)
+    if decoded.analysis_scale >= 0.999:
+        details["blockiness"] = blockiness(gray)
     details.update({"analysis_size": list(reversed(gray.shape)), "upscale_factor": factor,
                     "raw_embedded_preview": decoded.raw_embedded_preview})
     return QualityMetrics(float(np.clip(score, 0, 100)), sharpness, noise, jpeg,

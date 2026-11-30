@@ -7,10 +7,20 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+import hashlib
+import uuid
+
+from pydantic import BaseModel
+
+from ...config import get_settings
 from ...db.database import transaction, utcnow
+from ...dedup.engine import content_files
 from ...dedup.relations import LOCAL_VERIFICATION_VERSION
+from ...quality.classify import ARCHIVAL_MASTER, REDUNDANT, classify_group
+from ...quality.context import content_context
 from ..deps import get_conn
-from ..schemas import DupDecision, DupGroup, DupGroupPage, DupSummary, Job
+from ..schemas import (BulkReviewApply, BulkReviewPreview, BulkReviewRequest, BulkReviewResult, DupDecision,
+                       DupGroup, DupGroupPage, DupSummary, Job)
 
 router = APIRouter()
 
@@ -51,6 +61,26 @@ def _file(row):
     return values
 
 
+def _members(conn, row):
+    return [dict(m) for m in conn.execute("""
+        SELECT c.*,m.role,m.relation,m.similarity FROM dup_members m
+        JOIN contents c ON c.id=m.content_id WHERE m.group_id=?
+        ORDER BY (m.content_id=?) DESC, (m.role='keep') DESC,c.id
+    """, (row["id"], row["recommended_content_id"]))]
+
+
+def _classify(conn, row, members):
+    """Per-member archival/derivative classification + protection context (read-only)."""
+    contexts = {m["id"]: content_context(content_files(conn, m["id"]), m["format"]) for m in members}
+    if row["kind"] == "exact":
+        files = conn.execute("""SELECT count(*) FROM files WHERE content_id=? AND excluded=0
+                                AND status NOT IN ('missing','error')""", (members[0]["id"],)).fetchone()[0]
+        reason = f"{files} byte-identical copies; one preferred copy goes to the archive"
+        return {members[0]["id"]: {"classification": "exact_duplicate", "confidence": 1.0, "redundant": True,
+                                   "reasons": [reason]}}, contexts
+    return classify_group(dict(row), members, contexts), contexts
+
+
 def _group(conn, row, expand=False):
     data = dict(row)
     data["status"] = row["effective_status"]
@@ -58,12 +88,11 @@ def _group(conn, row, expand=False):
     if expand:
         explicit = set(json.loads(row["user_keep_json"])) if row["user_keep_json"] else None
         data["members"] = []
-        for member in conn.execute("""
-            SELECT c.*,m.role,m.relation,m.similarity FROM dup_members m
-            JOIN contents c ON c.id=m.content_id WHERE m.group_id=?
-            ORDER BY (m.content_id=?) DESC, (m.role='keep') DESC,c.id
-        """, (row["id"], row["recommended_content_id"])):
+        members = _members(conn, row)
+        classes, contexts = _classify(conn, row, members)
+        for member in members:
             key = member["id"]
+            c, ctx = classes.get(key, {}), contexts.get(key, {})
             files = conn.execute("""
                 SELECT * FROM files WHERE content_id=? AND excluded=0 AND status NOT IN ('missing','error')
                 ORDER BY (id=?) DESC,mtime_ns,id
@@ -74,6 +103,9 @@ def _group(conn, row, expand=False):
                 "user_keep": key in explicit if explicit is not None else None,
                 "files": [_file(f) for f in files],
                 "thumb_url": f"/api/thumbs/{key}", "preview_url": f"/api/contents/{key}/preview",
+                "classification": c.get("classification"), "classification_confidence": c.get("confidence"),
+                "classification_reasons": c.get("reasons", []), "redundant": bool(c.get("redundant")),
+                "protected": bool(ctx.get("protected")), "protected_reason": ctx.get("protected_reason"),
             })
     return data
 
@@ -173,3 +205,147 @@ def submit_dedup(conn=Depends(get_conn)):
     except InvalidJobState as exc:
         raise HTTPException(409, str(exc)) from exc
     return job_from_row(conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
+
+
+# ---------------------------------------------------------------- bulk review
+# Bulk review only records archive-exclusion decisions (honoured by copy-only export).
+# It never removes, moves or modifies any source file.
+
+class BulkUndo(BaseModel):
+    batch_id: str
+
+
+def _bulk_params(req: BulkReviewRequest):
+    prefs = get_settings().prefs
+    min_conf = prefs.bulk_review_min_confidence if req.min_confidence is None else float(req.min_confidence)
+    classes = req.classes if req.classes is not None else [
+        c.strip() for c in prefs.bulk_review_classes.split(",") if c.strip()]
+    bad = sorted(set(classes) - REDUNDANT)
+    if bad or not classes:
+        raise HTTPException(422, f"Only redundant derivative classes can be bulk-excluded: "
+                                 f"{sorted(REDUNDANT)}; got {bad or classes}")
+    if not 0.5 <= min_conf <= 1.0:
+        raise HTTPException(422, "min_confidence must be between 0.5 and 1.0")
+    include_protected = (prefs.bulk_review_include_protected if req.include_protected is None
+                         else bool(req.include_protected))
+    return min_conf, sorted(set(classes)), include_protected
+
+
+def _available(conn, content_id):
+    return conn.execute("""SELECT path FROM files WHERE content_id=? AND excluded=0
+        AND status NOT IN ('missing','error') ORDER BY id LIMIT 1""", (content_id,)).fetchone()
+
+
+def _bulk_plan(conn, req: BulkReviewRequest) -> dict:
+    min_conf, classes, include_protected = _bulk_params(req)
+    groups, skipped_protected, skipped_low = [], 0, 0
+    skipped_uncertain = conn.execute(
+        f"SELECT count(*) FROM ({_SIZES}) WHERE kind='visual' AND effective_status='uncertain'").fetchone()[0]
+    rows = conn.execute(
+        f"SELECT * FROM ({_SIZES}) WHERE kind='visual' AND effective_status='confirmed' ORDER BY id").fetchall()
+    for row in rows:
+        members = _members(conn, row)
+        by_id, contexts = _classify(conn, row, members)
+        master = row["recommended_content_id"]
+        master_file = _available(conn, master)
+        # The master must be a confident archival master with an available file, so excluding
+        # derivatives can never remove the image from the archive entirely.
+        if by_id.get(master, {}).get("classification") != ARCHIVAL_MASTER or master_file is None:
+            continue
+        keep, exclude = [], []
+        for m in members:
+            c, ctx = by_id.get(m["id"], {}), contexts.get(m["id"], {})
+            if m["id"] != master and c.get("redundant") and c.get("classification") in classes:
+                if c["confidence"] < min_conf:
+                    skipped_low += 1
+                elif ctx.get("protected") and not include_protected:
+                    skipped_protected += 1
+                else:
+                    f = _available(conn, m["id"])
+                    exclude.append({"content_id": m["id"], "classification": c["classification"],
+                                    "confidence": c["confidence"], "size": m["size"], "width": m["width"],
+                                    "height": m["height"], "format": m["format"],
+                                    "path": f["path"] if f else None, "protected": bool(ctx.get("protected")),
+                                    "thumb_url": f"/api/thumbs/{m['id']}"})
+                    continue
+            keep.append(m["id"])
+        if exclude:
+            groups.append({"group_id": row["id"], "master_content_id": master, "master_path": master_file["path"],
+                           "master_thumb_url": f"/api/thumbs/{master}", "keep_content_ids": sorted(keep),
+                           "exclude": exclude, "bytes": sum(e["size"] for e in exclude)})
+    canonical = json.dumps([min_conf, classes, include_protected,
+                            [[g["group_id"], g["keep_content_ids"], sorted(e["content_id"] for e in g["exclude"])]
+                             for g in groups]], separators=(",", ":"))
+    return {"token": hashlib.sha256(canonical.encode()).hexdigest()[:32], "min_confidence": min_conf,
+            "classes": classes, "include_protected": include_protected, "groups": groups,
+            "total_groups": len(groups), "total_items": sum(len(g["exclude"]) for g in groups),
+            "total_bytes": sum(g["bytes"] for g in groups), "skipped_protected": skipped_protected,
+            "skipped_low_confidence": skipped_low, "skipped_uncertain_groups": skipped_uncertain}
+
+
+@router.post("/duplicates/bulk-review/preview", response_model=BulkReviewPreview)
+def bulk_preview(req: BulkReviewRequest = BulkReviewRequest(), conn=Depends(get_conn)):
+    return _bulk_plan(conn, req)
+
+
+@router.post("/duplicates/bulk-review/apply", response_model=BulkReviewResult)
+def bulk_apply(req: BulkReviewApply, conn=Depends(get_conn)):
+    if not req.confirm:
+        raise HTTPException(400, "Explicit confirmation required (confirm=true)")
+    plan = _bulk_plan(conn, req)
+    if plan["token"] != req.token:
+        raise HTTPException(409, "Duplicate groups changed since the preview; preview again before applying")
+    batch_id = uuid.uuid4().hex[:12]
+    stamp = utcnow()
+    record = {"created_at": stamp, "min_confidence": plan["min_confidence"], "classes": plan["classes"],
+              "items": plan["total_items"], "bytes": plan["total_bytes"], "groups": []}
+    with transaction(conn):
+        for g in plan["groups"]:
+            prev = conn.execute("SELECT status,user_keep_json,reviewed_at FROM dup_groups WHERE id=?",
+                                (g["group_id"],)).fetchone()
+            keep_json = json.dumps(g["keep_content_ids"])
+            record["groups"].append({"id": g["group_id"], "prev_status": prev["status"],
+                                     "prev_keep": prev["user_keep_json"], "prev_reviewed_at": prev["reviewed_at"],
+                                     "applied_keep": keep_json})
+            conn.execute("UPDATE dup_groups SET status='reviewed', user_keep_json=?, reviewed_at=? WHERE id=?",
+                         (keep_json, stamp, g["group_id"]))
+        conn.execute("INSERT INTO settings(key,value_json) VALUES (?,?)",
+                     (f"bulk_review_batch:{batch_id}", json.dumps(record)))
+        conn.execute("INSERT INTO activity_log(ts,level,component,message,data_json) VALUES (?,?,?,?,?)",
+                     (stamp, "info", "duplicates",
+                      f"Bulk review {batch_id}: {plan['total_items']} derivatives excluded from the archive in "
+                      f"{plan['total_groups']} groups (no source files touched)", json.dumps({"batch_id": batch_id})))
+    return {"batch_id": batch_id, "groups_updated": plan["total_groups"], "items_excluded": plan["total_items"],
+            "bytes": plan["total_bytes"]}
+
+
+@router.get("/duplicates/bulk-review/batches")
+def bulk_batches(conn=Depends(get_conn)):
+    out = []
+    for key, value in conn.execute("SELECT key,value_json FROM settings WHERE key LIKE 'bulk_review_batch:%'"):
+        rec = json.loads(value)
+        out.append({"batch_id": key.split(":", 1)[1], "created_at": rec["created_at"], "groups": len(rec["groups"]),
+                    "items": rec["items"], "bytes": rec["bytes"], "classes": rec["classes"],
+                    "min_confidence": rec["min_confidence"]})
+    return sorted(out, key=lambda r: r["created_at"], reverse=True)
+
+
+@router.post("/duplicates/bulk-review/undo")
+def bulk_undo(body: BulkUndo, conn=Depends(get_conn)):
+    key = f"bulk_review_batch:{body.batch_id}"
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+    if row is None:
+        raise HTTPException(404, "Bulk review batch not found")
+    rec, restored, skipped = json.loads(row[0]), 0, 0
+    with transaction(conn):
+        for g in rec["groups"]:
+            cur = conn.execute("SELECT status,user_keep_json FROM dup_groups WHERE id=?", (g["id"],)).fetchone()
+            # Never clobber a decision the user changed manually after the bulk review.
+            if cur is None or cur["status"] != "reviewed" or cur["user_keep_json"] != g["applied_keep"]:
+                skipped += 1
+                continue
+            conn.execute("UPDATE dup_groups SET status=?,user_keep_json=?,reviewed_at=? WHERE id=?",
+                         (g["prev_status"], g["prev_keep"], g["prev_reviewed_at"], g["id"]))
+            restored += 1
+        conn.execute("DELETE FROM settings WHERE key=?", (key,))
+    return {"batch_id": body.batch_id, "restored": restored, "skipped_changed": skipped}

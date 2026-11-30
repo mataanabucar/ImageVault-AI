@@ -75,3 +75,12 @@ Threat model for all of these: each needs a malicious local process racing the a
 Results: 155 exact duplicates and 134 visual groups (86 confirmed, 48 uncertain).
 
 VRAM is system-wide (other apps use about 1.5 GB). Pure SigLIP embedding measured about 198 img/s, so the person detector dominates AI time. Scan throughput is CPU/decode-bound (quality metrics and visual hashes on full-resolution pixels).
+
+## Archival master / derivative release
+- Backend pytest **75 passed**. New `test_derivatives.py` covers:
+  - PNG→lossy WebP (same dims, protected in a website project) and PNG→JPEG → PNG archival master; web-optimized / compressed derivatives; smaller WebP web-optimized; edit = meaningful variant.
+  - JPEG→PNG conversion trap → camera JPEG stays master (blockiness).
+  - Bulk preview, confirm and token required; apply → export omits the derivatives; quarantine never lists protected assets; undo.
+  - Blockiness backfill.
+- E2E 49/49, UI smoke 11/11, consolidation flow PASS, bulk review UI (`frontend/e2e/ui-bulk.mjs`) 8/8.
+- Replica of the reported real case (lossless PNG 1584² vs 100 KB lossy WebP in a Shopify project): PNG = archival master; WebP = web-optimized derivative 0.99 (protected); previously uncertain "comparable quality".
