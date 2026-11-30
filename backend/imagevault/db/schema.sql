@@ -1,0 +1,323 @@
+-- ImageVault AI schema v1. Owned by the lead (architecture). Changes require a
+-- DECISIONS.md entry and a new numbered migration in migrations.py.
+-- Conventions: timestamps are ISO-8601 UTC TEXT; 64-bit hashes stored as signed INTEGER;
+-- JSON stored as TEXT; booleans INTEGER 0/1.
+
+CREATE TABLE IF NOT EXISTS settings (
+  key        TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sources (
+  id            INTEGER PRIMARY KEY,
+  path          TEXT NOT NULL UNIQUE,          -- normalized absolute path (no trailing sep except drive root)
+  label         TEXT,
+  kind          TEXT NOT NULL DEFAULT 'folder',-- 'drive' | 'folder'
+  volume_serial TEXT,                          -- detect remapped / disconnected volumes
+  drive_type    TEXT NOT NULL DEFAULT 'unknown', -- 'ssd'|'hdd'|'removable'|'network'|'unknown'
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  status        TEXT NOT NULL DEFAULT 'idle',  -- 'idle'|'scanning'|'offline'|'error'
+  created_at    TEXT NOT NULL,
+  last_scan_at  TEXT,
+  file_count    INTEGER NOT NULL DEFAULT 0,
+  total_bytes   INTEGER NOT NULL DEFAULT 0
+);
+
+-- One row per unique byte content (BLAKE3). All expensive analysis keys on contents.
+CREATE TABLE IF NOT EXISTS contents (
+  id               INTEGER PRIMARY KEY,
+  blake3           TEXT NOT NULL UNIQUE,       -- hex digest of full file bytes
+  size             INTEGER NOT NULL,
+  format           TEXT,                       -- detected real format: jpeg|png|webp|gif|bmp|tiff|heif|raw|...
+  width            INTEGER,
+  height           INTEGER,
+  mode             TEXT,                       -- PIL mode after decode
+  bit_depth        INTEGER,
+  has_alpha        INTEGER,
+  frames           INTEGER,
+  decode_status    TEXT NOT NULL DEFAULT 'pending', -- 'pending'|'ok'|'corrupt'|'unsupported'|'error'
+  decode_error     TEXT,
+  -- visual signatures (computed from EXIF-orientation-normalized pixels)
+  phash            INTEGER,
+  dhash            INTEGER,
+  pdq              BLOB,                       -- 32 bytes
+  pdq_quality      INTEGER,
+  color_sig        BLOB,                       -- small normalized color signature (see media/analysis.py)
+  -- metadata (read-only extraction; originals never modified)
+  exif_json        TEXT,
+  capture_time     TEXT,                       -- EXIF DateTimeOriginal normalized ISO (local, no tz) if present
+  camera_make      TEXT,
+  camera_model     TEXT,
+  lens             TEXT,
+  gps_lat          REAL,
+  gps_lon          REAL,
+  orientation      INTEGER,
+  software         TEXT,
+  -- quality metrics (quality/score.py)
+  quality_score    REAL,                       -- 0..100 heuristic, NOT a probability
+  sharpness        REAL,
+  noise            REAL,
+  jpeg_quality_est INTEGER,
+  upscale_score    REAL,                       -- 0..1 likelihood-ish of artificial upscaling (heuristic)
+  watermark_score  REAL,                       -- 0..1 heuristic
+  quality_json     TEXT,                       -- full metric breakdown
+  thumb_path       TEXT,                       -- relative to data dir
+  analyzed_at      TEXT,
+  -- AI (phase 3)
+  ai_status        TEXT NOT NULL DEFAULT 'pending', -- 'pending'|'done'|'error'|'skipped'
+  ai_model         TEXT,
+  people_count     INTEGER,
+  face_count       INTEGER,
+  ai_generated_score REAL,                     -- heuristic, never presented as reliable
+  created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_contents_size ON contents(size);
+CREATE INDEX IF NOT EXISTS ix_contents_capture ON contents(capture_time);
+CREATE INDEX IF NOT EXISTS ix_contents_decode ON contents(decode_status);
+CREATE INDEX IF NOT EXISTS ix_contents_ai ON contents(ai_status);
+
+CREATE TABLE IF NOT EXISTS files (
+  id              INTEGER PRIMARY KEY,
+  source_id       INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  path            TEXT NOT NULL UNIQUE,        -- absolute path as discovered
+  path_lc         TEXT NOT NULL,               -- lowercased for case-insensitive search
+  rel_path        TEXT NOT NULL,               -- relative to source root
+  dir_path        TEXT NOT NULL,
+  name            TEXT NOT NULL,
+  ext             TEXT,                        -- lowercased extension as named ('' if none)
+  size            INTEGER NOT NULL,
+  mtime_ns        INTEGER NOT NULL,
+  ctime_ns        INTEGER,
+  attrs           INTEGER,                     -- Windows file attributes (hidden/system/reparse)
+  content_id      INTEGER REFERENCES contents(id),
+  detected_format TEXT,
+  ext_mismatch    INTEGER NOT NULL DEFAULT 0,
+  status          TEXT NOT NULL DEFAULT 'discovered', -- 'discovered'|'hashed'|'analyzed'|'error'|'missing'
+  error           TEXT,
+  origin          TEXT NOT NULL DEFAULT 'unknown',    -- 'user'|'uncertain'|'system'|'unknown'
+  origin_score    REAL,                        -- 0..1 heuristic user-origin confidence
+  origin_reasons  TEXT,                        -- JSON array of {rule_id, effect, detail}
+  excluded        INTEGER NOT NULL DEFAULT 0,  -- effective exclusion (rules + overrides)
+  exclusion_rule  TEXT,                        -- rule id responsible
+  override        TEXT,                        -- 'include'|'exclude'|NULL (per-file user override)
+  first_seen_at   TEXT NOT NULL,
+  last_seen_at    TEXT NOT NULL,
+  last_scan_job   INTEGER
+);
+CREATE INDEX IF NOT EXISTS ix_files_content ON files(content_id);
+CREATE INDEX IF NOT EXISTS ix_files_source ON files(source_id);
+CREATE INDEX IF NOT EXISTS ix_files_size ON files(size);
+CREATE INDEX IF NOT EXISTS ix_files_status ON files(status);
+CREATE INDEX IF NOT EXISTS ix_files_origin ON files(origin, excluded);
+CREATE INDEX IF NOT EXISTS ix_files_dir ON files(dir_path);
+
+-- Directories pruned during discovery (with the reason) so the user can review/override.
+CREATE TABLE IF NOT EXISTS excluded_dirs (
+  id          INTEGER PRIMARY KEY,
+  source_id   INTEGER REFERENCES sources(id) ON DELETE CASCADE,
+  path        TEXT NOT NULL UNIQUE,
+  rule_id     TEXT NOT NULL,
+  reason      TEXT NOT NULL,
+  scan_job    INTEGER,
+  created_at  TEXT NOT NULL
+);
+
+-- Exclusion / origin rules. Built-ins are seeded by scanner/rules.py and can be disabled.
+CREATE TABLE IF NOT EXISTS rules (
+  id          TEXT PRIMARY KEY,                -- e.g. 'builtin.win.system32' or 'user.<n>'
+  kind        TEXT NOT NULL,                   -- 'dir_name'|'path_glob'|'path_regex'|'name_regex'|'ext'|'min_dimension'
+  pattern     TEXT NOT NULL,
+  action      TEXT NOT NULL,                   -- 'prune'(skip dir) |'exclude'|'uncertain'|'include'|'boost'|'penalize'
+  weight      REAL NOT NULL DEFAULT 0,         -- score delta for boost/penalize
+  description TEXT NOT NULL,
+  builtin     INTEGER NOT NULL DEFAULT 0,
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  created_at  TEXT NOT NULL
+);
+
+-- User folder overrides; take precedence over rules. Longest matching prefix wins.
+CREATE TABLE IF NOT EXISTS folder_overrides (
+  id          INTEGER PRIMARY KEY,
+  path        TEXT NOT NULL UNIQUE,
+  action      TEXT NOT NULL,                   -- 'include'|'exclude'
+  note        TEXT,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id              INTEGER PRIMARY KEY,
+  kind            TEXT NOT NULL,               -- 'scan'|'dedup'|'ai'|'export'|'faces'
+  state           TEXT NOT NULL,               -- 'queued'|'running'|'paused'|'cancelling'|'cancelled'|'completed'|'failed'|'interrupted'
+  params_json     TEXT NOT NULL DEFAULT '{}',
+  stage           TEXT,
+  progress_done   INTEGER NOT NULL DEFAULT 0,
+  progress_total  INTEGER,
+  bytes_done      INTEGER NOT NULL DEFAULT 0,
+  rate            REAL,                        -- items/sec (rolling)
+  eta_seconds     REAL,
+  error_count     INTEGER NOT NULL DEFAULT 0,
+  message         TEXT,
+  checkpoint_json TEXT,                        -- stage-specific resume state
+  created_at      TEXT NOT NULL,
+  started_at      TEXT,
+  finished_at     TEXT
+);
+
+CREATE TABLE IF NOT EXISTS job_errors (
+  id         INTEGER PRIMARY KEY,
+  job_id     INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
+  path       TEXT,
+  stage      TEXT,
+  error      TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_job_errors_job ON job_errors(job_id);
+
+-- Verified pairwise relations between distinct contents (output of dedup verification).
+CREATE TABLE IF NOT EXISTS dup_pairs (
+  a_id        INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,  -- a_id < b_id
+  b_id        INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  phash_dist  INTEGER,
+  pdq_dist    INTEGER,
+  ssim        REAL,
+  relation    TEXT NOT NULL,   -- see dedup.relations.Relation
+  confidence  REAL NOT NULL,   -- 0..1 heuristic verification confidence
+  details_json TEXT,
+  algo_version TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (a_id, b_id)
+);
+
+-- Visual duplicate groups (≥2 contents). Byte-identical files share one content and are
+-- reported as kind='exact' groups whose members are files of a single content.
+CREATE TABLE IF NOT EXISTS dup_groups (
+  id                     INTEGER PRIMARY KEY,
+  kind                   TEXT NOT NULL,        -- 'exact'|'visual'
+  status                 TEXT NOT NULL,        -- 'confirmed'|'uncertain'|'reviewed'|'dismissed'
+  confidence             REAL NOT NULL,
+  anchor_content_id      INTEGER REFERENCES contents(id),
+  recommended_content_id INTEGER REFERENCES contents(id),
+  recommended_file_id    INTEGER REFERENCES files(id),
+  recommendation_json    TEXT,                 -- {reasons:[...], scores:{content_id:score}, confident:bool}
+  user_keep_json         TEXT,                 -- user override: list of content ids to keep
+  reviewed_at            TEXT,
+  algo_version           TEXT NOT NULL,
+  created_at             TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dup_members (
+  group_id    INTEGER NOT NULL REFERENCES dup_groups(id) ON DELETE CASCADE,
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  relation    TEXT NOT NULL,   -- relation to the group anchor ('anchor' for the anchor)
+  similarity  REAL,
+  role        TEXT NOT NULL,   -- 'keep'|'duplicate'|'variant'|'candidate'
+  PRIMARY KEY (group_id, content_id)
+);
+CREATE INDEX IF NOT EXISTS ix_dup_members_content ON dup_members(content_id);
+
+-- Categories (phase 3) — virtual, overlapping assignment.
+CREATE TABLE IF NOT EXISTS categories (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT NOT NULL UNIQUE,
+  kind        TEXT NOT NULL DEFAULT 'builtin', -- 'builtin'|'custom'|'system'
+  prompts_json TEXT NOT NULL DEFAULT '[]',      -- text prompts for zero-shot classification
+  threshold   REAL NOT NULL DEFAULT 0.5,
+  color       TEXT,
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS content_categories (
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+  score       REAL,                            -- model score (semantic similarity-derived, not calibrated)
+  source      TEXT NOT NULL,                   -- 'ai'|'user'|'rule'
+  state       TEXT NOT NULL DEFAULT 'auto',    -- 'auto'|'confirmed'|'rejected'
+  updated_at  TEXT NOT NULL,
+  PRIMARY KEY (content_id, category_id)
+);
+CREATE INDEX IF NOT EXISTS ix_cc_category ON content_categories(category_id);
+
+CREATE TABLE IF NOT EXISTS embeddings (
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  dim         INTEGER NOT NULL,
+  vector      BLOB NOT NULL,                   -- float16 little-endian, L2-normalized
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (content_id, model)
+);
+
+CREATE TABLE IF NOT EXISTS detections (
+  id          INTEGER PRIMARY KEY,
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  label       TEXT NOT NULL,
+  score       REAL NOT NULL,
+  bbox_json   TEXT NOT NULL                    -- normalized [x0,y0,x1,y1]
+);
+CREATE INDEX IF NOT EXISTS ix_detections_content ON detections(content_id);
+
+CREATE TABLE IF NOT EXISTS face_clusters (
+  id            INTEGER PRIMARY KEY,
+  name          TEXT,
+  cover_face_id INTEGER,
+  face_count    INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS faces (
+  id          INTEGER PRIMARY KEY,
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  bbox_json   TEXT NOT NULL,                   -- normalized [x0,y0,x1,y1]
+  score       REAL NOT NULL,
+  embedding   BLOB,                            -- float32 SFace 128-d
+  cluster_id  INTEGER REFERENCES face_clusters(id) ON DELETE SET NULL,
+  user_assigned INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_faces_content ON faces(content_id);
+CREATE INDEX IF NOT EXISTS ix_faces_cluster ON faces(cluster_id);
+
+-- Consolidation (copy-only).
+CREATE TABLE IF NOT EXISTS exports (
+  id             INTEGER PRIMARY KEY,
+  job_id         INTEGER REFERENCES jobs(id),
+  dest_root      TEXT NOT NULL,
+  layout         TEXT NOT NULL,                -- 'category'|'date'|'person'|'original'|'custom'
+  template       TEXT,
+  filter_json    TEXT NOT NULL DEFAULT '{}',
+  dry_run        INTEGER NOT NULL DEFAULT 1,
+  state          TEXT NOT NULL,                -- 'planned'|'running'|'completed'|'failed'|'cancelled'
+  manifest_path  TEXT,
+  files_planned  INTEGER NOT NULL DEFAULT 0,
+  files_copied   INTEGER NOT NULL DEFAULT 0,
+  files_verified INTEGER NOT NULL DEFAULT 0,
+  bytes_planned  INTEGER NOT NULL DEFAULT 0,
+  conflicts      INTEGER NOT NULL DEFAULT 0,
+  errors         INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  finished_at    TEXT
+);
+
+CREATE TABLE IF NOT EXISTS export_items (
+  id          INTEGER PRIMARY KEY,
+  export_id   INTEGER NOT NULL REFERENCES exports(id) ON DELETE CASCADE,
+  content_id  INTEGER NOT NULL REFERENCES contents(id),
+  file_id     INTEGER NOT NULL REFERENCES files(id),
+  src_path    TEXT NOT NULL,
+  dest_path   TEXT NOT NULL,
+  blake3      TEXT NOT NULL,
+  size        INTEGER NOT NULL,
+  status      TEXT NOT NULL,                   -- 'planned'|'copied'|'verified'|'skipped_exists'|'conflict'|'error'
+  note        TEXT,
+  error       TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_export_items_export ON export_items(export_id, status);
+
+CREATE TABLE IF NOT EXISTS activity_log (
+  id         INTEGER PRIMARY KEY,
+  ts         TEXT NOT NULL,
+  level      TEXT NOT NULL,                    -- 'debug'|'info'|'warning'|'error'
+  component  TEXT NOT NULL,
+  message    TEXT NOT NULL,
+  data_json  TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_activity_ts ON activity_log(ts);

@@ -1,0 +1,3 @@
+# Project-level Codex defaults for ImageVault AI
+model = "gpt-6.2-sol"
+model_reasoning_effort = "medium"
