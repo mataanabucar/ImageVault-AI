@@ -32,7 +32,7 @@ Then open **http://127.0.0.1:8765**. The backend serves the built UI.
 
 ## Tests
 ```
-.venv\Scripts\python.exe -m pytest                 # 71 backend tests (incl. real GPU inference)
+.venv\Scripts\python.exe -m pytest                 # 75 backend tests (incl. real GPU inference)
 .venv\Scripts\python.exe tools\validate_e2e.py http://127.0.0.1:<port> <empty work dir>   # API e2e on a synthetic library
 cd frontend && node e2e\ui-smoke.mjs http://127.0.0.1:<port> <shot dir>                 # Playwright UI
 ```
