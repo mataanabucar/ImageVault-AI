@@ -14,7 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 2   # 2: intelligent file naming (export naming columns, content_descriptions)
+SCHEMA_VERSION = 3   # 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
+                     #    archive verification, category negative prompts, face ignore/scale)
 _SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 _init_lock = threading.Lock()
 
@@ -57,6 +58,9 @@ def init_db(db_path: Path | str) -> None:
     """Create schema / run migrations. Idempotent and safe to call at every startup."""
     with _init_lock:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        existed = Path(db_path).exists() and Path(db_path).stat().st_size > 0
+        if existed:
+            _backup_before_migration(Path(db_path))
         conn = connect(db_path)
         try:
             conn.executescript(_SCHEMA_FILE.read_text(encoding="utf-8"))
@@ -68,12 +72,41 @@ def init_db(db_path: Path | str) -> None:
             conn.close()
 
 
+def _backup_before_migration(db_path: Path) -> Path | None:
+    """Consistent copy (SQLite online backup API) of an existing database whose user_version is older than
+    SCHEMA_VERSION, written to <library>/backups/pre-migration-v<old>-<ts>.db before any schema change.
+    Never overwrites an existing file. Raises (aborting startup) if the backup cannot be made."""
+    src = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
+    try:
+        old = src.execute("PRAGMA user_version").fetchone()[0]
+        if old >= SCHEMA_VERSION:
+            return None
+        bdir = Path(db_path).parent / "backups"
+        bdir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        target = bdir / f"pre-migration-v{old}-{stamp}.db"
+        if target.exists():
+            raise FileExistsError(target)
+        dst = sqlite3.connect(str(target))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+        return target
+    finally:
+        src.close()
+
+
 # Columns added after v1. CREATE TABLE IF NOT EXISTS leaves them absent in older libraries.
 _ADDED_COLUMNS = {
     "export_items": (("base_name", "TEXT"), ("desired_name", "TEXT"),
                      ("name_mode", "TEXT NOT NULL DEFAULT 'auto'"), ("name_override", "TEXT"),
                      ("name_source", "TEXT")),
     "exports": (("naming_json", "TEXT"), ("naming_stats_json", "TEXT")),
+    # v3
+    "categories": (("negative_prompts_json", "TEXT NOT NULL DEFAULT '[]'"),),
+    "faces": (("ignored", "INTEGER NOT NULL DEFAULT 0"),   # user: not a face / not a person to group
+              ("det_scale", "REAL")),                       # detection pass scale (1.0 = base pass)
 }
 
 

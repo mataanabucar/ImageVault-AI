@@ -348,3 +348,56 @@ CREATE TABLE IF NOT EXISTS activity_log (
   data_json  TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_activity_ts ON activity_log(ts);
+
+-- ===================== v0.3.0 (schema 3) =====================
+-- Recognized text and captions, per content and model (Codex A). kind = 'ocr'|'caption'.
+CREATE TABLE IF NOT EXISTS content_text (
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL,
+  model       TEXT NOT NULL,                   -- model id (+ ':' version); different models never overwrite each other
+  text        TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (content_id, kind, model)
+);
+
+-- Full-text search index, one row per content (rowid = content_id), rebuilt incrementally by Codex A.
+-- Columns: OCR text, captions, file names + folder names, category names, people names.
+CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING fts5(
+  ocr, caption, path, categories, people, tokenize = 'unicode61 remove_diacritics 2'
+);
+
+-- Saved gallery / search filters (Codex B). kind = 'gallery'|'search'.
+CREATE TABLE IF NOT EXISTS saved_searches (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT NOT NULL,
+  kind        TEXT NOT NULL DEFAULT 'gallery',
+  query_json  TEXT NOT NULL,
+  pinned      INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+-- Archive verification runs against an export's manifest / items (Codex B). Read-only on destinations.
+CREATE TABLE IF NOT EXISTS archive_verifications (
+  id           INTEGER PRIMARY KEY,
+  export_id    INTEGER REFERENCES exports(id) ON DELETE SET NULL,
+  dest_root    TEXT NOT NULL,
+  manifest_path TEXT,
+  job_id       INTEGER REFERENCES jobs(id),
+  state        TEXT NOT NULL,                  -- 'running'|'completed'|'failed'|'cancelled'
+  totals_json  TEXT NOT NULL DEFAULT '{}',     -- {"ok":n,"missing":n,"changed":n,"unreadable":n,"not_consolidated":n}
+  started_at   TEXT NOT NULL,
+  finished_at  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS archive_verification_items (
+  verification_id INTEGER NOT NULL REFERENCES archive_verifications(id) ON DELETE CASCADE,
+  export_item_id  INTEGER,
+  content_id      INTEGER,
+  dest_path       TEXT,
+  status          TEXT NOT NULL,               -- 'ok'|'missing'|'changed'|'unreadable'|'not_consolidated'
+  expected_blake3 TEXT,
+  actual_blake3   TEXT,
+  detail          TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_avi_ver ON archive_verification_items(verification_id, status);
