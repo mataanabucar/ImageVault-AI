@@ -239,12 +239,11 @@ def run(ctx):
             if manifest:
                 with closing(_manifest_items(manifest, root, ctx)) as items:
                     verify(items)
-            # Other historical exports to the same destination also count as consolidation.
+            # Other historical exports to the same destination also count as consolidation, but only after
+            # they are verified like the selected export's copies (missing/changed ones are reported).
             if export_id is not None:
-                for _, _, path, digest in _export_records(conn, root):
-                    ctx.check()
-                    if is_within(path, root):
-                        conn.execute("INSERT OR IGNORE INTO archive_covered VALUES (?)", (digest,))
+                with closing(_export_records(conn, root)) as records:
+                    verify(records)
             for item in _coverage_gaps(conn, ctx):
                 add(item)
             ctx.check()

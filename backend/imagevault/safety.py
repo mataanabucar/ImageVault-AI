@@ -213,7 +213,12 @@ def publish_export_stage(handle: BinaryIO, stage: Path, destination: Path) -> No
 
 def norm(p: str | os.PathLike) -> str:
     """Normalized absolute, case-folded path for containment comparisons (Windows)."""
-    return os.path.normcase(os.path.abspath(os.fspath(p))).rstrip("\\/") or os.path.normcase(os.path.abspath(os.fspath(p)))
+    full = os.path.normcase(os.path.abspath(os.fspath(p)))
+    if not os.path.splitdrive(full)[1].strip("\\/"):
+        # A drive or share root keeps its separator: "C:" alone means "current folder on C:", so a second
+        # norm() (or any path API) would resolve it somewhere else.
+        return full if full.endswith(("\\", "/")) else full + os.sep
+    return full.rstrip("\\/")
 
 
 def is_within(child: str | os.PathLike, parent: str | os.PathLike) -> bool:

@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -54,12 +55,13 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         conn.execute("COMMIT")
 
 
-def init_db(db_path: Path | str) -> None:
-    """Create schema / run migrations. Idempotent and safe to call at every startup."""
+def init_db(db_path: Path | str, *, backup: bool = True) -> None:
+    """Create schema / run migrations. Idempotent and safe to call at every startup.
+    backup=False only for throw-away staging copies (restore), whose source file is itself a backup."""
     with _init_lock:
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         existed = Path(db_path).exists() and Path(db_path).stat().st_size > 0
-        if existed:
+        if existed and backup:
             _backup_before_migration(Path(db_path))
         conn = connect(db_path)
         try:
@@ -87,11 +89,24 @@ def _backup_before_migration(db_path: Path) -> Path | None:
         target = bdir / f"pre-migration-v{old}-{stamp}.db"
         if target.exists():
             raise FileExistsError(target)
-        dst = sqlite3.connect(str(target))
+        # Copy into an exclusively created partial file and publish it under the final name only when complete,
+        # so an interrupted backup never looks like a usable snapshot.
+        partial = target.with_name(target.name + ".partial")
+        with open(partial, "xb"):
+            pass
         try:
-            src.backup(dst)
-        finally:
-            dst.close()
+            dst = sqlite3.connect(str(partial))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+            os.rename(partial, target)        # never overwrites: fails if the name appeared meanwhile
+        except BaseException:
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+            raise
         return target
     finally:
         src.close()

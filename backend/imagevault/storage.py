@@ -10,13 +10,12 @@ from pathlib import Path
 from .api.schemas import ImageQuery
 from .backup import prune_auto
 from .db.database import transaction
-from .export.selection import apply_groups, matching_files, selection_rows
+from .export.selection import apply_groups, check_indexed_file, matching_files, selection_rows
 from .jobs.runner import idle_runner
 from .quality.context import _dir_marker, protection
 from .safety import SafetyError, assert_app_owned, is_reparse, is_within
 from .scanner.identity import pin_chain
 
-_LOG_NAME = re.compile(r"(?:imagevault|backend|uvicorn)(?:[-.][a-z0-9_-]+)*\.log(?:\.\d+)?", re.I)
 _WEBP = re.compile(r"([a-f0-9]{64})\.webp", re.I)
 _THUMB_NAME = re.compile(r"(?:[a-f0-9]{64}\.webp|tmp[0-9a-z_]{8}\.tmp)", re.I)
 _SHARD = re.compile(r"[a-f0-9]{2}", re.I)
@@ -59,11 +58,12 @@ def _selection(conn):
 
 def _visual_keeper(conn, content_id):
     return conn.execute("""
-        SELECT f.path,src.path FROM dup_members m
+        SELECT f.path,src.path,f.size,f.mtime_ns,kc.blake3 FROM dup_members m
         JOIN dup_groups g ON g.id=m.group_id
         JOIN dup_members other ON other.group_id=m.group_id AND other.content_id<>m.content_id
         JOIN ws_b_export_selection s ON s.content_id=other.content_id AND s.copy_rank=1
         JOIN files f ON f.id=s.file_id
+        JOIN contents kc ON kc.id=f.content_id
         JOIN sources src ON src.id=f.source_id
         WHERE m.content_id=? AND g.kind='visual' AND g.status='reviewed'
           AND (s.keep=1 OR s.suppress=0)
@@ -81,13 +81,31 @@ def _recommendations(conn):
             keeper = _visual_keeper(conn, row["content_id"])
             reason = "reviewed_visual_duplicate"
         else:
-            keeper = conn.execute("""SELECT f.path,src.path FROM ws_b_export_selection s JOIN files f ON f.id=s.file_id
+            keeper = conn.execute("""SELECT f.path,src.path,f.size,f.mtime_ns,kc.blake3 FROM ws_b_export_selection s
+                                     JOIN files f ON f.id=s.file_id JOIN contents kc ON kc.id=f.content_id
                                      JOIN sources src ON src.id=f.source_id
                                      WHERE s.content_id=? AND s.copy_rank=1""", (row["content_id"],)).fetchone()
             reason = "exact_duplicate"
-        if keeper and not protection(*keeper)[0]:
+        if keeper and not protection(keeper[0], keeper[1])[0]:
             yield dict(file_id=row["id"], path=row["path"], size=row["size"], reason=reason,
-                       keep_path=keeper[0], protected=False)
+                       keep_path=keeper[0], protected=False,
+                       _candidate=dict(path=row["path"], size=row["size"], mtime_ns=row["mtime_ns"],
+                                       source_root=row["source_root"], blake3=row["blake3"]),
+                       _keeper=dict(path=keeper[0], source_root=keeper[1], size=keeper[2], mtime_ns=keeper[3],
+                                    blake3=keeper[4]))
+
+
+def _confirmed(item):
+    """Re-hash both files before a recommendation is shown or exported (safety review): never suggest
+    removing a copy whose keeper has since disappeared or changed, or a candidate that is no longer identical."""
+    candidate, keeper = item.pop("_candidate"), item.pop("_keeper")
+    return check_indexed_file(keeper, full_hash=True) and check_indexed_file(candidate, full_hash=True)
+
+
+def _public(item):
+    item.pop("_candidate", None)
+    item.pop("_keeper", None)
+    return item
 
 
 def recommendations(conn, offset, limit):
@@ -95,15 +113,21 @@ def recommendations(conn, offset, limit):
     with _selection(conn):
         for item in _recommendations(conn):
             if offset <= total < offset + limit:
-                items.append(item)
+                if _confirmed(item):
+                    items.append(item)
+            else:
+                _public(item)
             total += 1
             recoverable += item["size"]
+    # total / recoverable_bytes are index-based estimates; listed items were re-verified on disk.
     return {"items": items, "total": total, "recoverable_bytes": recoverable}
 
 
 def recommendation_rows(conn):
     with _selection(conn):
-        yield from _recommendations(conn)
+        for item in _recommendations(conn):
+            if _confirmed(item):
+                yield item
 
 
 def summary(conn, settings):
@@ -187,7 +211,9 @@ def _clear_database_cache(conn, settings, target):
 
 def clear(conn, settings, target):
     with idle_runner():
-        folder = {"auto_backups": settings.backups_dir, "logs": settings.logs_dir,
+        # No "logs" target: the app writes no log files itself, so anything in logs/ may belong to another
+        # program (safety review). Its size is still reported in summary().
+        folder = {"auto_backups": settings.backups_dir,
                   "thumbs": settings.thumbs_dir, "orphan_thumbs": settings.thumbs_dir}.get(target, settings.db_path)
         if is_within(folder, settings.models_dir) or is_within(settings.models_dir, folder):
             raise SafetyError("Cache location overlaps shared models")
@@ -195,6 +221,4 @@ def clear(conn, settings, target):
             return prune_auto(settings, clear=True)
         if target in ("thumbs", "orphan_thumbs"):
             return _clear_thumbnails(conn, settings, orphans=target == "orphan_thumbs")
-        if target == "logs":
-            return _remove_cache_files(settings.logs_dir, settings, _LOG_NAME)
         return _clear_database_cache(conn, settings, target)

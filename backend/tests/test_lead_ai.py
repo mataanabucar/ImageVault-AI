@@ -93,14 +93,18 @@ torch = pytest.importorskip("torch")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_gpu_siglip_inference_and_category_assignment(env):
+def test_gpu_siglip_inference_and_category_assignment(env, monkeypatch):
     """Real local GPU inference (weights cached under data/models on first run)."""
     import os
     from imagevault.ai import service
     from imagevault.ai.categories import seed_categories
     from imagevault.ai.models import manager
     from imagevault.config import DEFAULT_DATA_DIR
-    os.environ["HF_HOME"] = str(DEFAULT_DATA_DIR / "models" / "hf")  # reuse the shared model cache
+    from pathlib import Path
+    # Reuse the shared model cache read-only (removal refused); downloads, if any, are additive.
+    shared = Path(os.environ.get("IMAGEVAULT_MODELS_DIR") or DEFAULT_DATA_DIR / "models").resolve()
+    env.models_root = shared
+    monkeypatch.setenv("HF_HOME", str(shared / "hf"))
     conn = connect(env.db_path)
     seed_categories(conn)
     for i, color in ((1, (30, 140, 40)), (2, (240, 240, 240))):

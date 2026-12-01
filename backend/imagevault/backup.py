@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from .config import set_settings
-from .db.database import SCHEMA_VERSION, connect, transaction, utcnow
+from .db.database import SCHEMA_VERSION, connect, init_db, transaction, utcnow
 from .events import library_switched
 from .export.paths import guarded_directory
 from .jobs.runner import idle_runner
@@ -144,30 +144,54 @@ def restore_backup(settings, name, confirm):
     with idle_runner(), guarded_directory(settings.backups_dir):
         path, _, _ = _checked(settings, name)
         active_db = db_file(settings, library_id)
-        with pin_file(str(path)), closing(connect(path, readonly=True)) as source, closing(connect(active_db)) as target:
-            source.execute("BEGIN")
-            _validate(source)
-            former_roots = reserved_export_roots(target)
-            pre = _create(settings, target, "pre-restore")
-            try:
-                source.backup(target, pages=128)
-                updated = prepare(settings, library_id, fresh_settings=True)
-                with transaction(target):
+        # The snapshot is copied into a staging file, migrated and sanitized there, and only then copied into
+        # the live DB in one step (safety review): a crash can never leave a live DB with historical queued
+        # jobs (which startup would requeue) or without the current reserved export roots.
+        staging = settings.backups_dir / f"restore-staging-{uuid4().hex}.tmp"
+        assert_app_owned(staging, settings.data_dir)
+        with staging.open("xb"):
+            pass
+        try:
+            with pin_file(str(path)), closing(connect(path, readonly=True)) as source:
+                source.execute("BEGIN")
+                _validate(source)
+                with closing(sqlite3.connect(staging)) as stage:
+                    source.backup(stage, pages=128)
+            init_db(staging, backup=False)
+            with closing(connect(active_db)) as target:
+                former_roots = reserved_export_roots(target)
+            with closing(connect(staging)) as stage:
+                with transaction(stage):
                     # Historical suspended jobs must never run as a side effect of restore.
-                    target.execute("""UPDATE jobs SET state='interrupted',finished_at=?
-                                      WHERE state IN ('queued','running','paused','cancelling')""", (utcnow(),))
-                    target.execute("UPDATE sources SET status='idle' WHERE status='scanning'")
-                    target.execute("""UPDATE archive_verifications SET state='failed',finished_at=?
-                                      WHERE state='running'""", (utcnow(),))
-                    new_roots = reserved_export_roots(target)
+                    stage.execute("""UPDATE jobs SET state='interrupted',finished_at=?
+                                     WHERE state IN ('queued','running','paused','cancelling')""", (utcnow(),))
+                    stage.execute("UPDATE sources SET status='idle' WHERE status='scanning'")
+                    stage.execute("""UPDATE archive_verifications SET state='failed',finished_at=?
+                                     WHERE state='running'""", (utcnow(),))
+                    new_roots = reserved_export_roots(stage)
                     if any(root not in new_roots for root in former_roots):
-                        target.execute("""INSERT INTO settings(key,value_json) VALUES ('reserved_export_roots',?)
-                                          ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json""",
-                                       (json.dumps(sorted(set(former_roots + new_roots))),))
-            except Exception:
-                with closing(connect(settings.backups_dir / pre["name"], readonly=True)) as previous:
-                    previous.backup(target, pages=128)
-                raise
+                        stage.execute("""INSERT INTO settings(key,value_json) VALUES ('reserved_export_roots',?)
+                                         ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json""",
+                                      (json.dumps(sorted(set(former_roots + new_roots))),))
+                stage.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                _validate(stage)
+            with closing(connect(active_db)) as target:
+                pre = _create(settings, target, "pre-restore")
+                try:
+                    with closing(connect(staging, readonly=True)) as stage:
+                        stage.backup(target, pages=128)
+                except Exception:
+                    with closing(connect(settings.backups_dir / pre["name"], readonly=True)) as previous:
+                        previous.backup(target, pages=128)
+                    raise
+        finally:
+            for leftover in (staging, staging.with_name(staging.name + "-wal"), staging.with_name(staging.name + "-shm")):
+                try:
+                    assert_app_owned(leftover, settings.data_dir)
+                    leftover.unlink()
+                except (OSError, SafetyError):
+                    pass
+        updated = prepare(settings, library_id, fresh_settings=True)
         set_settings(updated)
         library_switched()
     return {"restored": name, "pre_restore_backup": pre["name"]}

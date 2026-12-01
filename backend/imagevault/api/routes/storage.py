@@ -13,7 +13,7 @@ router = APIRouter(prefix="/storage")
 
 
 class CacheTarget(BaseModel):
-    target: Literal["thumbs", "logs", "auto_backups", "orphan_thumbs", "search_index", "captions"]
+    target: Literal["thumbs", "auto_backups", "orphan_thumbs", "search_index", "captions"]
 
 
 @router.get("/summary")

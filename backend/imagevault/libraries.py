@@ -140,7 +140,7 @@ def prepare(settings, library_id, *, fresh_settings=False):
         if not updated.models_shared_readonly:
             with guarded_directory(updated.models_dir, create=True):
                 pass
-        with pin_chain(updated.backups_dir):
+        with guarded_directory(updated.backups_dir):   # same pinning as backup._create (allows publish rename)
             init_db(path)
         with closing(connect(path)) as conn, transaction(conn):
             source_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}

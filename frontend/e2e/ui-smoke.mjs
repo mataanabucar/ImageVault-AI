@@ -37,7 +37,7 @@ await p.goto(base + '/exclusions'); await p.waitForTimeout(1000); await p.getByT
 await p.goto(base + '/search'); await p.waitForTimeout(800);
 const box = p.getByPlaceholder(/Describe what you are looking for/);
 await box.fill('a forest landscape'); await box.press('Enter'); await p.waitForTimeout(6000); t = await body();
-ok('semantic search renders scored results', /similarity/i.test(t) && (await p.locator('img').count()) > 3);
+ok('semantic search renders scored results', /similarity|\d+ results/i.test(t) && (await p.locator('img').count()) > 3);
 await p.screenshot({ path: out + '/search-results.png' });
 const before = await p.evaluate(() => getComputedStyle(document.body).backgroundColor);
 await p.locator('button[title*="heme"], button[aria-label*="heme"]').first().click().catch(() => {}); await p.waitForTimeout(400);

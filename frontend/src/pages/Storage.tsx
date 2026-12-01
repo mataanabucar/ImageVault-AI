@@ -7,7 +7,6 @@ import { ConfirmDialog, PageHead, Q, errMsg, fmtBytes, fmtNum, useToast } from "
 const CLEAR: { target: StorageTarget; label: string; help: string }[] = [
   { target: "thumbs", label: "Thumbnails", help: "Regenerated automatically the next time they are needed." },
   { target: "orphan_thumbs", label: "Orphan thumbnails", help: "Thumbnails of images that are no longer in the library." },
-  { target: "logs", label: "Logs", help: "Old log files." },
   { target: "auto_backups", label: "Automatic backups", help: "Manual and pre-restore backups are kept." },
   { target: "search_index", label: "Search index", help: "Text search index; rebuilt by the workflow (search_index job)." },
   { target: "captions", label: "Captions", help: "Generated captions; recreated by detailed analysis." },

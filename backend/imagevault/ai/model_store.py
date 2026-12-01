@@ -55,9 +55,8 @@ def selected(role, conn=None):
 
 
 def hub_dir():
-    # Same cache the transformers loaders use (models.py: HF_HOME defaults to models_dir/hf). An explicit
-    # HF_HOME (tests, user override) is honoured; removal stays limited to models_dir (assert_app_owned).
-    return Path(os.environ.get("HF_HOME") or (get_settings().models_dir / "hf")) / "hub"
+    # Always inside models_dir (never HF_HOME): installs/removals and test fixtures must stay in app storage.
+    return get_settings().models_dir / "hf" / "hub"
 
 
 def model_paths(model_id):
@@ -134,6 +133,7 @@ def install(model_id, ctx):
             from huggingface_hub import snapshot_download
             safety.assert_app_owned(hub_dir().resolve(), get_settings().models_dir)
             safety.assert_app_owned(model_paths(model_id)[0].resolve(), get_settings().models_dir)
+            _assert_no_reparse_points(hub_dir())
             snapshot_download(model_id, revision=REVISIONS[model_id], cache_dir=hub_dir(),
                               allow_patterns=["*.json", "*.safetensors", "merges.txt", "*.model", "vocab.*"])
         elif model_id == DETECTOR:
@@ -149,6 +149,37 @@ def install(model_id, ctx):
             raise ValueError("Model is not supported for installation")
         if not installed(model_id):
             raise RuntimeError("Model download did not produce a complete installation")
+
+
+def _assert_no_reparse_points(root):
+    """Refuse to install into a model cache containing junctions/symlinks (safety review): the Hugging Face
+    downloader writes blobs and deletes lock files through child folders that are not checked individually,
+    so a planted `blobs` or `.locks` junction could redirect writes/deletions outside models_dir."""
+    root = Path(root)
+    pending = [root]
+    for parent in (root, *root.parents):
+        if parent == Path(parent.anchor) or not safety.is_within(parent, get_settings().models_dir):
+            break
+        if parent.exists() and safety.is_reparse(parent.lstat()):
+            raise safety.SafetyError(f"Model cache path is a junction or link: {parent}")
+    while pending:
+        folder = pending.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if safety.is_reparse(info):
+                # HF's own file symlinks (snapshots -> blobs, Developer Mode) stay inside the cache: allowed and
+                # not descended into. Directory links/junctions or anything resolving elsewhere: refused.
+                if (entry.is_symlink() and not entry.is_dir(follow_symlinks=False)
+                        and not os.path.isdir(entry.path)
+                        and safety.is_within(os.path.realpath(entry.path), get_settings().models_dir)):
+                    continue
+                raise safety.SafetyError(f"Model cache contains a junction or link: {entry.path}")
+            if entry.is_dir(follow_symlinks=False):
+                pending.append(entry.path)
 
 
 def download_file(url, path, ctx):

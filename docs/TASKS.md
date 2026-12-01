@@ -1,5 +1,10 @@
 # Tasks & progress
 
+## Status (release 0.3.0)
+v0.3.0: AI modes + model manager, OCR/caption full-text search, face tools, named libraries, backup/restore,
+configurable workflow + review queue, archive verification, storage page, saved searches, settings UI.
+See docs/RELEASE-v0.3.0.md.
+
 ## Status (release 0.2.0)
 v0.2.0: measured performance work (scan 3.8x, duplicates 2.2x, AI 2.0x at 10k images), detector-assisted categories
 (macro F1 0.692 -> 0.861), higher-resolution faces, performance profiles + quick benchmark, automatic workflow.
