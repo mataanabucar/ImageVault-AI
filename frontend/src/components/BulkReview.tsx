@@ -148,7 +148,7 @@ export default function BulkReview({ onClose }: { onClose: () => void }) {
             {batches.data.map((b) => (
               <div key={b.batch_id} className="row" style={{ gap: 8 }}>
                 <span className="muted">{fmtDate(b.created_at)}</span><span>{fmtNum(b.items)} items in {fmtNum(b.groups)} groups, {fmtBytes(b.bytes)}</span>
-                <span className="faint">min {b.min_confidence.toFixed(2)}</span>
+                <span className="faint">{b.min_confidence == null ? "one-click auto-decide" : `min ${b.min_confidence.toFixed(2)}`}</span>
                 <button className="btn sm" disabled={undo.isPending} onClick={() => undo.mutate(b.batch_id)}><Undo2 size={11} /> Undo</button>
               </div>))}
           </div>)}

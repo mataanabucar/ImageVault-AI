@@ -209,3 +209,39 @@ def test_blockiness_backfilled_for_previously_analyzed_contents(lib):
     assert vals["converted_png"] >= qctx.BLOCKY_THRESHOLD > vals["master"]
     assert rec == ids["camera"]
     assert _snapshot(src) == before
+
+
+def test_auto_decide_one_click(lib):
+    """One-click auto-decide: AI best version per group, respects manual decisions unless asked, undoable."""
+    settings, src, p, ids, before = lib
+    with _client() as c:
+        group = _group_of(c, ids["master"])
+        auto = c.post("/api/duplicates/auto-decide/preview", json={}).json()
+        dress = next(g for g in auto["groups"] if g["group_id"] == group["id"])
+        excluded = {e["content_id"] for e in dress["exclude"]}
+        assert dress["master_content_id"] == ids["master"]
+        assert {ids["jpeg"], ids["webp_site"]} <= excluded
+        assert ids["edited"] not in excluded and ids["edited"] in dress["keep_content_ids"]
+        strict = c.post("/api/duplicates/auto-decide/preview", json={"mode": "one_per_group"}).json()
+        dress_strict = next(g for g in strict["groups"] if g["group_id"] == group["id"])
+        assert dress_strict["keep_content_ids"] == [ids["master"]]
+        # a group marked "not duplicates" is left alone unless the user asks to replace decisions
+        c.post(f"/api/duplicates/groups/{group['id']}/decision", json={"action": "dismiss"})
+        kept = c.post("/api/duplicates/auto-decide/preview", json={}).json()
+        assert all(g["group_id"] != group["id"] for g in kept["groups"]) and kept["skipped_decided_groups"] >= 1
+        body = {"replace_decisions": True}
+        pv = c.post("/api/duplicates/auto-decide/preview", json=body).json()
+        assert any(g["group_id"] == group["id"] for g in pv["groups"])
+        assert c.post("/api/duplicates/auto-decide/apply", json=body | {"token": pv["token"]}).status_code == 400
+        assert c.post("/api/duplicates/auto-decide/apply", json=body | {"token": "0" * 32, "confirm": True}).status_code == 409
+        res = c.post("/api/duplicates/auto-decide/apply", json=body | {"token": pv["token"], "confirm": True}).json()
+        assert res["items_excluded"] == pv["total_items"]
+        g = _group_of(c, ids["master"])
+        assert g["status"] == "reviewed"
+        assert {m["content_id"] for m in g["members"] if m["user_keep"]} == set(dress["keep_content_ids"])
+        # listed with the bulk-review batches and undoable
+        batch = c.get("/api/duplicates/bulk-review/batches").json()[0]
+        assert batch["batch_id"] == res["batch_id"] and batch["min_confidence"] is None
+        assert c.post("/api/duplicates/bulk-review/undo", json={"batch_id": res["batch_id"]}).json()["restored"] >= 1
+        assert _group_of(c, ids["master"])["status"] == "dismissed"
+    assert _snapshot(src) == before

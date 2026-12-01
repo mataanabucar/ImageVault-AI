@@ -111,7 +111,10 @@ export interface BulkReviewItem { content_id: number; classification: Derivative
 export interface BulkReviewGroup { group_id: number; master_content_id: number; master_path: string | null; master_thumb_url: string; keep_content_ids: number[]; exclude: BulkReviewItem[]; bytes: number }
 export interface BulkReviewPreview { token: string; min_confidence: number; classes: string[]; include_protected: boolean; groups: BulkReviewGroup[]; total_groups: number; total_items: number; total_bytes: number; skipped_protected: number; skipped_low_confidence: number; skipped_uncertain_groups: number; skipped_stale_groups?: number }
 export interface BulkReviewResult { batch_id: string; groups_updated: number; items_excluded: number; bytes: number }
-export interface BulkReviewBatch { batch_id: string; created_at: string; groups: number; items: number; bytes: number; classes: string[]; min_confidence: number }
+export interface BulkReviewBatch { batch_id: string; created_at: string; groups: number; items: number; bytes: number; classes: string[]; min_confidence: number | null }
+export interface AutoDecideRequest { mode: "recommended" | "one_per_group"; replace_decisions: boolean }
+export interface AutoDecidePreview { token: string; mode: string; replace_decisions: boolean; groups: (BulkReviewGroup & { exclude: { content_id: number; classification: string | null; size: number; path: string; thumb_url: string }[] })[]; total_groups: number; total_items: number; total_bytes: number; exact_groups_reset: number; skipped_decided_groups: number; skipped_no_master: number; decided_groups: number }
+export interface AutoDecideResult { batch_id: string; groups_updated: number; items_excluded: number; bytes: number }
 export interface DupGroup {
   id: number; kind: "exact" | "visual"; status: "confirmed" | "uncertain" | "reviewed" | "dismissed"; confidence: number;
   recommended_content_id: number | null; recommendation: DupRecommendation;

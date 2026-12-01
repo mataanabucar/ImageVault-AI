@@ -6,6 +6,7 @@ import FilterPanel from "../components/FilterPanel";
 import { Badge, Bar, Dialog, FolderPicker, NotReady, PageHead, Q, errMsg, fmtBytes, fmtDate, fmtNum, isActiveJob, useToast } from "../components/common";
 import { JobProgress } from "../components/jobs";
 import ArchiveVerify from "../components/ArchiveVerify";
+import AutoConsolidate from "../components/AutoConsolidate";
 import NamingPanel, { DEFAULT_NAMING, DestinationSample, NamingOptionsForm } from "../components/NamingPanel";
 
 const STATUSES = ["", "planned", "copied", "verified", "skipped", "conflict", "error"];
@@ -123,8 +124,9 @@ export default function Consolidation() {
   return (
     <div className="page">
       <PageHead title="Consolidation" />
+      <AutoConsolidate onPlan={(id) => { setPlanId(id); qc.invalidateQueries({ queryKey: ["exports"] }); }} />
       <div className="panel">
-        <div className="ph"><h3>1. Export plan</h3></div>
+        <div className="ph"><h3>Custom export plan (manual)</h3></div>
         <div className="pb col">
           <div className="row">
             <input className="grow" placeholder="Destination folder (new or empty folder recommended)" value={dest} onChange={(e) => setDest(e.target.value)} />

@@ -100,6 +100,8 @@ export const api = {
   bulkBatches: () => get<T.BulkReviewBatch[]>("/duplicates/bulk-review/batches"),
   bulkUndo: (batch_id: string) => post<{ batch_id: string; restored: number; skipped_changed: number }>("/duplicates/bulk-review/undo", { batch_id }),
   runDedup: () => post<T.Job>("/dedup/run"),
+  autoDecidePreview: (b: T.AutoDecideRequest) => post<T.AutoDecidePreview>("/duplicates/auto-decide/preview", b),
+  autoDecideApply: (b: T.AutoDecideRequest & { token: string; confirm: boolean }) => post<T.AutoDecideResult>("/duplicates/auto-decide/apply", b),
 
   planExport: (b: T.ExportRequest) => post<T.Export>("/exports/plan", b),
   exports: () => get<T.Export[]>("/exports"),

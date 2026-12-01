@@ -160,6 +160,16 @@ def get_group(group_id: int, conn=Depends(get_conn)):
     return _get_group(conn, group_id)
 
 
+def _automatic_status(group):
+    """The status duplicate analysis assigned, ignoring any manual decision."""
+    recommendation = json.loads(group["recommendation_json"] or "{}")
+    verified = group["kind"] == "exact" or group["algo_version"] == LOCAL_VERIFICATION_VERSION
+    # Decision v2 separates identity from quality preference (a quality tie stays confirmed).
+    automatic = recommendation.get("auto_status") or (
+        "confirmed" if recommendation.get("confident") else "uncertain")
+    return "confirmed" if verified and automatic == "confirmed" else "uncertain"
+
+
 @router.post("/duplicates/groups/{group_id}/decision", response_model=DupGroup)
 def decide(group_id: int, decision: DupDecision, conn=Depends(get_conn)):
     with transaction(conn):
@@ -186,12 +196,7 @@ def decide(group_id: int, decision: DupDecision, conn=Depends(get_conn)):
         elif decision.action == "dismiss":
             status = "dismissed"
         else:
-            recommendation = json.loads(group["recommendation_json"] or "{}")
-            verified = group["kind"] == "exact" or group["algo_version"] == LOCAL_VERIFICATION_VERSION
-            # Decision v2 separates identity from quality preference (a quality tie stays confirmed).
-            automatic = recommendation.get("auto_status") or (
-                "confirmed" if recommendation.get("confident") else "uncertain")
-            status = "confirmed" if verified and automatic == "confirmed" else "uncertain"
+            status = _automatic_status(group)
             reviewed = None
         conn.execute("UPDATE dup_groups SET status=?,user_keep_json=?,reviewed_at=? WHERE id=?",
                      (status, explicit, reviewed, group_id))
@@ -338,6 +343,114 @@ def bulk_apply(req: BulkReviewApply, conn=Depends(get_conn)):
             "bytes": plan["total_bytes"]}
 
 
+# ---------------------------------------------------------------- auto-decide (one-click consolidation)
+# Picks the AI-recommended best version in every duplicate group in one step. Like bulk review it only
+# records archive decisions (recorded as an undoable batch); it never touches a source file.
+
+class AutoDecideRequest(BaseModel):
+    # "recommended": keep the best version plus anything that is not clearly a copy of it (edits, crops,
+    #                uncertain matches); "one_per_group": keep only the single best version of each group.
+    mode: Literal["recommended", "one_per_group"] = "recommended"
+    replace_decisions: bool = False     # also re-decide groups the user already reviewed or dismissed
+
+
+class AutoDecideApply(AutoDecideRequest):
+    token: str
+    confirm: bool = False
+
+
+def _auto_plan(conn, req: AutoDecideRequest) -> dict:
+    groups, exact_reset, skipped_decided, skipped_no_master = [], [], 0, 0
+    rows = conn.execute(f"SELECT * FROM ({_SIZES}) ORDER BY id").fetchall()
+    for row in rows:
+        decided = row["status"] in ("reviewed", "dismissed")
+        if decided and not req.replace_decisions:
+            skipped_decided += 1
+            continue
+        if row["kind"] == "exact":
+            # Byte-identical copies are always archived once unless the group was dismissed.
+            if row["status"] != "confirmed":
+                exact_reset.append(row["id"])
+            continue
+        master = row["recommended_content_id"]
+        master_file = _available(conn, master) if master else None
+        if master_file is None:
+            skipped_no_master += 1
+            continue
+        members = _members(conn, row)
+        # Judge the group by the app's automatic verdict, not by an earlier manual decision being replaced.
+        auto = _automatic_status(row)
+        by_id, _ = _classify(conn, dict(row) | {"status": auto, "effective_status": auto}, members)
+        keep, exclude = [master], []
+        for m in members:
+            if m["id"] == master:
+                continue
+            c = by_id.get(m["id"], {})
+            if req.mode == "recommended" and not c.get("redundant"):
+                keep.append(m["id"])          # edits, crops, uncertain matches: not clearly a copy
+                continue
+            f = _available(conn, m["id"])
+            if f is None:
+                continue
+            exclude.append({"content_id": m["id"], "classification": c.get("classification"),
+                            "size": m["size"], "path": f["path"], "thumb_url": f"/api/thumbs/{m['id']}"})
+        if exclude or decided or row["effective_status"] == "uncertain":
+            groups.append({"group_id": row["id"], "master_content_id": master, "master_path": master_file["path"],
+                           "master_thumb_url": f"/api/thumbs/{master}", "keep_content_ids": sorted(keep),
+                           "exclude": exclude, "bytes": sum(e["size"] for e in exclude)})
+    canonical = json.dumps([req.mode, req.replace_decisions, exact_reset,
+                            [[g["group_id"], g["keep_content_ids"]] for g in groups]], separators=(",", ":"))
+    return {"token": hashlib.sha256(canonical.encode()).hexdigest()[:32], "mode": req.mode,
+            "replace_decisions": req.replace_decisions, "groups": groups, "total_groups": len(groups),
+            "total_items": sum(len(g["exclude"]) for g in groups), "total_bytes": sum(g["bytes"] for g in groups),
+            "exact_groups_reset": len(exact_reset), "exact_reset_ids": exact_reset,
+            "skipped_decided_groups": skipped_decided, "skipped_no_master": skipped_no_master,
+            "decided_groups": conn.execute(
+                "SELECT count(*) FROM dup_groups WHERE status IN ('reviewed','dismissed')").fetchone()[0]}
+
+
+@router.post("/duplicates/auto-decide/preview")
+def auto_preview(req: AutoDecideRequest = AutoDecideRequest(), conn=Depends(get_conn)):
+    plan = _auto_plan(conn, req)
+    plan.pop("exact_reset_ids")
+    return plan
+
+
+@router.post("/duplicates/auto-decide/apply")
+def auto_apply(req: AutoDecideApply, conn=Depends(get_conn)):
+    if not req.confirm:
+        raise HTTPException(400, "Explicit confirmation required (confirm=true)")
+    plan = _auto_plan(conn, req)
+    if plan["token"] != req.token:
+        raise HTTPException(409, "Duplicate groups changed since the preview; preview again before applying")
+    batch_id = uuid.uuid4().hex[:12]
+    stamp = utcnow()
+    record = {"created_at": stamp, "min_confidence": None, "classes": [f"auto:{req.mode}"],
+              "items": plan["total_items"], "bytes": plan["total_bytes"], "groups": []}
+    with transaction(conn):
+        def remember(group_id, status, keep_json, reviewed_at):
+            prev = conn.execute("SELECT status,user_keep_json,reviewed_at FROM dup_groups WHERE id=?",
+                                (group_id,)).fetchone()
+            record["groups"].append({"id": group_id, "prev_status": prev["status"], "prev_keep": prev["user_keep_json"],
+                                     "prev_reviewed_at": prev["reviewed_at"], "applied_keep": keep_json,
+                                     "applied_status": status})
+            conn.execute("UPDATE dup_groups SET status=?, user_keep_json=?, reviewed_at=? WHERE id=?",
+                         (status, keep_json, reviewed_at, group_id))
+        for g in plan["groups"]:
+            remember(g["group_id"], "reviewed", json.dumps(g["keep_content_ids"]), stamp)
+        for group_id in plan["exact_reset_ids"]:
+            remember(group_id, "confirmed", None, None)
+        conn.execute("INSERT INTO settings(key,value_json) VALUES (?,?)",
+                     (f"bulk_review_batch:{batch_id}", json.dumps(record)))
+        conn.execute("INSERT INTO activity_log(ts,level,component,message,data_json) VALUES (?,?,?,?,?)",
+                     (stamp, "info", "duplicates",
+                      f"Auto-decide {batch_id} ({req.mode}): best version chosen in {plan['total_groups']} groups, "
+                      f"{plan['total_items']} copies excluded from the archive (no source files touched)",
+                      json.dumps({"batch_id": batch_id})))
+    return {"batch_id": batch_id, "groups_updated": plan["total_groups"] + plan["exact_groups_reset"],
+            "items_excluded": plan["total_items"], "bytes": plan["total_bytes"]}
+
+
 @router.get("/duplicates/bulk-review/batches")
 def bulk_batches(conn=Depends(get_conn)):
     out = []
@@ -360,7 +473,8 @@ def bulk_undo(body: BulkUndo, conn=Depends(get_conn)):
         for g in rec["groups"]:
             cur = conn.execute("SELECT status,user_keep_json FROM dup_groups WHERE id=?", (g["id"],)).fetchone()
             # Never clobber a decision the user changed manually after the bulk review.
-            if cur is None or cur["status"] != "reviewed" or cur["user_keep_json"] != g["applied_keep"]:
+            if (cur is None or cur["status"] != g.get("applied_status", "reviewed")
+                    or cur["user_keep_json"] != g["applied_keep"]):
                 skipped += 1
                 continue
             conn.execute("UPDATE dup_groups SET status=?,user_keep_json=?,reviewed_at=? WHERE id=?",
