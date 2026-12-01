@@ -5,6 +5,7 @@ import type { Export, ExportLayout, ImageQuery, Job, NamingOptions } from "../ap
 import FilterPanel from "../components/FilterPanel";
 import { Badge, Bar, Dialog, FolderPicker, NotReady, PageHead, Q, errMsg, fmtBytes, fmtDate, fmtNum, isActiveJob, useToast } from "../components/common";
 import { JobProgress } from "../components/jobs";
+import ArchiveVerify from "../components/ArchiveVerify";
 import NamingPanel, { DEFAULT_NAMING, DestinationSample, NamingOptionsForm } from "../components/NamingPanel";
 
 const STATUSES = ["", "planned", "copied", "verified", "skipped", "conflict", "error"];
@@ -175,6 +176,7 @@ export default function Consolidation() {
           </div>
         </div>
       </div>
+      <ArchiveVerify exports={hist.data} />
       {pick && <FolderPicker title="Choose destination folder" onClose={() => setPick(false)} onPick={(p) => { setDest(p); setPick(false); }} />}
     </div>
   );

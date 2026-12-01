@@ -1,7 +1,8 @@
 """FastAPI app factory and production SPA hosting."""
 from __future__ import annotations
 
-from contextlib import asynccontextmanager, closing
+from asyncio import Condition
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -10,36 +11,72 @@ from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from ..config import PROJECT_ROOT, get_settings
-from ..db.database import connect, init_db, transaction
 from ..jobs.runner import get_runner, stop_runner
+from ..libraries import start as start_libraries
 from ..safety import SafetyError
-from ..scanner.rules import seed_rules
 from .deps import origin_allowed
-from .routes import ai, categories, duplicates, exclusions, exports, images, jobs, naming, native, people, sources, system
+from .routes import (
+    ai, archive, backups, categories, duplicates, exclusions, exports, images, jobs, libraries,
+    naming, native, people, saved_searches, sources, storage, system, workflow,
+)
+
+
+class LibraryRequestGate:
+    """Keep in-flight API requests on one library during a switch or restore."""
+
+    def __init__(self, app):
+        self.app = app
+        self.condition = Condition()
+        self.readers = self.waiting = 0
+        self.writer = False
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "").rstrip("/")
+        if scope["type"] != "http" or not path.startswith("/api/"):
+            await self.app(scope, receive, send)
+            return
+        writable = scope["method"] in {"POST", "PUT", "PATCH", "DELETE"}
+        exclusive = writable and (
+            path == "/api/libraries" or path.startswith("/api/libraries/")
+            or (path.startswith("/api/backups/") and path.endswith("/restore"))
+            or path in {"/api/system/reset", "/api/storage/clear"}
+        )
+        async with self.condition:
+            if exclusive:
+                self.waiting += 1
+                try:
+                    await self.condition.wait_for(lambda: not self.writer and not self.readers)
+                    self.writer = True
+                finally:
+                    self.waiting -= 1
+                    self.condition.notify_all()
+            else:
+                await self.condition.wait_for(lambda: not self.writer and not self.waiting)
+                self.readers += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            async with self.condition:
+                if exclusive:
+                    self.writer = False
+                else:
+                    self.readers -= 1
+                self.condition.notify_all()
 
 
 @asynccontextmanager
 async def _lifespan(app):
-    settings = get_settings()
-    settings.ensure_dirs()
-    init_db(settings.db_path)
-    with closing(connect(settings.db_path)) as conn, transaction(conn):
-        # CREATE TABLE IF NOT EXISTS leaves these columns absent in older libraries.
-        source_columns = {row["name"] for row in conn.execute("PRAGMA table_info(sources)")}
-        for column in ("drive_letter", "volume_label"):
-            if column not in source_columns:
-                conn.execute(f"ALTER TABLE sources ADD COLUMN {column} TEXT")
-        system.restore_settings(conn, settings)
-        seed_rules(conn)
-    runner = get_runner()
+    await run_in_threadpool(start_libraries, get_settings())
+    await run_in_threadpool(get_runner)
     try:
         yield
     finally:
-        await run_in_threadpool(stop_runner, runner)
+        await run_in_threadpool(stop_runner)
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="ImageVault AI", version=system.VERSION, lifespan=_lifespan)
+    app.add_middleware(LibraryRequestGate)
     app.add_middleware(
         CORSMiddleware, allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
         allow_methods=["*"], allow_headers=["*"],
@@ -64,7 +101,8 @@ def create_app() -> FastAPI:
         messages = [f"{'.'.join(map(str, error['loc']))}: {error['msg']}" for error in exc.errors()]
         return JSONResponse(status_code=422, content={"detail": "; ".join(messages)})
 
-    for mod in (system, sources, jobs, images, exclusions, duplicates, exports, naming, categories, ai, people, native):
+    for mod in (system, sources, jobs, images, exclusions, duplicates, exports, naming, categories, ai, people,
+                native, libraries, backups, workflow, archive, storage, saved_searches):
         app.include_router(mod.router, prefix="/api")
 
     dist = (PROJECT_ROOT / "frontend" / "dist").resolve()

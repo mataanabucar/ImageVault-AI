@@ -12,10 +12,12 @@ from threading import Lock
 
 import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from ...config import get_settings, set_settings
 from ...dedup.profiles import PROFILES
 from ...scanner.pipeline import MAX_READ_RETRIES
+from ...workflow import sync_preferences
 from ..deps import get_conn, settings_dep
 from ..schemas import ActivityEntry, GpuInfo, Health, ResetRequest, Stats, SystemMetrics
 
@@ -24,7 +26,24 @@ _MB = 1024 * 1024
 _disk_lock = Lock()
 _disk_sample = None
 _settings_lock = Lock()
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+
+
+class ActiveJob(BaseModel):
+    id: int
+    kind: str
+    state: str
+    started_at: str | None
+    rate: float | None
+
+
+class LibrarySystemMetrics(SystemMetrics):
+    gpu_util: float | None
+    vram_used: int | None
+    vram_total: int | None
+    ram_used: int
+    ram_total: int
+    active_jobs: list[ActiveJob]
 
 
 @router.get("/health", response_model=Health)
@@ -95,19 +114,23 @@ def _disk_rates():
                 max(0, counters.write_bytes - previous.write_bytes) / seconds / _MB)
 
 
-@router.get("/system", response_model=SystemMetrics)
+@router.get("/system", response_model=LibrarySystemMetrics)
 def system(conn=Depends(get_conn)):
     memory = psutil.virtual_memory()
     read_rate, write_rate = _disk_rates()
-    job = conn.execute("SELECT id,kind,state,rate FROM jobs WHERE state IN ('running','paused','cancelling') "
-                       "AND started_at IS NOT NULL ORDER BY id LIMIT 1").fetchone()
+    active = [dict(row) for row in conn.execute(
+        "SELECT id,kind,state,started_at,rate FROM jobs WHERE state IN ('queued','running','paused','cancelling') ORDER BY id")]
+    job = next((row for row in active if row["state"] != "queued" and row["started_at"]), None)
+    gpu = _gpu()
+    used, total = (memory.total - memory.available) // _MB, memory.total // _MB
     models = sys.modules.get("imagevault.ai.models")
     manager = getattr(models, "_manager", None)
-    return SystemMetrics(
+    return LibrarySystemMetrics(
         cpu_pct=psutil.cpu_percent(), cpu_count=psutil.cpu_count() or 1,
-        ram_total_mb=memory.total // _MB, ram_used_mb=(memory.total - memory.available) // _MB,
+        ram_total_mb=total, ram_used_mb=used, ram_total=total, ram_used=used,
         process_rss_mb=psutil.Process().memory_info().rss // _MB,
-        disk_read_mb_s=read_rate, disk_write_mb_s=write_rate, gpu=_gpu(),
+        disk_read_mb_s=read_rate, disk_write_mb_s=write_rate, gpu=gpu,
+        gpu_util=gpu.utilization_pct, vram_used=gpu.vram_used_mb, vram_total=gpu.vram_total_mb, active_jobs=active,
         images_per_sec=(job["rate"] or 0) if job and job["kind"] == "scan" and job["state"] == "running" else 0,
         active_job_id=job["id"] if job else None, loaded_models=manager.loaded() if manager else [],
     )
@@ -116,7 +139,7 @@ def system(conn=Depends(get_conn)):
 def restore_settings(conn, settings):
     row = conn.execute("SELECT value_json FROM settings WHERE key='preferences'").fetchone()
     if row:
-        settings.apply_update(json.loads(row[0]))
+        settings.apply_update(sync_preferences(json.loads(row[0])))
         settings.prefs.read_retry_limit = max(0, min(MAX_READ_RETRIES, settings.prefs.read_retry_limit))
 
 
@@ -130,13 +153,13 @@ def update_settings(patch: dict, conn=Depends(get_conn)):
     with _settings_lock:
         settings = deepcopy(get_settings())
         try:
-            settings.apply_update(patch)
+            settings.apply_update(sync_preferences(deepcopy(patch)))
             settings.prefs.read_retry_limit = max(0, min(MAX_READ_RETRIES, settings.prefs.read_retry_limit))
             for section in (settings.limits, settings.prefs):
                 for field, value in vars(section).items():
                     if type(value) in (float, int):
                         minimum = 0 if field in ("read_retry_limit", "dedup_phash_radius", "dedup_pdq_radius",
-                                                 "thumbnail_quality", "scan_cpu_slots") else 1
+                                                 "thumbnail_quality", "scan_cpu_slots", "backup_keep") else 1
                         invalid = value <= 0 if type(value) is float else value < minimum
                         if not math.isfinite(value) or invalid:
                             raise ValueError(f"Invalid value for {field}")

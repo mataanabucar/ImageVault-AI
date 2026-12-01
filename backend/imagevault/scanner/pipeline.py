@@ -24,7 +24,7 @@ from .. import perf, safety
 from ..config import get_settings
 from ..db.database import connect, to_signed64, transaction, utcnow
 from ..jobs.context import JobCancelled
-from ..jobs.registry import get_handler, register
+from ..jobs.registry import register
 from ..media import analysis
 from ..media.decode import DecodeError, EXTENSIONS, IMAGE_EXTENSIONS, decode_stream, sniff_format
 from ..media.thumbs import cleanup_thumbnail_temps, write_thumbnail
@@ -934,19 +934,5 @@ def run_scan(ctx):
                     ctx.checkpoint({"completed_sources": sorted(done)})
         finally:
             cleanup_thumbnail_temps(settings)
-        if params.get("run_dedup", True):
-            ctx.check()
-            from ..dedup.engine import run_dedup
-
-            try:
-                run_dedup(conn, ctx, settings)
-            except NotImplementedError:
-                ctx.log("info", "Deduplication is unavailable")
-    if params.get("run_ai"):
-        ctx.check()
-        try:
-            handler = get_handler("ai")
-        except KeyError:
-            ctx.log("info", "AI analysis is unavailable")
-        else:
-            handler(ctx)
+        from ..workflow import run_followups
+        run_followups(ctx, conn, settings)

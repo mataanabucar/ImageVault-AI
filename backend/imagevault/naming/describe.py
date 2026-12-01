@@ -21,11 +21,14 @@ CAPTION_REVISION = "00921df66db728a9ceb750f5eca43e5c203a2051"   # validated with
 DETAILED_GENERATOR = "florence2-base:v1"     # beam-3 captions (also the key used before v0.2.0)
 
 
-def detailed_generator() -> str:
+def detailed_generator(conn=None) -> str:
     """Cache key for detailed captions: model + version + decoding configuration."""
+    from ..ai.model_store import REVISIONS, selected
     from ..config import get_settings
     beams = max(1, min(5, int(get_settings().prefs.caption_beams)))
-    return DETAILED_GENERATOR if beams == 3 else f"{DETAILED_GENERATOR}:b{beams}"
+    model = selected("captions", conn)
+    generator = DETAILED_GENERATOR if model == CAPTION_MODEL else f"{model}:{REVISIONS[model]}"
+    return generator if beams == 3 else f"{generator}:b{beams}"
 
 FAST_GENERATOR = "fast"
 
@@ -73,25 +76,26 @@ class Description:
 
 
 # --------------------------------------------------------------------------- fast mode
-def vocabulary_key() -> str:
-    from ..ai.service import SIGLIP_ID
+def vocabulary_key(conn=None) -> str:
+    from ..ai.service import embedding_key
     digest = hashlib.sha1(json.dumps([_CONCEPT_PROMPT, CONCEPTS]).encode()).hexdigest()
-    return f"conceptemb:{SIGLIP_ID}:{digest}"
+    return f"conceptemb:{embedding_key(conn)}:{digest}"
 
 
 def concept_matrix(conn, *, allow_model: bool):
     """(concept text matrix, logit scale, logit bias) or None. Text embeddings are cached in the
     settings table; the SigLIP text tower is loaded only once per vocabulary (allow_model)."""
     from ..ai import service
-    key = vocabulary_key()
+    key = vocabulary_key(conn)
+    model = service.embedding_key(conn)
     cached = service._cache_get(conn, key)
-    params = service._cache_get(conn, f"logit:{service.SIGLIP_ID}")
+    params = service._cache_get(conn, f"logit:{model}")
     if (cached is None or params is None) and allow_model:
         vectors = service.embed_texts([_CONCEPT_PROMPT.format(c) for c in CONCEPTS])
         params = list(service._logit_params())
         cached = [service._vec_to_b64(v) for v in vectors]
         service._cache_put(conn, key, cached)
-        service._cache_put(conn, f"logit:{service.SIGLIP_ID}", params)
+        service._cache_put(conn, f"logit:{model}", params)
     if cached is None or params is None:
         return None
     return np.stack([service._b64_to_vec(v) for v in cached]), float(params[0]), float(params[1])
@@ -227,19 +231,23 @@ def detailed_description(caption: str, ocr: str | None, max_words: int, text_lik
 
 
 # --------------------------------------------------------------------------- Florence-2
-def _load_florence(device: str, fp16: bool):
+def _load_florence(device: str, fp16: bool, model_id: str):
     import torch
     from transformers import AutoProcessor, Florence2ForConditionalGeneration
+    from ..ai.model_store import REVISIONS, hub_dir
     dtype = torch.float16 if (fp16 and device == "cuda") else torch.float32
-    processor = AutoProcessor.from_pretrained(CAPTION_MODEL, revision=CAPTION_REVISION)
+    assets = {"revision": REVISIONS[model_id], "cache_dir": hub_dir()}
+    processor = AutoProcessor.from_pretrained(model_id, **assets)
     model = Florence2ForConditionalGeneration.from_pretrained(
-        CAPTION_MODEL, revision=CAPTION_REVISION, dtype=dtype).to(device).eval()
+        model_id, dtype=dtype, **assets).to(device).eval()
     return {"model": model, "proc": processor, "device": device, "dtype": dtype}
 
 
 def florence():
+    from ..ai.model_store import selected
     from ..ai.models import manager
-    return manager().get("florence2", _load_florence, large=True)
+    model_id = selected("captions")
+    return manager().get(model_id, lambda device, fp16: _load_florence(device, fp16, model_id), large=True)
 
 
 def run_florence(images: list, task: str, max_new_tokens: int) -> list[str]:

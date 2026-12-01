@@ -18,7 +18,7 @@ async function req<R>(method: string, path: string, body?: unknown, form?: FormD
       body: form ?? (body !== undefined ? JSON.stringify(body) : undefined),
     });
   } catch {
-    throw new ApiError(0, "Backend unreachable (is it running on port 8765?)");
+    throw new ApiError(0, "Backend unreachable (is it running?)");
   }
   if (!res.ok) {
     let msg = res.statusText || `HTTP ${res.status}`;
@@ -139,7 +139,57 @@ export const api = {
   renameCluster: (id: number, name: string) => patch<T.FaceCluster>(`/people/clusters/${id}`, { name }),
   clusterFaces: (id: number) => get<T.Face[]>(`/people/clusters/${id}/faces`),
   assignFace: (faceId: number, cluster_id: number) => post<T.Face>(`/people/faces/${faceId}/assign`, { cluster_id }),
+
+  // ---- v0.3.0 ----
+  libraries: () => get<T.LibraryList>("/libraries"),
+  createLibrary: (name: string) => post<T.Library>("/libraries", { name }),
+  renameLibrary: (id: string, name: string) => patch<T.Library>(`/libraries/${encodeURIComponent(id)}`, { name }),
+  activateLibrary: (id: string) => post<{ active: string }>(`/libraries/${encodeURIComponent(id)}/activate`),
+  unregisterLibrary: (id: string) => del<void>(`/libraries/${encodeURIComponent(id)}`),
+  crossDupStart: (library_ids: string[], mode: "exact" | "visual") => post<T.Job>("/libraries/cross-duplicates", { library_ids, mode }),
+  crossDupResult: (jobId: number) => get<{ items: T.CrossDupItem[] }>(`/libraries/cross-duplicates/${jobId}`),
+  backups: () => get<T.Backup[]>("/backups"),
+  createBackup: (label?: string) => post<T.Backup>("/backups", label ? { label } : {}),
+  restoreBackup: (name: string) => post<{ restored: string; pre_restore_backup: string }>(`/backups/${encodeURIComponent(name)}/restore`, { confirm: name }),
+
+  aiModels: () => get<T.AiModel[]>("/ai/models"),
+  installModel: (id: string) => post<T.Job>(`/ai/models/${id}/install`),
+  unloadModels: () => post<{ unloaded: string[] }>("/ai/models/unload"),
+  removeModel: (id: string) => del<{ removed: boolean; freed_bytes: number }>(`/ai/models/${id}`),
+  selectModel: (role: string, id: string) => post<T.SettingsMap>("/ai/models/select", { role, id }),
+  aiAnalyze: (content_ids: number[], detailed = true) => post<T.Job>("/ai/analyze", { content_ids, detailed }),
+  explain: (id: number) => get<T.Explain>(`/ai/explain/${id}`),
+  search: (b: { q: string; modes?: T.SearchMode[]; filters?: T.ImageQuery; limit?: number; offset?: number }) => post<T.SearchResult>("/search", b),
+
+  splitCluster: (cid: number, face_ids: number[]) => post<T.FaceCluster>(`/people/clusters/${cid}/split`, { face_ids }),
+  unassignFace: (fid: number) => post<T.Face>(`/people/faces/${fid}/unassign`),
+  ignoreFace: (fid: number, ignored: boolean) => post<T.Face>(`/people/faces/${fid}/ignore`, { ignored }),
+  recluster: () => post<T.Job>("/people/recluster"),
+  clusterSuggestions: (cid: number) => get<T.Face[]>(`/people/clusters/${cid}/suggestions`),
+
+  savedSearches: () => get<T.SavedSearch[]>("/saved-searches"),
+  addSavedSearch: (b: { name: string; kind: string; query: Record<string, unknown>; pinned?: boolean }) => post<T.SavedSearch>("/saved-searches", b),
+  patchSavedSearch: (id: number, b: { name?: string; pinned?: boolean; query?: Record<string, unknown> }) => patch<T.SavedSearch>(`/saved-searches/${id}`, b),
+  deleteSavedSearch: (id: number) => del<void>(`/saved-searches/${id}`),
+
+  workflow: () => get<{ stages: T.WorkflowStages }>("/workflow"),
+  putWorkflow: (stages: T.WorkflowStages) => put<{ stages: T.WorkflowStages }>("/workflow", { stages }),
+  runWorkflow: (source_ids?: number[]) => post<T.Job>("/workflow/run", source_ids ? { source_ids } : {}),
+  reviewQueue: () => get<T.ReviewQueue>("/workflow/review-queue"),
+
+  verifyArchive: (b: T.VerifyStart) => post<T.Job>("/archive/verify", b),
+  verifications: () => get<T.Verification[]>("/archive/verifications"),
+  verification: (id: number) => get<T.Verification>(`/archive/verifications/${id}`),
+  verificationItems: (id: number, status?: string, offset = 0, limit = 200) =>
+    get<{ items: T.VerificationItem[]; total: number }>(`/archive/verifications/${id}/items` + qs({ status, offset, limit })),
+
+  storageSummary: () => get<T.StorageSummary>("/storage/summary"),
+  storageRecs: (offset = 0, limit = 100) => get<T.StorageRecs>("/storage/recommendations" + qs({ offset, limit })),
+  storageClear: (target: T.StorageTarget) => post<{ freed_bytes: number }>("/storage/clear", { target }),
 };
+
+export const verifyCsvUrl = (id: number) => `${BASE}/archive/verifications/${id}/report.csv`;
+export const storageCsvUrl = () => `${BASE}/storage/recommendations.csv`;
 
 export const thumbUrl = (contentId: number) => `${BASE}/thumbs/${contentId}`;
 export const previewUrl = (contentId: number, max = 2048) => `${BASE}/contents/${contentId}/preview?max=${max}`;

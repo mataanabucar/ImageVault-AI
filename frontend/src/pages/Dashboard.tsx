@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
 import type { SystemMetrics } from "../api/types";
 import { NotReady, PageHead, Q, Sparkline, fmtBytes, fmtDate, fmtNum } from "../components/common";
-import { JobProgress, activeJobOf, useJobs } from "../components/jobs";
+import ProcessingPanel, { ReviewQueuePanel } from "../components/ProcessingPanel";
 import { LiveStages } from "../components/PerformanceSettings";
 
 const N = 60;
@@ -22,8 +22,6 @@ function Metric({ label, value, data, max, color }: { label: string; value: stri
 export default function Dashboard() {
   const stats = useQuery({ queryKey: ["stats"], queryFn: api.stats, refetchInterval: 5000, retry: false });
   const sys = useQuery({ queryKey: ["system"], queryFn: api.system, refetchInterval: 2000, retry: false });
-  const jobs = useJobs();
-  const job = activeJobOf(jobs.data);
   const [h, setH] = useState<Hist>({ cpu: [], ram: [], gpu: [], vram: [], disk: [], ips: [] });
   const last = useRef(0);
   useEffect(() => {
@@ -44,6 +42,7 @@ export default function Dashboard() {
   return (
     <div className="page">
       <PageHead title="Dashboard" />
+      <ReviewQueuePanel />
       <Q q={stats}>{(s) => (
         <>
           <div className="tiles">
@@ -61,12 +60,7 @@ export default function Dashboard() {
       )}</Q>
 
       <div className="grid2">
-        <div className="panel">
-          <div className="ph"><h3>Active job</h3></div>
-          <div className="pb">
-            {jobs.isError ? <NotReady error={jobs.error} /> : job ? <JobProgress job={job} /> : <div className="muted">No job running. Start a scan from Sources.</div>}
-          </div>
-        </div>
+        <ProcessingPanel />
         <div className="panel">
           <div className="ph"><h3>System (live, 2 s)</h3>{m && m.loaded_models.length > 0 && <span className="muted">models: {m.loaded_models.join(", ")}</span>}</div>
           <div className="pb">

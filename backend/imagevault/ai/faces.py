@@ -10,8 +10,8 @@ SSD thumbnail. On COCO val2017 people images, 640 px input raised visible-face r
 from __future__ import annotations
 
 import json
+import heapq
 import sqlite3
-import threading
 from pathlib import Path
 
 import numpy as np
@@ -20,11 +20,13 @@ from PIL import Image
 from .. import perf
 from ..config import get_settings
 from ..db.database import transaction, utcnow
+from .model_store import FACES
+from .models import manager, model_session
 
 CLUSTER_THRESHOLD = 0.42
 MIN_FACE_PX = 20
 DEFAULT_MAX_SIDE = 1024
-_local = threading.local()
+MATCH_MARGIN = 0.06
 
 
 def _model_paths() -> tuple[Path, Path]:
@@ -38,13 +40,16 @@ def _model_paths() -> tuple[Path, Path]:
 
 def _models():
     import cv2
-    if not hasattr(_local, "det"):
+
+    def load(_device, _fp16):
         det, rec = _model_paths()
-        _local.det = cv2.FaceDetectorYN.create(str(det), "", (320, 320), 0.8, 0.3, 50)
-        _local.rec = cv2.FaceRecognizerSF.create(str(rec), "")
-    return _local.det, _local.rec
+        return (cv2.FaceDetectorYN.create(str(det), "", (320, 320), 0.8, 0.3, 50),
+                cv2.FaceRecognizerSF.create(str(rec), ""))
+
+    return manager().get(FACES, load)
 
 
+@model_session
 def detect_faces(img: Image.Image) -> list[tuple[list[float], float, np.ndarray | None]]:
     """Return [(normalized bbox, score, 128-d L2-normalized embedding or None)]."""
     det, rec = _models()
@@ -65,6 +70,42 @@ def detect_faces(img: Image.Image) -> list[tuple[list[float], float, np.ndarray 
             emb = v / max(np.linalg.norm(v), 1e-8)
         out.append((bbox, score, emb))
     return out
+
+
+def _iou(a, b):
+    overlap = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1])
+    return overlap / max(area - overlap, 1e-8)
+
+
+def multiscale_faces(image, people_count):
+    detections = [(*d, 1.0) for d in detect_faces(image)]
+    w, h = image.size
+    if get_settings().prefs.face_multiscale and (
+        len(detections) < (people_count or 1) or any(
+            min((box[2] - box[0]) * w, (box[3] - box[1]) * h) < 48 for box, *_ in detections
+        )
+    ):
+        # Four overlapping views retain faces that straddle a tile edge. A single upscale
+        # is cheaper for small inputs.
+        tile_boxes = [(0, 0, w, h)] if max(w, h) <= 512 else [
+            (x, y, x + tw, y + th)
+            for tw, th in [(max(1, w * 3 // 5), max(1, h * 3 // 5))]
+            for x in (0, w - tw) for y in (0, h - th)
+        ]
+        for x, y, end_x, end_y in tile_boxes:
+            tile = image.crop((x, y, end_x, end_y))
+            tw, th = tile.size
+            zoom = min(2.0, 1024 / max(tw, th))
+            tile = tile.resize((max(1, round(zoom * tw)), max(1, round(zoom * th))), Image.Resampling.LANCZOS)
+            for (left, top, right, bottom), score, embedding in detect_faces(tile):
+                box = [(x + left * tw) / w, (y + top * th) / h, (x + right * tw) / w, (y + bottom * th) / h]
+                detections.append((box, score, embedding, zoom))
+    kept = []
+    for result in sorted(detections, key=lambda d: (d[2] is not None, d[1], d[3]), reverse=True):
+        if all(_iou(result[0], other[0]) < 0.4 for other in kept):
+            kept.append(result)
+    return kept
 
 
 def _source_image(conn: sqlite3.Connection, content_id: int, max_side: int, st) -> Image.Image | None:
@@ -115,69 +156,178 @@ def _face_input(conn: sqlite3.Connection, row, st) -> Image.Image | None:
         image = _source_image(conn, row["id"], max_side, st)
         if image is not None:
             return image
-    if not row["thumb_path"]:
-        return None
-    with Image.open(st.data_dir / row["thumb_path"]) as im:
-        return im.convert("RGB")
+    from .service import _thumb
+    return _thumb(st.data_dir, row["thumb_path"])
 
 
-def _centroids(conn: sqlite3.Connection) -> tuple[list[int], np.ndarray]:
-    ids, vecs = [], []
-    for (cid,) in conn.execute("SELECT id FROM face_clusters"):
-        rows = conn.execute("SELECT embedding FROM faces WHERE cluster_id=? AND embedding IS NOT NULL LIMIT 200", (cid,)).fetchall()
-        if not rows:
+def _centroid(conn, cid, before=None):
+    rows = conn.execute(
+        """SELECT f.embedding FROM faces f JOIN face_clusters p ON p.id=f.cluster_id
+           WHERE f.cluster_id=? AND f.ignored=0 AND f.embedding IS NOT NULL
+             AND (? IS NULL OR f.id<? OR f.user_assigned=1 OR p.name IS NOT NULL)
+           ORDER BY f.user_assigned DESC,f.score DESC,f.id LIMIT 200""", (cid, before, before)
+    ).fetchall()
+    if rows:
+        mean = np.stack([np.frombuffer(r[0], np.float32) for r in rows]).mean(axis=0)
+        return mean / max(np.linalg.norm(mean), 1e-8)
+    return None
+
+
+def _shortlist(conn, vectors, before=None):
+    """Compare a bounded face batch against streamed cluster centroids."""
+    if not vectors:
+        return []
+    matrix = np.stack(vectors)
+    results = [[] for _ in vectors]
+    for (cid,) in conn.execute("SELECT id FROM face_clusters ORDER BY id"):
+        centroid = _centroid(conn, cid, before)
+        if centroid is None:
             continue
-        m = np.stack([np.frombuffer(r[0], np.float32) for r in rows]).mean(0)
-        ids.append(cid); vecs.append(m / max(np.linalg.norm(m), 1e-8))
-    return ids, (np.stack(vecs) if vecs else np.zeros((0, 128), np.float32))
+        for i in np.flatnonzero((scores := matrix @ centroid) >= CLUSTER_THRESHOLD):
+            result = results[i]
+            item = (float(scores[i]), cid)
+            if len(result) < 8:
+                heapq.heappush(result, item)
+            else:
+                heapq.heappushpop(result, item)
+    return results
 
 
-def process_contents(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> int:
-    """Detect faces for given contents (id, thumb_path), store, and assign clusters."""
+def _pick_cluster(conn, content_id, scores, fresh, embedding, before=None):
+    eligible = {cid: score for score, cid in scores}
+    for cid, vector in fresh.items():
+        similarity = float(vector @ embedding)
+        if similarity >= CLUSTER_THRESHOLD:
+            eligible[cid] = max(similarity, eligible.get(cid, 0))
+    ranked = [
+        (score, cid) for cid, score in eligible.items()
+        if not conn.execute(
+            """SELECT 1 FROM faces f JOIN face_clusters p ON p.id=f.cluster_id
+               WHERE f.content_id=? AND f.cluster_id=? AND f.ignored=0
+                 AND (? IS NULL OR f.id<? OR f.user_assigned=1 OR p.name IS NOT NULL) LIMIT 1""",
+            (content_id, cid, before, before),
+        ).fetchone()
+    ]
+    best = heapq.nlargest(2, ranked)
+    if best and (len(best) == 1 or best[0][0] - best[1][0] >= MATCH_MARGIN):
+        return best[0][1]
+    return None
+
+
+def _create_cluster(conn):
+    return conn.execute("INSERT INTO face_clusters(name,face_count,created_at) VALUES (NULL,0,?)", (utcnow(),)).lastrowid
+
+
+def process_contents(conn: sqlite3.Connection, rows: list[sqlite3.Row], *, ctx=None) -> int:
+    """Detect and regroup faces while preserving review decisions and named faces."""
     st = get_settings()
-    ids, cents = _centroids(conn)
-    n = 0
-    now = utcnow()
     detected = []
-    # Read and detect outside the write transaction (source reads can be slow on HDDs).
-    for r in rows:
+    for row in rows:
+        if ctx:
+            ctx.check()
         try:
             with perf.stage("faces.load_input"):
-                im = _face_input(conn, r, st)
-            if im is None:
+                image = _face_input(conn, row, st)
+            if image is None:
                 continue
+            count = conn.execute("SELECT people_count FROM contents WHERE id=?", (row["id"],)).fetchone()[0]
             with perf.stage("faces.detect_embed"):
-                detected.append((r, detect_faces(im)))
-        except Exception:
-            continue
+                detected.append((row["id"], multiscale_faces(image, count)))
+        except Exception as exc:
+            if ctx:
+                ctx.error(None, "faces", f"Content {row['id']}: {exc}")
     with transaction(conn):
-        for r, faces in detected:
-            conn.execute("DELETE FROM faces WHERE content_id=? AND user_assigned=0", (r["id"],))
-            for bbox, score, emb in faces:
-                cluster = None
-                if emb is not None:
-                    if len(ids):
-                        sims = cents @ emb
-                        k = int(np.argmax(sims))
-                        if sims[k] >= CLUSTER_THRESHOLD:
-                            cluster = ids[k]
-                    if cluster is None:
-                        cluster = conn.execute("INSERT INTO face_clusters(name, face_count, created_at) VALUES (NULL,0,?)",
-                                               (now,)).lastrowid
-                        ids.append(cluster)
-                        cents = np.vstack([cents, emb[None]])
-                fid = conn.execute("INSERT INTO faces(content_id, bbox_json, score, embedding, cluster_id) VALUES (?,?,?,?,?)",
-                                   (r["id"], json.dumps(bbox), score, emb.tobytes() if emb is not None else None, cluster)).lastrowid
-                if cluster is not None:
-                    conn.execute("UPDATE face_clusters SET cover_face_id=COALESCE(cover_face_id, ?) WHERE id=?", (fid, cluster))
-                n += 1
-            conn.execute("UPDATE contents SET face_count=? WHERE id=?", (len(faces), r["id"]))
+        pending = []
+        for cid, detections in detected:
+            conn.execute("""DELETE FROM faces WHERE content_id=? AND user_assigned=0 AND ignored=0
+                            AND (cluster_id IS NULL OR cluster_id IN (SELECT id FROM face_clusters WHERE name IS NULL))""",
+                         (cid,))
+            kept = [json.loads(r[0]) for r in conn.execute("SELECT bbox_json FROM faces WHERE content_id=?", (cid,))]
+            pending.extend((cid, box, score, emb, scale) for box, score, emb, scale in detections
+                           if all(_iou(box, previous) < 0.4 for previous in kept))
+        scores = iter(_shortlist(conn, [emb for _, _, _, emb, _ in pending if emb is not None]))
+        fresh = {}
+        for cid, box, score, embedding, scale in pending:
+            cluster = None
+            if embedding is not None:
+                cluster = _pick_cluster(conn, cid, next(scores), fresh, embedding)
+                if cluster is None:
+                    cluster = _create_cluster(conn)
+                    fresh[cluster] = embedding
+            conn.execute("INSERT INTO faces(content_id,bbox_json,score,embedding,cluster_id,det_scale) VALUES (?,?,?,?,?,?)",
+                         (cid, json.dumps(box), score, embedding.tobytes() if embedding is not None else None, cluster, scale))
+        for cid, _ in detected:
+            refresh_face_count(conn, cid)
         refresh_cluster_counts(conn)
-    return n
+    return len(pending)
+
+
+def refresh_face_count(conn, cid):
+    conn.execute("UPDATE contents SET face_count=(SELECT count(*) FROM faces WHERE content_id=? AND ignored=0) WHERE id=?",
+                 (cid, cid))
 
 
 def refresh_cluster_counts(conn: sqlite3.Connection) -> None:
-    conn.execute("UPDATE face_clusters SET face_count=(SELECT COUNT(*) FROM faces f WHERE f.cluster_id=face_clusters.id)")
-    conn.execute("DELETE FROM face_clusters WHERE face_count=0 AND name IS NULL")
-    conn.execute("UPDATE face_clusters SET cover_face_id=(SELECT MIN(id) FROM faces f WHERE f.cluster_id=face_clusters.id) "
-                 "WHERE cover_face_id IS NULL OR cover_face_id NOT IN (SELECT id FROM faces)")
+    conn.execute("""UPDATE face_clusters SET face_count=(SELECT COUNT(*) FROM faces f
+                    WHERE f.cluster_id=face_clusters.id AND f.ignored=0)""")
+    conn.execute("""DELETE FROM face_clusters WHERE face_count=0 AND name IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM faces WHERE cluster_id=face_clusters.id)""")
+    conn.execute("""UPDATE face_clusters SET cover_face_id=(
+                    SELECT id FROM faces f WHERE f.cluster_id=face_clusters.id AND f.ignored=0
+                    ORDER BY f.user_assigned DESC,f.score DESC,f.id LIMIT 1)
+                    WHERE cover_face_id IS NULL OR NOT EXISTS (
+                        SELECT 1 FROM faces f WHERE f.id=face_clusters.cover_face_id
+                        AND f.cluster_id=face_clusters.id AND f.ignored=0)""")
+
+
+def recluster(conn, ctx):
+    candidates = """FROM faces f LEFT JOIN face_clusters p ON p.id=f.cluster_id
+                    WHERE f.ignored=0 AND f.user_assigned=0 AND f.embedding IS NOT NULL AND p.name IS NULL"""
+    total = conn.execute(f"SELECT count(*) {candidates}").fetchone()[0]
+    last = done = 0
+    ctx.progress(0, total, stage="faces_recluster")
+    while True:
+        ctx.check()
+        with transaction(conn):
+            rows = conn.execute(f"SELECT f.* {candidates} AND f.id>? ORDER BY f.id LIMIT 64", (last,)).fetchall()
+            if not rows:
+                return
+            vectors = [np.frombuffer(r["embedding"], np.float32) for r in rows]
+            shortlists = _shortlist(conn, vectors, before=rows[0]["id"])
+            fresh = {}
+            for row, vector, shortlist in zip(rows, vectors, shortlists):
+                target = _pick_cluster(conn, row["content_id"], shortlist, fresh, vector, before=row["id"])
+                if target is None:
+                    old = row["cluster_id"]
+                    occupied = old is not None and conn.execute(
+                        "SELECT 1 FROM faces WHERE cluster_id=? AND (id<? OR user_assigned=1) LIMIT 1",
+                        (old, row["id"]),
+                    ).fetchone()
+                    target = old if old is not None and not occupied else _create_cluster(conn)
+                fresh.setdefault(target, vector)
+                conn.execute("UPDATE faces SET cluster_id=? WHERE id=?", (target, row["id"]))
+            refresh_cluster_counts(conn)
+        last = rows[-1]["id"]
+        done += len(rows)
+        ctx.progress(done, total, stage="faces_recluster")
+
+
+def suggestions(conn, cid, limit):
+    centroid = _centroid(conn, cid)
+    if centroid is None:
+        return []
+    rows = conn.execute(
+        """SELECT f.* FROM faces f LEFT JOIN face_clusters p ON p.id=f.cluster_id
+           WHERE f.ignored=0 AND f.user_assigned=0 AND f.embedding IS NOT NULL AND p.name IS NULL
+               AND f.cluster_id IS NOT ? AND NOT EXISTS (
+                   SELECT 1 FROM faces same WHERE same.cluster_id=? AND same.content_id=f.content_id AND same.ignored=0)""",
+        (cid, cid),
+    )
+
+    def ranked():
+        for row in rows:
+            similarity = float(centroid @ np.frombuffer(row["embedding"], np.float32))
+            if similarity >= CLUSTER_THRESHOLD:
+                yield row, similarity
+
+    return heapq.nlargest(limit, ranked(), key=lambda hit: (hit[1], -hit[0]["id"]))

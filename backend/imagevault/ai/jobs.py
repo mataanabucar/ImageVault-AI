@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 from ..config import get_settings
-from ..db.database import connect, log_activity
-from ..jobs.context import JobContext
+import json
+from contextlib import closing
+
+from ..db.database import connect, log_activity, transaction
+from ..jobs.context import JobCancelled, JobContext
 from ..jobs.registry import register
 from .categories import seed_categories
 
@@ -15,12 +18,13 @@ _PENDING = """SELECT c.id, c.thumb_path FROM contents c
 
 @register("ai")
 def run_ai(ctx: JobContext) -> None:
-    from . import faces, service
+    from . import faces, service, text
     from .models import manager
     st = get_settings()
-    conn = connect(st.db_path)
+    conn = connect(ctx.db_path)
     try:
         seed_categories(conn)
+        text.ensure_index_tracking(conn)
         if ctx.params.get("rescore"):
             n = service.rescore_all(conn, ctx)
             log_activity(conn, "info", "ai", f"Categories re-applied to {n} images from stored embeddings")
@@ -39,26 +43,128 @@ def run_ai(ctx: JobContext) -> None:
             if not rows:
                 break
             try:
-                n = service.analyze_batch(conn, rows, do_people=ctx.params.get("people", True))
+                mode = "fast" if st.prefs.ai_mode == "balanced" else st.prefs.ai_mode
+                service.analyze_batch(conn, rows, do_people=ctx.params.get("people", True), mode=mode, ctx=ctx)
+            except JobCancelled:
+                raise
             except Exception as e:  # never loop forever on one bad batch
                 ctx.error(None, "classify", f"{type(e).__name__}: {e}")
-                conn.executemany("UPDATE contents SET ai_status='error' WHERE id=?", [(r["id"],) for r in rows])
-                n = len(rows)
+                with transaction(conn):
+                    conn.executemany("UPDATE contents SET ai_status='error' WHERE id=?", ((r["id"],) for r in rows))
             done += len(rows)
             ctx.progress(done, total, stage="classify", add_done=0)
-        if ctx.params.get("faces", st.prefs.face_grouping_enabled):
+        if ctx.params.get("faces", st.prefs.face_grouping_enabled) and st.prefs.ai_mode != "fast":
             # Duplicate-aware: a redundant copy in a verified duplicate group shows the same faces as
             # its kept original, so it is not detected (and clustered) a second time.
-            rows = conn.execute(_PENDING.format(cond="""c.face_count IS NULL AND COALESCE(c.people_count,0)>0
+            condition = """c.face_count IS NULL AND COALESCE(c.people_count,0)>0
                 AND NOT EXISTS (SELECT 1 FROM dup_members m JOIN dup_groups g ON g.id=m.group_id
                                 WHERE m.content_id=c.id AND m.role='duplicate' AND g.kind='visual'
-                                AND g.status IN ('confirmed','reviewed'))"""), (10**12,)).fetchall()
-            ctx.progress(0, len(rows), stage="faces")
-            for i in range(0, len(rows), 64):
+                                AND g.status IN ('confirmed','reviewed'))"""
+            total_faces = conn.execute("SELECT count(*) FROM (" + _PENDING.format(cond=condition) + ")", (10**12,)).fetchone()[0]
+            ctx.progress(0, total_faces, stage="faces")
+            last = done_faces = 0
+            while True:
                 ctx.check()
-                faces.process_contents(conn, rows[i:i + 64])
-                ctx.progress(min(i + 64, len(rows)), len(rows), stage="faces")
+                sql = _PENDING.format(cond=f"c.id>? AND {condition}")
+                rows = conn.execute(sql, (last, 64)).fetchall()
+                if not rows:
+                    break
+                faces.process_contents(conn, rows, ctx=ctx)
+                last = rows[-1]["id"]
+                done_faces += len(rows)
+                ctx.progress(done_faces, total_faces, stage="faces")
         log_activity(conn, "info", "ai", f"AI analysis finished: {done} images on {manager().device}")
+        if st.prefs.ai_mode == "balanced" and st.prefs.ocr_enabled:
+            run_text_analysis(ctx, kind="ai_ocr", all_images=False)
+        if st.prefs.ai_mode != "fast" and st.prefs.captions_for_search:
+            run_text_analysis(ctx, kind="ai_captions")
     finally:
         manager().unload_all()  # free VRAM for other work (one large model at a time)
         conn.close()
+
+
+@register("ai_ocr")
+@register("ai_captions")
+@register("ai_detailed")
+def run_text_analysis(ctx: JobContext, *, kind=None, all_images=None) -> None:
+    from ..naming.describe import is_text_like
+    from ..naming.service import primary_categories
+    from . import service, text
+    from .models import manager, model_lock
+
+    st = get_settings()
+    job_kind = kind or ctx.kind
+    all_images = st.prefs.ocr_all_images if all_images is None else all_images
+    selection = ctx.params.get("content_ids")
+    criteria = ["c.id>?"]
+    args = []
+    if selection is not None:
+        criteria.append("c.id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(selection))
+    query = _PENDING.format(cond=" AND ".join(criteria))
+    with closing(connect(ctx.db_path)) as conn:
+        seed_categories(conn)
+        text.ensure_index_tracking(conn)
+        total = conn.execute(f"SELECT count(*) FROM ({query})", (0, *args, 10**12)).fetchone()[0]
+        last = done = 0
+        try:
+            while True:
+                ctx.check()
+                rows = conn.execute(query, (last, *args, 16)).fetchall()
+                if not rows:
+                    break
+                ids = [r["id"] for r in rows]
+                with model_lock:
+                    if job_kind == "ai_detailed":
+                        try:
+                            service.analyze_batch(conn, rows, mode="advanced", detailed=True,
+                                                  recheck_all=ctx.params.get("detailed", True), ctx=ctx)
+                        except JobCancelled:
+                            raise
+                        except Exception as exc:
+                            for row in rows:
+                                ctx.error(None, "ai_detailed", f"Content {row['id']}: {exc}")
+                    else:
+                        kind = "caption" if job_kind == "ai_captions" else "ocr"
+                        if kind == "ocr" and selection is None and not all_images:
+                            categories = primary_categories(conn, ids, include_rules=True)
+                            rows = [r for r in rows if is_text_like(categories.get(r["id"], []),
+                                                                   text.cached_text(conn, r["id"], "caption") or "")]
+                        targets = [r["id"] for r in rows]
+                        imgs = [service._thumb(st.data_dir, r["thumb_path"]) for r in rows]
+                        for cid, im in zip(targets, imgs):
+                            if im is None and text.cached_text(conn, cid, kind) is None:
+                                ctx.error(None, kind, f"Thumbnail unavailable for content {cid}")
+                        text.extract(conn, targets, imgs, kind, force=not ctx.params.get("only_missing", True), ctx=ctx)
+                last = ids[-1]
+                done += len(ids)
+                with transaction(conn):
+                    text.refresh_index(conn, ids)
+                    conn.executemany("DELETE FROM ai_index_dirty WHERE content_id=?", ((cid,) for cid in ids))
+                ctx.progress(done, total, stage=job_kind)
+        finally:
+            manager().unload_all()
+
+
+@register("search_index")
+def run_search_index(ctx: JobContext) -> None:
+    from .text import update_index
+    with closing(connect(ctx.db_path)) as conn:
+        update_index(conn, ctx.params.get("content_ids"), only_missing=ctx.params.get("only_missing", True), ctx=ctx)
+
+
+@register("model_install")
+def run_model_install(ctx: JobContext) -> None:
+    from .model_store import install
+    ctx.check()
+    ctx.progress(0, 1, stage="model_install")
+    install(ctx.params["id"], ctx)
+    ctx.check()
+    ctx.progress(1, 1, stage="model_install")
+
+
+@register("faces_recluster")
+def run_faces_recluster(ctx: JobContext) -> None:
+    from .faces import recluster
+    with closing(connect(ctx.db_path)) as conn:
+        recluster(conn, ctx)

@@ -7,11 +7,20 @@ from __future__ import annotations
 import gc
 import os
 import threading
+from functools import wraps
 from typing import Any, Callable
 
 from ..config import get_settings
 
-_lock = threading.RLock()
+model_lock = threading.RLock()
+
+
+def model_session(fn):
+    @wraps(fn)
+    def locked(*args, **kwargs):
+        with model_lock:
+            return fn(*args, **kwargs)
+    return locked
 
 
 class ModelManager:
@@ -44,7 +53,7 @@ class ModelManager:
         return list(self._models)
 
     def get(self, name: str, loader: Callable[[str, bool], Any], *, large: bool = False) -> Any:
-        with _lock:
+        with model_lock:
             if name in self._models:
                 return self._models[name]
             if large and self._large and self._large != name:
@@ -66,15 +75,19 @@ class ModelManager:
             return m
 
     def unload(self, name: str) -> None:
-        with _lock:
-            self._models.pop(name, None)
+        with model_lock:
+            if self._models.pop(name, None) is None:
+                return
             if self._large == name:
                 self._large = None
             self.free_cuda()
 
     def unload_all(self) -> None:
-        for n in list(self._models):
-            self.unload(n)
+        with model_lock:
+            names = self.loaded()
+            for n in names:
+                self.unload(n)
+            return names
 
     @staticmethod
     def free_cuda() -> None:

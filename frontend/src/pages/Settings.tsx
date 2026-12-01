@@ -1,43 +1,11 @@
-import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
-import type { SettingsMap } from "../api/types";
-import { Badge, NotReady, PageHead, Q, errMsg, fmtBytes, fmtDate, useTheme, useToast } from "../components/common";
+import { Badge, NotReady, PageHead, Q, fmtBytes, fmtDate, useTheme } from "../components/common";
 import ResetPanel from "../components/ResetPanel";
-import { ModelsPanel, PerformancePanel, ResourceControls } from "../components/PerformanceSettings";
-
-function SettingField({ k, v, onChange }: { k: string; v: unknown; onChange: (v: unknown) => void }) {
-  const label = k.replace(/_/g, " ");
-  if (typeof v === "boolean") return <label className="chk"><input type="checkbox" checked={v} onChange={(e) => onChange(e.target.checked)} /> {label}</label>;
-  if (typeof v === "number") return <label className="field">{label}<input type="number" step="any" value={v} onChange={(e) => onChange(e.target.value === "" ? 0 : Number(e.target.value))} /></label>;
-  if (typeof v === "string") return <label className="field">{label}<input value={v} onChange={(e) => onChange(e.target.value)} /></label>;
-  return <label className="field">{label} (JSON)<input value={JSON.stringify(v)} onChange={(e) => { try { onChange(JSON.parse(e.target.value)); } catch { /* ignore partial input */ } }} /></label>;
-}
-
-function SettingsForm() {
-  const qc = useQueryClient();
-  const toast = useToast();
-  const q = useQuery({ queryKey: ["settings"], queryFn: api.settings, retry: false });
-  const [draft, setDraft] = useState<SettingsMap>({});
-  useEffect(() => { if (q.data) setDraft(q.data); }, [q.data]);
-  const save = useMutation({
-    mutationFn: () => {
-      const changed: SettingsMap = {};
-      for (const [k, v] of Object.entries(draft)) if (JSON.stringify(v) !== JSON.stringify(q.data?.[k])) changed[k] = v;
-      return api.putSettings(changed);
-    },
-    onSuccess: (d) => { qc.setQueryData(["settings"], d); toast("ok", "Settings saved"); },
-    onError: (e) => toast("err", errMsg(e)),
-  });
-  return (
-    <div className="panel">
-      <div className="ph"><h3>Resource limits and preferences</h3><div className="grow" /><button className="btn primary" disabled={save.isPending || !q.data} onClick={() => save.mutate()}>Save</button></div>
-      <div className="pb">
-        <Q q={q}>{() => <div className="form-grid">{Object.entries(draft).map(([k, v]) => <SettingField key={k} k={k} v={v} onChange={(nv) => setDraft({ ...draft, [k]: nv })} />)}</div>}</Q>
-      </div>
-    </div>
-  );
-}
+import { PerformancePanel, ResourceControls } from "../components/PerformanceSettings";
+import ModelManager from "../components/ModelManager";
+import { PresetsPanel, SettingsControls, WorkflowPanel } from "../components/SettingsControls";
 
 function Hardware() {
   const sys = useQuery({ queryKey: ["system"], queryFn: api.system, retry: false, refetchInterval: 5000 });
@@ -117,10 +85,12 @@ export default function SettingsPage() {
         <button className={`btn ${theme === "dark" ? "active" : ""}`} onClick={() => setTheme("dark")}>Dark</button>
         <button className={`btn ${theme === "light" ? "active" : ""}`} onClick={() => setTheme("light")}>Light</button>
       </div></div>
+      <PresetsPanel />
+      <WorkflowPanel />
+      <ModelManager />
       <PerformancePanel />
       <ResourceControls />
-      <ModelsPanel />
-      <details className="panel"><summary className="ph" style={{ cursor: "pointer" }}><h3>Advanced settings (all values)</h3></summary><SettingsForm /></details>
+      <SettingsControls />
       <Hardware />
       <ActivityLog />
       <JobErrorsPanel />

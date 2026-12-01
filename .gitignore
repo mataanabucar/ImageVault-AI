@@ -10,3 +10,5 @@ fixtures_out/
 .pytest_tmp/
 data_backup_*/
 data-dev/
+fixtures_out_200/
+frontend/e2e-out/

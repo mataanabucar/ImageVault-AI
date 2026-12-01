@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from queue import Queue
 from threading import Event, Lock, Thread
 
@@ -110,6 +110,8 @@ class JobRunner:
                 """UPDATE jobs SET state='interrupted',finished_at=?
                    WHERE state IN ('running','paused','cancelling')""", (utcnow(),)
             )
+            conn.execute("""UPDATE archive_verifications SET state='failed',finished_at=?
+                            WHERE state='running'""", (utcnow(),))
             conn.execute("UPDATE sources SET status='idle' WHERE status='scanning'")
             for row in conn.execute("SELECT id FROM jobs WHERE state='queued' ORDER BY id"):
                 self._queue.put(row["id"])
@@ -218,6 +220,18 @@ _runner = None
 _runner_lock = Lock()
 
 
+@contextmanager
+def idle_runner():
+    """Prevent job submissions and starts while library data is being replaced."""
+    runner = get_runner()
+    with _runner_lock, runner._lock, closing(connect(runner.db_path)) as conn:
+        if runner is not _runner or runner._stopping or conn.execute(
+            "SELECT 1 FROM jobs WHERE state IN ('queued','running','paused','cancelling') LIMIT 1"
+        ).fetchone():
+            raise InvalidJobState("Finish or cancel active jobs first")
+        yield
+
+
 def get_runner():
     global _runner
     with _runner_lock:
@@ -229,9 +243,9 @@ def get_runner():
         return _runner
 
 
-def stop_runner(runner):
+def stop_runner(runner=None):
     global _runner
     with _runner_lock:
-        if _runner is runner:
-            runner.shutdown()
+        if _runner is not None and (runner is None or _runner is runner):
+            _runner.shutdown()
             _runner = None

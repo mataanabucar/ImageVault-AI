@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, previewUrl } from "../api/client";
 import type { ImageDetail } from "../api/types";
+import ExplainPanel from "./ExplainPanel";
 import { Badge, Dialog, NotReady, fmtBytes, fmtDate, fmtDims, fmtScore } from "./common";
 
 function KV({ k, v }: { k: string; v: React.ReactNode }) {
@@ -53,6 +54,7 @@ function Detail({ d }: { d: ImageDetail }) {
             </div>))}
           </div>)}
       </div>
+      <ExplainPanel key={d.content_id} contentId={d.content_id} />
       <div className="sec"><h3>Capture / camera</h3>
         <dl>
           <KV k="Captured" v={d.capture_time ? fmtDate(d.capture_time) : null} />

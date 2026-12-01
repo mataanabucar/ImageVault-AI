@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import io
+import json
 import sqlite3
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ...config import get_settings
+from ...db.database import transaction
 from ..deps import get_conn
 from ..schemas import AiStatus, ImageQuery, Job
 
@@ -28,12 +30,33 @@ class SemanticIn(BaseModel):
     limit: int = 200
 
 
+class AnalyzeIn(BaseModel):
+    content_ids: list[int] = Field(min_length=1)
+    detailed: bool = True
+
+
+class ModelSelection(BaseModel):
+    role: Literal["classifier", "captions"]
+    id: str
+
+
+class SearchIn(BaseModel):
+    q: str = ""
+    modes: list[Literal["visual", "text", "metadata", "people"]] = Field(
+        default_factory=lambda: ["visual", "text", "metadata", "people"])
+    filters: ImageQuery = Field(default_factory=ImageQuery)
+    limit: int = Field(200, ge=1, le=1000)
+    offset: int = Field(0, ge=0)
+
+
 @router.get("/ai/status", response_model=AiStatus)
 def ai_status(conn: sqlite3.Connection = Depends(get_conn)):
     from ...ai.models import manager
-    from ...ai.service import SIGLIP_ID
+    from ...ai.model_store import selected
+    from ...ai.service import embedding_key
     m = manager()
-    emb = conn.execute("SELECT COUNT(*) FROM embeddings WHERE model=?", (SIGLIP_ID,)).fetchone()[0]
+    model = selected("classifier", conn)
+    emb = conn.execute("SELECT COUNT(*) FROM embeddings WHERE model=?", (embedding_key(conn),)).fetchone()[0]
     pending = conn.execute("SELECT COUNT(*) FROM contents WHERE decode_status='ok' AND ai_status='pending'").fetchone()[0]
     faces = conn.execute("SELECT COUNT(*) FROM faces").fetchone()[0]
     clusters = conn.execute("SELECT COUNT(*) FROM face_clusters").fetchone()[0]
@@ -44,19 +67,108 @@ def ai_status(conn: sqlite3.Connection = Depends(get_conn)):
             device = "cuda" if (torch.cuda.is_available() and get_settings().limits.allow_gpu) else "cpu"
         except Exception:
             pass
-    return AiStatus(device=device, model=SIGLIP_ID, model_loaded="siglip2" in m.loaded(), embedded=emb,
+    return AiStatus(device=device, model=model, model_loaded=model in m.loaded(), embedded=emb,
                     pending=pending, faces_detected=faces, face_clusters=clusters,
                     fp16=get_settings().limits.use_fp16 and device == "cuda", batch_size=m.batch_size)
 
 
 @router.post("/ai/run", response_model=Job)
 def ai_run(body: AiRunIn = AiRunIn()):
-    from ...jobs.runner import get_runner
     params = body.model_dump()
     if params["faces"] is None:
         params["faces"] = get_settings().prefs.face_grouping_enabled
-    job_id = get_runner().submit("ai", params)
-    return get_runner().get_job(job_id)
+    return submit_job("ai", params)
+
+
+def submit_job(kind, params):
+    from ...jobs.runner import get_runner
+    runner = get_runner()
+    return runner.get_job(runner.submit(kind, params))
+
+
+@router.get("/ai/models")
+def list_models(conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai.model_store import overview
+    return overview(conn)
+
+
+@router.post("/ai/models/unload")
+def unload_models():
+    from ...ai.models import manager
+    return {"unloaded": manager().unload_all()}
+
+
+@router.post("/ai/models/select")
+def select_model(body: ModelSelection, conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai import model_store, registry
+    from ...ai.models import manager, model_lock
+
+    entry = registry.get(body.id)
+    if entry is None or entry["role"] != body.role or body.id not in model_store.REVISIONS:
+        raise HTTPException(422, "Model is not supported for this role")
+    if not model_lock.acquire(blocking=False):
+        raise HTTPException(409, "AI is using the models")
+    try:
+        if not model_store.installed(body.id):
+            raise HTTPException(409, "Install this model before selecting it")
+        previous = model_store.selected(body.role, conn)
+        if previous != body.id:
+            with transaction(conn):
+                if conn.execute("SELECT 1 FROM jobs WHERE state IN ('running','paused','cancelling') LIMIT 1").fetchone():
+                    raise HTTPException(409, "Finish the active job before changing models")
+                conn.execute(
+                    """INSERT INTO settings(key,value_json) VALUES (?,?)
+                       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json""",
+                    (f"ai_model:{body.role}", json.dumps(body.id)),
+                )
+                if body.role == "classifier":
+                    conn.execute("UPDATE contents SET ai_status='pending' WHERE decode_status='ok' AND ai_model IS NOT NULL")
+            manager().unload(previous)
+        return {**get_settings().to_public_dict(), "models": {role: model_store.selected(role, conn)
+                                                             for role in model_store.DEFAULTS}}
+    finally:
+        model_lock.release()
+
+
+@router.post("/ai/models/{model_id:path}/install", response_model=Job)
+def install_model(model_id: str):
+    from ...ai import model_store, registry
+    if registry.get(model_id) is None:
+        raise HTTPException(404, "Unknown model")
+    if not model_store.installable(model_id):
+        raise HTTPException(422, "Model is not supported for installation")
+    return submit_job("model_install", {"id": model_id})
+
+
+@router.delete("/ai/models/{model_id:path}")
+def remove_model(model_id: str, conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai import model_store, registry
+    if registry.get(model_id) is None:
+        raise HTTPException(404, "Unknown model")
+    try:
+        return model_store.remove(conn, model_id)
+    except PermissionError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/ai/analyze", response_model=Job)
+def analyze(body: AnalyzeIn):
+    return submit_job("ai_detailed", body.model_dump())
+
+
+@router.get("/ai/explain/{content_id}")
+def explain(content_id: int, conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai.service import explain as explain_content
+    result = explain_content(conn, content_id)
+    if result is None:
+        raise HTTPException(404, "Content not found")
+    return result
+
+
+@router.post("/search")
+def search(body: SearchIn, conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai.search import search as unified_search
+    return unified_search(conn, body.q.strip(), set(body.modes), body.filters, body.limit, body.offset)
 
 
 def _hits_to_page(conn, hits: list[tuple[int, float]], flt: Optional[ImageQuery], limit: int):

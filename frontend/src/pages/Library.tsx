@@ -5,6 +5,7 @@ import Gallery from "../components/Gallery";
 import FilterPanel from "../components/FilterPanel";
 import DetailsPanel from "../components/DetailsPanel";
 import { BulkBar, useImageBrowser } from "../components/bulk";
+import SavedSearches from "../components/SavedSearches";
 import { NotReady, fmtNum } from "../components/common";
 
 export function queryFromParams(sp: URLSearchParams): ImageQuery {
@@ -42,6 +43,10 @@ export default function Library() {
           <label className="row muted">Size <input type="range" min={90} max={320} value={size} onChange={(e) => setSize(Number(e.target.value))} /></label>
           <button className={`btn sm ${detail ? "active" : ""}`} onClick={() => setDetail(!detail)}>Details</button>
           <span className="faint">Arrows move, Space select, Shift/Ctrl-click multi, Enter details, Esc clear</span>
+        </div>
+        <div style={{ padding: "3px 8px", borderBottom: "1px solid var(--line)" }}>
+          <SavedSearches kind="gallery" current={() => ({ ...query })}
+            onApply={(sv) => { setQuery({ sort: "capture_desc", ...(sv.query as ImageQuery) }); setSelected(new Set()); }} />
         </div>
         {selected.size > 0 && <BulkBar items={items} selected={selected} clear={() => setSelected(new Set())} />}
         {q.isError ? <div style={{ padding: 10 }}><NotReady error={q.error} /></div> : (

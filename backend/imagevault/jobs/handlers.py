@@ -8,7 +8,7 @@ logger = logging.getLogger(__name__)
 
 
 def load_all():
-    for name in ("dedup", "export", "ai", "naming"):
+    for name in ("dedup", "export", "ai", "naming", "archive"):
         module = f"imagevault.{name}.jobs"
         try:
             import_module(module)
@@ -16,4 +16,6 @@ def load_all():
             if exc.name != module:
                 logger.warning("Could not load %s: %s", module, exc)
     from .. import performance
+    from .. import workflow  # noqa: F401
+    from . import cross_library  # noqa: F401
     performance.register_jobs()

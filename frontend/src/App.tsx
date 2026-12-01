@@ -1,6 +1,6 @@
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, Copy, GalleryVerticalEnd, HardDrive, LayoutDashboard, PackageCheck, Search, Settings as Cog, ShieldOff, Tags, Users, Sun, Moon, Vault } from "lucide-react";
+import { Activity, Copy, Database, Library as LibIcon, GalleryVerticalEnd, HardDrive, LayoutDashboard, PackageCheck, Search, Settings as Cog, ShieldOff, Tags, Users, Sun, Moon, Vault } from "lucide-react";
 import { api } from "./api/client";
 import { Badge, JOB_STATE_KIND, useTheme } from "./components/common";
 import { JobControls, activeJobOf, useJobs } from "./components/jobs";
@@ -15,6 +15,9 @@ import SearchPage from "./pages/Search";
 import Exclusions from "./pages/Exclusions";
 import Consolidation from "./pages/Consolidation";
 import SettingsPage from "./pages/Settings";
+import LibrariesPage from "./pages/Libraries";
+import StoragePage from "./pages/Storage";
+import LibrarySwitcher from "./components/LibrarySwitcher";
 
 const NAV = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
@@ -26,6 +29,8 @@ const NAV = [
   { to: "/search", label: "Search", icon: Search },
   { to: "/exclusions", label: "Exclusions", icon: ShieldOff },
   { to: "/consolidation", label: "Consolidation", icon: PackageCheck },
+  { to: "/storage", label: "Storage", icon: Database },
+  { to: "/libraries", label: "Libraries", icon: LibIcon },
   { to: "/settings", label: "Settings & Activity", icon: Cog },
 ];
 
@@ -52,6 +57,7 @@ export default function App() {
     <div className="shell">
       <div className="topbar">
         <div className="brand"><Vault size={16} /> ImageVault AI</div>
+        <LibrarySwitcher />
         <TopJob />
         <div className="grow" />
         <button className="btn ghost sm" title="Toggle theme" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>
@@ -77,6 +83,8 @@ export default function App() {
           <Route path="/search" element={<SearchPage />} />
           <Route path="/exclusions" element={<Exclusions />} />
           <Route path="/consolidation" element={<Consolidation />} />
+          <Route path="/storage" element={<StoragePage />} />
+          <Route path="/libraries" element={<LibrariesPage />} />
           <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/dashboard" replace />} />
         </Routes>

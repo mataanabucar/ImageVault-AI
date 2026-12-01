@@ -106,16 +106,16 @@ def _date_parts(capture_time):
     return day, day[:4], day[5:7]
 
 
-def primary_categories(conn, ids) -> dict[int, list[str]]:
+def primary_categories(conn, ids, *, include_rules=False) -> dict[int, list[str]]:
     """Content categories usable in names: user/AI assignments, not rejected, no system or
     path-rule categories (e.g. 'Downloaded images' describes provenance, not content)."""
     out: dict[int, list[str]] = {}
     for row in conn.execute(f"""
         SELECT a.content_id,c.name FROM content_categories a JOIN categories c ON c.id=a.category_id
         WHERE a.content_id IN ({','.join('?' * len(ids))}) AND a.state<>'rejected' AND c.enabled=1
-          AND c.kind<>'system' AND a.source<>'rule'
+          AND c.kind<>'system' AND (a.source<>'rule' OR ?)
         ORDER BY a.content_id,(a.source='user') DESC,(a.state='confirmed') DESC,a.score DESC,c.name
-    """, ids):
+    """, (*ids, include_rules)):
         out.setdefault(row[0], []).append(row[1])
     return out
 
@@ -126,7 +126,7 @@ def identified_people(conn, ids) -> dict[int, str]:
     out: dict[int, list[str]] = {}
     for row in conn.execute(f"""
         SELECT f.content_id,fc.name FROM faces f JOIN face_clusters fc ON fc.id=f.cluster_id
-        WHERE f.content_id IN ({','.join('?' * len(ids))}) AND length(trim(coalesce(fc.name,'')))>0
+        WHERE f.content_id IN ({','.join('?' * len(ids))}) AND f.ignored=0 AND length(trim(coalesce(fc.name,'')))>0
         ORDER BY f.content_id,f.user_assigned DESC,f.score DESC,fc.name
     """, ids):
         names = out.setdefault(row[0], [])
@@ -149,6 +149,8 @@ def _generator(options):
 def apply_names(conn, export_id: int, *, job_id: int | None = None) -> NamingSummary:
     """Recompute every planned item's filename from cached descriptions, then resolve collisions
     deterministically (manual names first, then plan order) against the plan and the disk."""
+    from ..ai.text import cached_text
+
     export = _export(conn, export_id)
     require_editable(conn, export, job_id=job_id)
     options = options_of(export)
@@ -176,6 +178,17 @@ def apply_names(conn, export_id: int, *, job_id: int | None = None) -> NamingSum
                     if template and options.mode == "detailed" else main)
             cats = primary_categories(conn, ids) if template else {}
             people = identified_people(conn, ids) if template else {}
+            if template and ("{description}" in template or "{text}" in template):
+                for key in ids:
+                    if key in main and main[key]["status"] == "error":
+                        continue
+                    ocr = cached_text(conn, key, "ocr", any_model=True)
+                    caption = cached_text(conn, key, "caption") if options.mode == "detailed" else None
+                    if caption is not None or ocr:
+                        record = dict(main.get(key) or {})
+                        description = describe.detailed_description(caption, ocr, options.max_words, bool(ocr)) if caption is not None else ""
+                        main[key] = {"status": "ok", "ocr_text": ocr,
+                                     "description": description or record.get("description") or describe.clean_ocr(ocr)}
             updates = []
             for row in rows:
                 sequence += 1
@@ -435,8 +448,9 @@ def generate(conn, ctx, export_id: int, *, force: bool = False, item_ids: list[i
     """Describe the selected unique export images (never omitted duplicate copies), cache the
     descriptions and re-apply filenames. Per-image AI failures fall back to the fast description
     or the original name; they never fail the job."""
-    from ..ai.models import manager
-    from ..ai.service import SIGLIP_ID, _thumb
+    from ..ai.model_store import selected
+    from ..ai.models import manager, model_lock
+    from ..ai.service import embedding_key, _thumb
 
     export = _export(conn, export_id)
     require_editable(conn, export, job_id=ctx.job_id or None)
@@ -451,11 +465,13 @@ def generate(conn, ctx, export_id: int, *, force: bool = False, item_ids: list[i
     _set_stats(conn, export_id, stats)
     try:
         matrix = None
-        try:
-            if conn.execute("SELECT 1 FROM embeddings WHERE model=? LIMIT 1", (SIGLIP_ID,)).fetchone():
-                matrix = describe.concept_matrix(conn, allow_model=True)
-        except Exception as exc:  # no SigLIP available: categories and people only
-            stats["model_error"] = f"concepts unavailable: {type(exc).__name__}: {exc}"
+        with model_lock:
+            model = embedding_key(conn)
+            try:
+                if conn.execute("SELECT 1 FROM embeddings WHERE model=? LIMIT 1", (model,)).fetchone():
+                    matrix = describe.concept_matrix(conn, allow_model=True)
+            except Exception as exc:  # no SigLIP available: categories and people only
+                stats["model_error"] = f"concepts unavailable: {type(exc).__name__}: {exc}"
         stats["concepts"] = matrix is not None
         for start in range(0, len(targets), _CHUNK):
             ctx.check()
@@ -466,7 +482,7 @@ def generate(conn, ctx, export_id: int, *, force: bool = False, item_ids: list[i
             if matrix is not None:
                 import numpy as np
                 for row in conn.execute(f"""SELECT content_id,vector FROM embeddings WHERE model=?
-                                            AND content_id IN ({','.join('?' * len(ids))})""", (SIGLIP_ID, *ids)):
+                                            AND content_id IN ({','.join('?' * len(ids))})""", (model, *ids)):
                     vectors[row[0]] = np.frombuffer(row[1], np.float16).astype(np.float32)
             now = utcnow()
             rows = []
@@ -490,7 +506,7 @@ def generate(conn, ctx, export_id: int, *, force: bool = False, item_ids: list[i
         raise
     finally:
         if detailed:
-            manager().unload("florence2")
+            manager().unload(selected("captions", conn))
         stats["seconds"] = round(time.monotonic() - started, 2)
         work = stats["generated"] + stats["failed"]
         stats["images_per_second"] = round(work / stats["seconds"], 2) if work and stats["seconds"] else None
@@ -501,7 +517,9 @@ def generate(conn, ctx, export_id: int, *, force: bool = False, item_ids: list[i
 
 
 def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, settings):
-    from ..ai.models import manager
+    from ..ai.model_store import selected
+    from ..ai.models import manager, model_lock
+    from ..ai.text import cached_text, store_text
 
     ids = [r["content_id"] for r in targets]
     cached = set()
@@ -512,13 +530,14 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
             AND content_id IN ({','.join('?' * len(part))})""", (describe.detailed_generator(), *part))}
     todo = [r for r in targets if force or r["content_id"] not in cached]
     stats["cached"] = len(targets) - len(todo)
-    stats["model"] = describe.CAPTION_MODEL
+    stats["model"] = selected("captions", conn)
     ctx.progress(offset + stats["cached"], stage="caption")
     if not todo:
         return
     try:
-        manager().pick_device()
-        describe.florence()
+        if force or any(cached_text(conn, r["content_id"], "caption") is None for r in todo):
+            manager().pick_device()
+            describe.florence()
     except Exception as exc:
         stats["model_error"] = f"{type(exc).__name__}: {exc}"
         now = utcnow()
@@ -544,10 +563,13 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
             else:
                 images.append(image)
                 keys.append(r["content_id"])
-        captions = _safe_batch(describe.caption_images, images)
-        text_like = [i for i, (k, c) in enumerate(zip(keys, captions))
-                     if c is not None and describe.is_text_like(cats.get(k, []), c)]
-        ocr = dict(zip(text_like, _safe_batch(describe.ocr_images, [images[i] for i in text_like])))
+        with model_lock:
+            captions = _reuse_text(conn, keys, images, describe.caption_images, "caption", force)
+            text_like = [i for i, (k, c) in enumerate(zip(keys, captions))
+                         if c is not None and (settings.prefs.ocr_all_images or cached_text(conn, k, "ocr") is not None
+                                               or describe.is_text_like(cats.get(k, []), c))]
+            ocr = dict(zip(text_like, _reuse_text(conn, [keys[i] for i in text_like], [images[i] for i in text_like],
+                                                describe.ocr_images, "ocr", force)))
         for i, (key, caption) in enumerate(zip(keys, captions)):
             if caption is None:
                 results[key] = describe.Description("error", error="caption generation failed")
@@ -559,6 +581,11 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
         now = utcnow()
         with transaction(conn):
             _store(conn, [_row(k, describe.detailed_generator(), d, now) for k, d in results.items()])
+            for i, key in enumerate(keys):
+                if captions[i] is not None:
+                    store_text(conn, key, "caption", captions[i])
+                if ocr.get(i) is not None:
+                    store_text(conn, key, "ocr", ocr[i])
         stats["generated"] += sum(d.status != "error" for d in results.values())
         stats["failed"] += sum(d.status == "error" for d in results.values())
         stats["ocr"] += sum(1 for v in ocr.values() if v)
@@ -567,6 +594,15 @@ def _detailed(conn, ctx, targets, options, stats, force, load_thumb, offset, set
             if d.status == "error":
                 ctx.error(None, "caption", f"content {key}: {d.error}")
         ctx.progress(offset + stats["cached"] + start + len(chunk), stage="caption")
+
+
+def _reuse_text(conn, ids, images, fn, kind, force):
+    from ..ai.text import cached_text
+    values = [None if force else cached_text(conn, cid, kind) for cid in ids]
+    missing = [i for i, value in enumerate(values) if value is None]
+    for i, value in zip(missing, _safe_batch(fn, [images[i] for i in missing])):
+        values[i] = value
+    return values
 
 
 def _safe_batch(fn, images):

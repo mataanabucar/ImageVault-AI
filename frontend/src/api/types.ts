@@ -164,16 +164,16 @@ export interface Export {
 }
 export interface QuarantinePlan { generated_at: string; groups: number; files: number; bytes: number; manifest_path: string; protected_skipped?: number }
 
-export interface Category { id: number; name: string; kind: string; prompts: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number }
-export interface CategoryIn { name: string; prompts: string[]; threshold: number; color?: string | null }
-export interface CategoryPatch { name?: string; prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean }
+export interface Category { id: number; name: string; kind: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number }
+export interface CategoryIn { name: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color?: string | null }
+export interface CategoryPatch { name?: string; prompts?: string[]; negative_prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean }
 export interface BulkCategoryRequest { content_ids: number[]; category_id: number; action: "add" | "remove" | "confirm" | "reject" }
 export interface AiStatus {
   device: string; model: string; model_loaded: boolean; embedded: number; pending: number; faces_detected: number;
   face_clusters: number; fp16: boolean; batch_size: number;
 }
 export interface FaceCluster { id: number; name: string | null; face_count: number; image_count: number; cover_face_id: number | null; cover_url: string | null }
-export interface Face { id: number; content_id: number; bbox: number[]; score: number; cluster_id: number | null; crop_url: string }
+export interface Face { id: number; content_id: number; bbox: number[]; score: number; cluster_id: number | null; crop_url: string; ignored?: boolean }
 export interface ActivityEntry { id: number; ts: string; level: string; component: string; message: string; data?: Record<string, unknown> | null }
 
 /** Settings.to_public_dict() — free-form key/value map. */
@@ -208,3 +208,43 @@ export interface PerformanceOverview {
 }
 export interface StageMetric { calls: number; busy_s: number; max_ms: number; items: number; bytes: number; ms_per_item: number | null; items_per_busy_s: number | null }
 export interface StageSnapshot { elapsed_s: number; stages: Record<string, StageMetric> }
+
+// ---------------- v0.3.0 (docs/CONTRACT-v0.3.0.md) ----------------
+export interface Library { id: string; name: string; path: string; legacy: boolean; created_at: string; images: number | null; db_bytes: number }
+export interface LibraryList { active: string; libraries: Library[] }
+export interface Backup { name: string; kind: "manual" | "pre-migration" | "pre-restore" | "auto"; size_bytes: number; created_at: string; schema_version: number | null }
+export interface CrossDupItem { content_id: number; other_library_id: string; other_content_id: number; other_path: string; kind: string; distance: number | null }
+
+export interface AiModel {
+  id: string; role: string; stage: string; status: string; installed: boolean; size_bytes: number | null; loaded: boolean;
+  active: boolean; removable: boolean; license: string; vram_gb: number | null; measured: string | null;
+}
+export interface ExplainSignal { kind: "prompt" | "negative" | "detector" | "path" | "examples" | "advanced"; label: string; delta: number }
+export interface ExplainCategory { category_id: number; name: string; score: number; threshold: number; state: string; source: string; signals: ExplainSignal[] }
+export interface Explain { categories: ExplainCategory[]; caption: string | null; ocr_text: string | null; people: string[] }
+
+export type SearchMode = "visual" | "text" | "metadata" | "people";
+export interface SearchHit { content_id: number; score: number; matched: SearchMode[]; snippet: string | null }
+export interface SearchResult { items: SearchHit[]; total: number }
+
+export interface SavedSearch { id: number; name: string; kind: string; query: Record<string, unknown>; pinned: boolean }
+
+export type WorkflowStages = { scan: boolean; dedup: boolean; classify: boolean; faces: boolean; ocr: boolean; captions: boolean; index: boolean };
+export interface ReviewQueue {
+  uncertain_duplicates: number; low_confidence_categories: number; unnamed_people: number; failed_files: number; unverified_exports: number;
+  items: { kind: string; count: number; link: string }[];
+}
+
+export interface VerifyStart { export_id?: number | null; dest_root?: string | null; manifest_path?: string | null }
+export interface Verification {
+  id: number; state?: string; export_id?: number | null; dest_root?: string | null; manifest_path?: string | null; created_at?: string;
+  job_id?: number | null; totals?: Record<string, number>; [k: string]: unknown;
+}
+export interface VerificationItem { id?: number; path?: string; status: string; expected?: string | null; actual?: string | null; note?: string | null; error?: string | null; [k: string]: unknown }
+
+export interface StorageSummary {
+  library: Record<string, number>; models_bytes: number; sources: { id: number; path: string; bytes: number; files: number }[];
+  duplicates: { redundant_files: number; recoverable_bytes: number }; protected_assets: number;
+}
+export interface StorageRecs { items: { file_id: number; path: string; size: number; reason: string; keep_path: string | null; protected: boolean }[]; total: number; recoverable_bytes: number }
+export type StorageTarget = "thumbs" | "logs" | "auto_backups" | "orphan_thumbs" | "search_index" | "captions";

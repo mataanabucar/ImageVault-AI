@@ -5,19 +5,32 @@ import json
 import sqlite3
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import Field
 
 from ...ai.categories import seed_categories
 from ...db.database import transaction, utcnow
 from ..deps import get_conn
-from ..schemas import BulkCategoryRequest, Category, CategoryIn, CategoryPatch
+from ..schemas import BulkCategoryRequest, Category as BaseCategory, CategoryIn as BaseCategoryIn, CategoryPatch as BaseCategoryPatch
 
 router = APIRouter()
+
+
+class Category(BaseCategory):
+    negative_prompts: list[str]
+
+
+class CategoryIn(BaseCategoryIn):
+    negative_prompts: list[str] = Field(default_factory=list)
+
+
+class CategoryPatch(BaseCategoryPatch):
+    negative_prompts: list[str] | None = None
 
 
 def _row(r: sqlite3.Row) -> Category:
     return Category(id=r["id"], name=r["name"], kind=r["kind"], prompts=json.loads(r["prompts_json"] or "[]"),
                     threshold=r["threshold"], color=r["color"], enabled=bool(r["enabled"]),
-                    image_count=r["image_count"] or 0)
+                    image_count=r["image_count"] or 0, negative_prompts=json.loads(r["negative_prompts_json"] or "[]"))
 
 
 _SELECT = """SELECT c.*, (SELECT COUNT(*) FROM content_categories cc
@@ -37,8 +50,10 @@ def create_category(body: CategoryIn, conn: sqlite3.Connection = Depends(get_con
         raise HTTPException(400, "name required")
     try:
         cur = conn.execute(
-            "INSERT INTO categories(name, kind, prompts_json, threshold, color, created_at) VALUES (?,?,?,?,?,?)",
-            (name, "custom", json.dumps(body.prompts or [f"a photo of {name}"]), body.threshold, body.color, utcnow()))
+            """INSERT INTO categories(name,kind,prompts_json,negative_prompts_json,threshold,color,created_at)
+               VALUES (?,?,?,?,?,?,?)""",
+            (name, "custom", json.dumps(body.prompts or [f"a photo of {name}"]), json.dumps(body.negative_prompts),
+             body.threshold, body.color, utcnow()))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "category exists")
     return _row(conn.execute(_SELECT + " WHERE c.id=?", (cur.lastrowid,)).fetchone())
@@ -54,6 +69,9 @@ def patch_category(cid: int, body: CategoryPatch, conn: sqlite3.Connection = Dep
         sets.append("name=?"); args.append(body.name.strip())
     if body.prompts is not None:
         sets.append("prompts_json=?"); args.append(json.dumps(body.prompts))
+    if body.negative_prompts is not None:
+        sets.append("negative_prompts_json=?")
+        args.append(json.dumps(body.negative_prompts))
     if body.threshold is not None:
         sets.append("threshold=?"); args.append(float(body.threshold))
     if body.color is not None:

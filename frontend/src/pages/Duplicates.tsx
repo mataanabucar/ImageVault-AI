@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { Check, RotateCcw, ThumbsDown, Maximize, ZoomIn, ShieldCheck, Layers } from "lucide-react";
+import { Check, ListChecks, RotateCcw, ThumbsDown, Maximize, ZoomIn, ShieldCheck, Layers } from "lucide-react";
 import { api, previewUrl, thumbUrl } from "../api/client";
 import type { DupDecision, DupGroup, DupMember } from "../api/types";
 import { Badge, NotReady, errMsg, fmtBytes, fmtDate, fmtDims, fmtNum, fmtScore, useToast } from "../components/common";
 import BulkReview, { CLASS_KIND, CLASS_LABEL } from "../components/BulkReview";
+import { ConfirmDialog } from "../components/common";
 
 interface View { zoom: number; px: number; py: number }
 
@@ -76,6 +77,9 @@ export default function Duplicates() {
     onError: (e) => toast("err", errMsg(e)),
   });
   const [status, setStatus] = useState("");
+  const [picked, setPicked] = useState<Set<number>>(new Set());
+  const [confirmBulk, setConfirmBulk] = useState<null | "accept" | "dismiss">(null);
+  const [bulkBusy, setBulkBusy] = useState<string | null>(null);
   const summary = useQuery({ queryKey: ["dupsummary"], queryFn: api.dupSummary, retry: false, refetchInterval: 10000 });
   const list = useInfiniteQuery({
     queryKey: ["dupgroups", kind, status], retry: false, initialPageParam: 0,
@@ -114,6 +118,40 @@ export default function Duplicates() {
   });
   const accept = () => g && decide.mutate({ action: "accept" });
   const override = () => { if (keepers.size === 0) { toast("err", "Pick at least one keeper"); return; } decide.mutate({ action: "override", keep_content_ids: [...keepers] }); };
+  const togglePick = (id: number) => setPicked((s0) => { const n = new Set(s0); if (n.has(id)) n.delete(id); else n.add(id); return n; });
+  /** Select every group matching the current filter (loads all ids page by page; only ids are kept). */
+  const selectAllInFilter = async () => {
+    setBulkBusy("Selecting...");
+    try {
+      const ids = new Set<number>();
+      for (let off = 0; ; off += 500) {
+        const p = await api.dupGroups({ kind: kind || undefined, status: status || undefined, offset: off, limit: 500 });
+        p.items.forEach((x) => ids.add(x.id));
+        if (off + p.items.length >= p.total || p.items.length === 0) break;
+      }
+      setPicked(ids);
+    } catch (e) { toast("err", errMsg(e)); } finally { setBulkBusy(null); }
+  };
+  /** Apply a decision to all picked groups (accept skips uncertain groups: those always need an individual look). */
+  const runBulk = async (action: "accept" | "dismiss") => {
+    const ids = [...picked];
+    let done = 0, skipped = 0, failed = 0;
+    for (let i = 0; i < ids.length; i += 6) {
+      setBulkBusy((action === "accept" ? "Accepting " : "Dismissing ") + Math.min(i + 6, ids.length) + " / " + ids.length + "...");
+      await Promise.all(ids.slice(i, i + 6).map(async (id) => {
+        try {
+          if (action === "accept") {
+            const gr = await api.dupGroup(id);
+            if (gr.status === "uncertain") { skipped++; return; }
+          }
+          await api.dupDecision(id, { action }); done++;
+        } catch { failed++; }
+      }));
+    }
+    setBulkBusy(null); setPicked(new Set());
+    toast(failed ? "err" : "ok", `${done} groups ${action === "accept" ? "accepted" : "dismissed"}${skipped ? `, ${skipped} uncertain skipped (review individually)` : ""}${failed ? `, ${failed} failed` : ""}`);
+    for (const k of ["dupsummary", "dupgroups", "dupgroup", "stats"]) qc.invalidateQueries({ queryKey: [k] });
+  };
   const toggleKeep = useCallback((cid: number) => setKeepers((s) => { const n = new Set(s); n.has(cid) ? n.delete(cid) : n.add(cid); return n; }), []);
 
   useEffect(() => {
@@ -124,6 +162,10 @@ export default function Duplicates() {
       else if (e.key === "ArrowLeft") { e.preventDefault(); go(-1); }
       else if (e.key === "a" || e.key === "A") { e.preventDefault(); accept(); }
       else if (e.key === "Enter") { e.preventDefault(); override(); }
+      else if (e.key === "d" || e.key === "D") { e.preventDefault(); if (g) decide.mutate({ action: "dismiss" }); }
+      else if (e.key === "r" || e.key === "R") { e.preventDefault(); if (g) decide.mutate({ action: "reset" }); }
+      else if (e.key === "x" || e.key === "X") { e.preventDefault(); if (gid != null) togglePick(gid); }
+      else if (e.key === "n" || e.key === "N") { e.preventDefault(); const nx = groups.slice(idx + 1).find((x) => x.status === "confirmed" || x.status === "uncertain"); if (nx) select(nx.id); }
       else if (/^[1-9]$/.test(e.key)) { const m = members[Number(e.key) - 1]; if (m) { e.preventDefault(); toggleKeep(m.content_id); } }
     };
     window.addEventListener("keydown", h);
@@ -135,6 +177,13 @@ export default function Duplicates() {
   return (
     <div className="dup">
       {bulk && <BulkReview onClose={() => setBulk(false)} />}
+      {confirmBulk && (
+        <ConfirmDialog title={confirmBulk === "accept" ? "Accept recommendations" : "Mark as not duplicates"} confirmLabel={confirmBulk === "accept" ? `Accept ${fmtNum(picked.size)} groups` : `Dismiss ${fmtNum(picked.size)} groups`}
+          onConfirm={() => runBulk(confirmBulk)} onClose={() => setConfirmBulk(null)}>
+          {confirmBulk === "accept"
+            ? <p>Accept the recommended keeper for <b>{fmtNum(picked.size)}</b> groups. Uncertain groups are skipped and stay in the queue. Redundant copies are only excluded from the archive, never deleted. You can reset any group later.</p>
+            : <p>Mark <b>{fmtNum(picked.size)}</b> groups as not duplicates. All their images are kept. You can reset any group later.</p>}
+        </ConfirmDialog>)}
       <div className="dup-list">
         <div style={{ padding: 8, borderBottom: "1px solid var(--line)" }} className="col">
           {summary.isError ? <NotReady error={summary.error} /> : s && (
@@ -147,11 +196,20 @@ export default function Duplicates() {
               <span className="muted">{fmtBytes(s.recoverable_bytes_exact + s.recoverable_bytes_visual)} recoverable</span>
             </div>)}
           <div className="row">
-            <select value={kind} onChange={(e) => setKind(e.target.value)}><option value="">All kinds</option><option value="exact">Exact</option><option value="visual">Visual</option></select>
-            <select value={status} onChange={(e) => setStatus(e.target.value)}>
+            <select value={kind} onChange={(e) => { setKind(e.target.value); setPicked(new Set()); }}><option value="">All kinds</option><option value="exact">Exact</option><option value="visual">Visual</option></select>
+            <select value={status} onChange={(e) => { setStatus(e.target.value); setPicked(new Set()); }}>
               <option value="">All status</option><option value="confirmed">Confirmed</option><option value="uncertain">Uncertain</option><option value="reviewed">Reviewed</option><option value="dismissed">Dismissed</option>
             </select>
             <span className="muted">{list.data ? `${fmtNum(list.data.pages[0].total)} groups` : ""}</span>
+          </div>
+          <div className="row" style={{ gap: 4, flexWrap: "wrap" }} data-testid="dup-bulk">
+            <button className="btn sm" disabled={!!bulkBusy || !list.data} onClick={selectAllInFilter} title="Select every group in the current filter"><ListChecks size={11} /> Select all in filter</button>
+            {picked.size > 0 && <>
+              <span className="muted">{fmtNum(picked.size)} selected</span>
+              <button className="btn sm primary" disabled={!!bulkBusy} onClick={() => setConfirmBulk("accept")}>Accept recommendations</button>
+              <button className="btn sm" disabled={!!bulkBusy} onClick={() => setConfirmBulk("dismiss")}>Not duplicates</button>
+              <button className="btn sm ghost" disabled={!!bulkBusy} onClick={() => setPicked(new Set())}>Clear</button></>}
+            {bulkBusy && <span className="muted">{bulkBusy}</span>}
           </div>
           <div className="row" style={{ gap: 4 }}>
             <button className="btn sm" onClick={() => setBulk(true)} title="Preview and confirm exclusion of high-confidence redundant derivatives from the archive"><Layers size={11} /> Bulk review derivatives...</button>
@@ -171,6 +229,7 @@ export default function Duplicates() {
           {list.isSuccess && groups.length === 0 && <div className="empty">No duplicate groups. Run a scan with dedup first.</div>}
           {groups.map((x) => (
             <div key={x.id} className={`dup-item ${x.id === gid ? "on" : ""}`} onClick={() => select(x.id)}>
+              <input type="checkbox" aria-label={`Select group ${x.id}`} checked={picked.has(x.id)} onClick={(e) => e.stopPropagation()} onChange={() => togglePick(x.id)} />
               {x.recommended_content_id != null ? <img src={thumbUrl(x.recommended_content_id)} alt="" loading="lazy" /> : <div style={{ width: 36 }} />}
               <div className="grow">
                 <div className="row" style={{ gap: 4 }}>
@@ -183,7 +242,7 @@ export default function Duplicates() {
           {list.hasNextPage && <div style={{ padding: 8 }}><button className="btn sm" onClick={() => list.fetchNextPage()}>Load more</button></div>}
         </div>
         <div className="faint" style={{ padding: 6, borderTop: "1px solid var(--line)" }}>
-          <kbd>Left</kbd>/<kbd>Right</kbd> group, <kbd>1</kbd>-<kbd>9</kbd> toggle keeper, <kbd>A</kbd> accept, <kbd>Enter</kbd> apply keepers
+          <kbd>Left</kbd>/<kbd>Right</kbd> group, <kbd>N</kbd> next unreviewed, <kbd>1</kbd>-<kbd>9</kbd> toggle keeper, <kbd>A</kbd> accept, <kbd>Enter</kbd> apply keepers, <kbd>D</kbd> not duplicates, <kbd>R</kbd> reset, <kbd>X</kbd> select group
         </div>
       </div>
 

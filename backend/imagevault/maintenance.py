@@ -10,10 +10,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 import stat
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 from .db.database import log_activity, transaction, utcnow
@@ -52,7 +50,8 @@ class ResetResult:
 
 def _tables(conn) -> list[str]:
     return [r[0] for r in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")]
+        "SELECT name FROM pragma_table_list WHERE schema='main' AND type IN ('table','virtual') "
+        "AND name NOT LIKE 'sqlite_%' ORDER BY name")]
 
 
 def preview(conn, settings) -> dict:
@@ -118,7 +117,11 @@ def _app_files(folder: Path, data_dir: Path, *, names, subdirs=False):
     return found, size
 
 
-def _delete_files(paths, folder: Path, data_dir: Path, result: ResetResult) -> int:
+def _delete_files(paths, folder: Path, settings, result: ResetResult) -> int:
+    data_dir = settings.data_dir
+    if is_within(folder, settings.models_dir) or is_within(settings.models_dir, folder):
+        result.skipped.append(str(folder))
+        return 0
     deleted = 0
     for path in paths:
         try:
@@ -129,7 +132,7 @@ def _delete_files(paths, folder: Path, data_dir: Path, result: ResetResult) -> i
                 result.skipped.append(str(path))
                 continue
             info = path.lstat()
-            if is_reparse(info) or not stat.S_ISREG(info.st_mode):
+            if is_reparse(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 result.skipped.append(str(path))
                 continue
             path.unlink()
@@ -151,16 +154,10 @@ def _delete_files(paths, folder: Path, data_dir: Path, result: ResetResult) -> i
 
 
 def _backup(conn, settings) -> str:
-    folder = Path(settings.data_dir) / "backups"
-    folder.mkdir(parents=True, exist_ok=True)
-    assert_app_owned(folder, settings.data_dir)
-    target = folder / f"imagevault-before-reset-{datetime.now():%Y%m%d-%H%M%S}.db"
-    if target.exists():
-        raise ResetRefused(f"Backup file already exists: {target}")
-    with sqlite3.connect(target) as out:
-        conn.backup(out)
-    out.close()
-    return str(target)
+    from .backup import create_backup
+
+    result = create_backup(settings, conn, label="before-reset")
+    return str(settings.backups_dir / result["name"])
 
 
 def reset_library(conn, settings, options: ResetOptions, *, lock=None) -> ResetResult:
@@ -196,10 +193,10 @@ def reset_library(conn, settings, options: ResetOptions, *, lock=None) -> ResetR
         conn.execute("VACUUM")
 
         thumbs, _ = _app_files(Path(settings.thumbs_dir), data_dir, names=THUMB_NAME, subdirs=True)
-        result.thumbnails_deleted = _delete_files(thumbs, Path(settings.thumbs_dir), data_dir, result)
+        result.thumbnails_deleted = _delete_files(thumbs, Path(settings.thumbs_dir), settings, result)
         if not options.keep_manifests:
             manifests, _ = _app_files(Path(settings.manifests_dir), data_dir, names=MANIFEST_NAME)
-            result.manifests_deleted = _delete_files(manifests, Path(settings.manifests_dir), data_dir, result)
+            result.manifests_deleted = _delete_files(manifests, Path(settings.manifests_dir), settings, result)
 
         from .scanner.rules import seed_rules
         from .ai.categories import seed_categories
@@ -215,10 +212,9 @@ def reset_library(conn, settings, options: ResetOptions, *, lock=None) -> ResetR
 
 def _forget_memory_caches() -> None:
     import sys
-    service = sys.modules.get("imagevault.ai.service")
-    if service is not None:
-        with service._index_lock:
-            service._index_cache.update(count=-1, ids=None, mat=None)
+    from .events import library_switched
+
+    library_switched()
     models = sys.modules.get("imagevault.ai.models")
     manager = getattr(models, "_manager", None) if models else None
     if manager is not None:

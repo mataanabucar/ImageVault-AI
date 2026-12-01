@@ -232,11 +232,12 @@ def open_source_readonly(path: str | os.PathLike) -> BinaryIO:
 def validate_source_root(path: str | os.PathLike, *, data_dir: str | os.PathLike,
                          destinations: Iterable[str | os.PathLike]) -> None:
     """S-7: reject sources that overlap the app data dir or any export destination."""
-    if is_within(path, data_dir):
+    if any(is_within(os.path.realpath(path), root) for root in _app_roots(data_dir)):
         raise SafetyError(f"Source {path!r} is inside the application data directory")
     # A source that *contains* the data dir is allowed (e.g. C:\); the scanner prunes the
     # data dir and every destination via ``forbidden_scan_roots``.
-    for d in destinations:
+    other_destinations, _ = _other_library_boundaries(data_dir)
+    for d in (*destinations, *other_destinations):
         if is_within(path, d) or is_within(d, path):
             raise SafetyError(f"Source {path!r} overlaps export destination {d!r}")
 
@@ -252,13 +253,57 @@ def validate_destination_root(dest: str | os.PathLike, *, sources: Iterable[str 
     for s in sources:
         if is_within(s, dest):
             raise SafetyError(f"Destination {dest!r} contains (or equals) source {s!r}")
-    if is_within(dest, data_dir) or is_within(data_dir, dest):
-        raise SafetyError(f"Destination {dest!r} overlaps the application data directory")
+    roots = _app_roots(data_dir)
+    for root in roots:
+        if is_within(dest, root) or is_within(root, dest):
+            raise SafetyError(f"Destination {dest!r} overlaps application storage {root!r}")
+    _, other_sources = _other_library_boundaries(data_dir)
+    for root in other_sources:
+        if is_within(dest, root) or is_within(root, dest):
+            raise SafetyError(f"Destination {dest!r} overlaps a source in another library: {root!r}")
+    from .export.paths import check_alias_overlap
+    check_alias_overlap(Path(os.path.realpath(dest)),
+                        [Path(root) for root in (*roots, *other_sources) if Path(root).exists()])
+
+
+def _app_roots(data_dir):
+    from .config import get_settings
+    from .libraries import library_path, registry
+
+    settings = get_settings()
+    roots = [data_dir, settings.app_dir, settings.models_dir]
+    roots.extend(library_path(settings, entry["id"]) for entry in registry(settings)["libraries"])
+    return list(dict.fromkeys(norm(os.path.realpath(root)) for root in roots))
+
+
+def _other_library_boundaries(data_dir):
+    from .config import get_settings
+    from .libraries import inactive_connection, library_path, registry
+
+    settings = get_settings()
+    if norm(settings.data_dir) != norm(data_dir):
+        return [], []
+    data = registry(settings)
+    roots = {norm(os.path.realpath(path)) for path in data.get("reserved_export_roots", [])}
+    sources = set()
+    for entry in data["libraries"]:
+        key = entry["id"]
+        if library_path(settings, key) == settings.data_dir:
+            continue
+        try:
+            with inactive_connection(settings, key) as db:
+                roots.update(norm(os.path.realpath(path)) for path in reserved_export_roots(db))
+                sources.update(norm(os.path.realpath(row[0])) for row in db.execute("SELECT path FROM sources"))
+        except FileNotFoundError:
+            continue
+    return sorted(roots), sorted(sources)
 
 
 def forbidden_scan_roots(conn, data_dir: str | os.PathLike) -> list[str]:
     """Directories the scanner must never descend into: app data dir + every export root."""
-    roots = [norm(data_dir)]
+    roots = _app_roots(data_dir)
+    other_roots, _ = _other_library_boundaries(data_dir)
+    roots.extend(other_roots)
     try:
         roots.extend(norm(d) for d in reserved_export_roots(conn))
     except Exception:  # table may not exist in exotic test setups
