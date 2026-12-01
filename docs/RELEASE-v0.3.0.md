@@ -82,6 +82,27 @@ Everything stays local, consolidation remains copy-only, and sources are never m
 
 No 1,000- or 10,000-image benchmarks were re-run. Throughput figures from `docs/BENCHMARK-v0.2.0.md` still apply to the unchanged scan, duplicate and AI paths.
 
+## Production upgrade (2026-12-01)
+- Before stopping v0.2.0: no active jobs.
+- Independent backup in `..\ImageVault-AI-backups\pre-v0.3.0-20261201T032840Z\`:
+  - The database, via the SQLite backup API: integrity ok, row counts identical.
+  - Thumbnails, manifests and logs.
+- The app's own pre-migration backup: `data\backups\pre-migration-v2-20261201T032858Z.db`.
+- Migration from schema 2 to 3:
+  - Integrity ok.
+  - All v0.2 tables are identical to the backup, compared row by row.
+  - Unchanged: 194 images, 273 files, 13 sources, 24 categories, 132 duplicate groups and 194 thumbnails.
+  - AI models unchanged at 9,489,319,967 bytes.
+- Production smoke test, 9/9:
+  - Library create, switch, switch back and unregister.
+  - Text and metadata search.
+  - Settings.
+  - Archive verification (read-only, empty destination).
+  - Stats unchanged.
+- All 12 UI pages load with no page or HTTP errors.
+- Bulk review, on an isolated derivative fixture library (`ui-bulk.mjs`, group id and expected count adapted to this fixture): 7/8.
+  - The single failure is a check written for the old fixture library: a half-size web copy stays in the kept set, which is v0.2 behaviour. The bulk-review backend is unchanged since v0.2.0.
+
 ## Known limitations
 - OCR and caption quality were checked only on synthetic images. Florence-2 OCR is good on clean screenshots and documents and weaker on photos of text.
 - **Search results:**

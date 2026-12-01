@@ -57,7 +57,7 @@
 
 <!-- COVER -->
 <div class="cover">
-  <div class="tag">User manual · version 0.2.0</div>
+  <div class="tag">User manual · version 0.3.0</div>
   <h1>ImageVault AI</h1>
   <div class="sub">How to find, de-duplicate, organise and safely copy every photo on your computer, one page at a time.</div>
   <img src="img/05-duplicates.png" alt="">
@@ -86,6 +86,8 @@
     <li><a href="#s16"><span>16</span>Safety: what the app never does</a></li>
     <li><a href="#s17"><span>17</span>Troubleshooting &amp; FAQ</a></li>
     <li><a href="#s18"><span>18</span>Glossary</a></li>
+    <li><a href="#s19"><span>19</span>Libraries and backups</a></li>
+    <li><a href="#s20"><span>20</span>Archive verification and storage</a></li>
   </ol>
 </section>
 
@@ -140,7 +142,7 @@
   <h3>The screen</h3>
   <table>
     <tr><th style="width:24%">Area</th><th>What it shows</th></tr>
-    <tr><td>Left sidebar</td><td>The ten pages: Dashboard, Sources, Library, Duplicates, Categories, People, Search, Exclusions, Consolidation, Settings &amp; Activity.</td></tr>
+    <tr><td>Left sidebar</td><td>The pages: Dashboard, Sources, Library, Duplicates, Categories, People, Search, Exclusions, Consolidation, Libraries, Storage, Settings &amp; Activity. The <b>library switcher</b> at the top of the sidebar shows which library is open; <span class="ui">Manage</span> opens the Libraries page (section 19).</td></tr>
     <tr><td>Top bar</td><td>The job running right now (scan, dedup, AI, naming or copy), with a progress bar and <span class="ui">Pause / Resume / Cancel</span> buttons. The sun/moon icon on the right switches between dark and light themes.</td></tr>
     <tr><td>Status bar (bottom)</td><td>Backend version and the data folder (database, thumbnails, AI models, manifests), plus the reminder that sources are read-only.</td></tr>
   </table>
@@ -153,7 +155,12 @@
     <tr><td>ai</td><td>Categories → Run AI analysis</td><td>Categories, people counts, description search, optional faces.</td></tr>
     <tr><td>naming</td><td>Consolidation → Generate filename previews</td><td>Writes descriptive filenames for the planned copies.</td></tr>
     <tr><td>export</td><td>Consolidation → Execute copy</td><td>Copies and verifies the files.</td></tr>
+    <tr><td>ai_ocr, ai_captions, ai_detailed</td><td>The automatic workflow; Library → Analyze in detail</td><td>Reads text in images, writes short captions, or fully re-analyses selected images.</td></tr>
+    <tr><td>search_index</td><td>The automatic workflow</td><td>Keeps the text search index up to date.</td></tr>
+    <tr><td>archive_verify</td><td>Consolidation → Verify archive</td><td>Re-checks every copy in an archive (section 20).</td></tr>
+    <tr><td>cross_library_dedup</td><td>Libraries → Find duplicates across libraries</td><td>Finds images that also exist in another library.</td></tr>
   </table>
+  <p>The Dashboard's <b>Processing</b> panel shows the running job with CPU, RAM, GPU and video-memory use and <span class="ui">Pause / Resume / Cancel</span>, plus a <b>review queue</b> listing what needs your decision.</p>
 </section>
 
 <!-- 4 -->
@@ -232,7 +239,7 @@
 <!-- 7 -->
 <section class="chapter" id="s7">
   <h2><span class="num">7</span>Search</h2>
-  <p class="lead">Search finds images by what they show, not by filename. It needs the AI analysis to have run (Categories → Run AI analysis).</p>
+  <p class="lead">One search box looks in four places at once: what the image shows (<b>visual</b>), text read from it and its caption (<b>text</b>), its file paths and categories (<b>metadata</b>), and the names of people in it (<b>people</b>). Use <i>Search in</i> to choose which. Visual search needs the AI analysis (Categories → Run AI analysis); text search needs the OCR or caption stages of the workflow; filename and category search works straight after a scan.</p>
   <figure><img src="img/04-search.png" alt=""><figcaption>Searching for "a red truck in a forest". Results are ordered by similarity; the score is shown under each image.</figcaption></figure>
   <ul>
     <li><b>Text search:</b> type a description such as <i>sunset over a beach with people</i> and press <kbd>Enter</kbd> or <span class="ui">Search</span>.</li>
@@ -240,7 +247,8 @@
     <li><b>From the Library:</b> the <span class="ui">Find similar</span> link in the details panel opens Search with that image.</li>
     <li>The filters on the left (categories, dates, quality, people, duplicates, origin) narrow the results.</li>
   </ul>
-  <p>Scores are similarity values: higher means closer, but they are not percentages.</p>
+  <p>Each result shows which kinds matched and, for text, a snippet. Scores are relevance values: higher means closer, but they are not percentages. Visual search ranks every analysed image, so the best matches come first and the list continues with weaker ones.</p>
+  <p><b>Saved searches:</b> use the saved-search bar on the Search page to save the current search under a name, pin the ones you use often, and re-run one with a click. The Library page has the same bar for saved filters.</p>
 </section>
 
 <!-- 8 -->
@@ -322,7 +330,18 @@
     <li>Tick <i>I reviewed this preview</i>, type the number of copies shown, then click <span class="ui">Exclude … from archive</span>.</li>
   </ol>
   <div class="box safe"><b>What bulk review does and doesn't do</b>It only marks copies as "not copied into the archive". Source files stay exactly where they are. Archival masters, meaningful variants, uncertain matches and uncertain groups are never included. Each batch can be undone under <i>Previous bulk reviews</i>, and groups you changed by hand afterwards are left alone.</div>
-  <p>The badges above the list explain what was skipped, for example "3 below confidence" or "2 uncertain groups need manual review".</p>
+  <p>The badges above the list explain what was skipped, for example "3 below confidence" or "2 uncertain groups need manual review". Smaller resized copies are not bulk-excluded by default; review their groups by hand.</p>
+  <h3>Faster group-by-group review</h3>
+  <p><span class="ui">Select all in filter</span> picks every group the current filter shows, for one action on all of them. Keyboard shortcuts on the Duplicates page:</p>
+  <table>
+    <tr><th style="width:30%">Key</th><th>Action</th></tr>
+    <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Previous / next group</td></tr>
+    <tr><td><kbd>N</kbd></td><td>Next group that still needs a decision</td></tr>
+    <tr><td><kbd>A</kbd></td><td>Accept the recommendation</td></tr>
+    <tr><td><kbd>1</kbd>–<kbd>9</kbd>, then <kbd>Enter</kbd></td><td>Tick or untick that version, then keep the ticked versions</td></tr>
+    <tr><td><kbd>D</kbd> / <kbd>R</kbd></td><td>Not duplicates (dismiss) / reset the group</td></tr>
+    <tr><td><kbd>X</kbd></td><td>Add or remove the group from the selection</td></tr>
+  </table>
 </section>
 
 <!-- 10 -->
@@ -339,7 +358,11 @@
     <li><b>Threshold slider:</b> lower = more images tagged (less strict); higher = fewer, more certain matches. Changes apply right away, without re-running the AI.</li>
     <li><b>On:</b> untick to hide a category you don't need.</li>
     <li><b>Prompts:</b> the text descriptions the AI compares images with. Edit them to tune a category.</li>
+    <li><b>Negative prompts:</b> what the category is <i>not</i>, one per line (for example <i>a cartoon</i> for Nature). An image that matches a negative prompt gets a lower score.</li>
+    <li>Folder and file names add a small amount of evidence (a photo in a folder called <i>Receipts</i> leans towards Documents). Turn this off in Settings if your folder names are misleading.</li>
   </ul>
+  <p><b>Why these categories?</b> In the Library details panel, this shows how much each signal (image, prompts, negative prompts, folder name, your examples) contributed to each category. <span class="ui">Analyze in detail</span> next to it captions the image, reads its text and re-checks it with the advanced models.</p>
+  <p><b>AI modes</b> (Settings): <i>Fast</i> runs the classifier and person detector only; <i>Balanced</i> (default) also reads text and groups faces; <i>Advanced</i> also re-checks ambiguous images with the captioning model.</p>
   <h3>Making your own category</h3>
   <ol>
     <li>Under <span class="ui">Create custom category</span>, type a name, for example <i>Mountains</i>.</li>
@@ -364,9 +387,13 @@
     <li>Each card is one person. Type a name and click <span class="ui">Save</span>.</li>
     <li><span class="ui">Faces</span> shows every face in the group. Use the dropdown under a face to move it to the right person.</li>
     <li><span class="ui">Images</span> opens all photos of that person in the Library.</li>
+    <li><b>Split:</b> under <span class="ui">Faces</span>, tick the faces that are a different person and click <span class="ui">Split</span>. They become a new person.</li>
+    <li><b>Ignore</b> (under each face): for a face that is not a person, or one you don't want grouped. The <b>remove-person</b> button takes a face out of this person without ignoring it.</li>
+    <li><b>Suggestions</b> tab: faces in other groups, or unassigned, that look like this person. Nothing moves until you add them.</li>
+    <li><span class="ui">Re-cluster</span> regroups all faces. Names you gave and faces you assigned by hand are kept.</li>
   </ul>
-  <p>Names you give are used by the "By person" consolidation layout and by the "Person + description" filename template. The app never guesses a name.</p>
-  <div class="box warn"><b>Limitation</b>Faces are detected on small thumbnails, so small faces in group photos can be missed.</div>
+  <p>Names you give are used by the "By person" consolidation layout, by the "Person + description" filename template, and by people search. The app never guesses a name.</p>
+  <div class="box warn"><b>Limitation</b>An extra detection pass now looks for small faces in group photos, but very small or blurred faces can still be missed.</div>
 </section>
 
 <!-- 12 -->
@@ -487,10 +514,12 @@
   <table>
     <tr><th style="width:28%">Panel</th><th>Contents</th></tr>
     <tr><td>Appearance</td><td>Dark or light theme.</td></tr>
+    <tr><td>Presets</td><td>Fast, Balanced, Maximum Performance and Maximum Accuracy. A preset sets the performance profile and the AI mode together; the active one is marked.</td></tr>
     <tr><td>Performance</td><td>Your hardware, the four profiles with the exact values they set on this PC, the recommended profile and the quick benchmark (below).</td></tr>
-    <tr><td>Resources, models and workflow</td><td>Sliders and switches for memory, GPU, parallel work, face resolution, caption speed and the automatic workflow. Saving here switches the profile to <i>custom</i>.</td></tr>
-    <tr><td>Local AI models</td><td>Every model the app uses or has tested, with its role, licence, download size and measured results.</td></tr>
-    <tr><td>Advanced settings</td><td>Folded away: every setting as raw values, for experts.</td></tr>
+    <tr><td>Settings controls</td><td>Switches, sliders and lists for every setting: AI mode, OCR, captions, folder-name hints, small-face detection, memory, GPU, parallel work and backups. Saving here switches the profile to <i>custom</i>.</td></tr>
+    <tr><td>Workflow</td><td>Which stages run after each scan: Scan sources, Detect duplicates, Classify, Faces, OCR, Captions, Search index. <span class="ui">Run workflow now</span> runs the enabled stages on all sources.</td></tr>
+    <tr><td>AI model manager</td><td>Every model with its role, size, video memory, and whether it is installed, loaded and in use. Install a model, free GPU memory, choose which model a role uses, or remove a model that is not in use. Switching models never mixes their results.</td></tr>
+    <tr><td>All settings</td><td>Folded away: every setting as raw values, for experts.</td></tr>
     <tr><td>Hardware and runtime</td><td>CPU, memory, GPU and CUDA status, video memory, loaded AI models, data folder, database and version.</td></tr>
     <tr><td>Activity log</td><td>What the app did and when (scans, AI runs, naming, copies), filterable by level.</td></tr>
     <tr><td>Job errors</td><td>Files a job could not process, with the reason.</td></tr>
@@ -570,8 +599,10 @@
     <tr><th style="width:38%">Problem</th><th>What to do</th></tr>
     <tr><td>"Backend offline" or "Backend unreachable"</td><td>The app isn't running. Start it with <code>start.bat</code> and reload the page.</td></tr>
     <tr><td>A source shows <i>offline</i></td><td>The drive is disconnected or its letter changed. Reconnect it; its images remain in the index meanwhile.</td></tr>
-    <tr><td>Search returns nothing or an error</td><td>Run <span class="ui">Categories → Run AI analysis</span> first.</td></tr>
-    <tr><td>People page is empty</td><td>Enable <code>face_grouping_enabled</code> in Settings, then run the AI analysis.</td></tr>
+    <tr><td>Search returns nothing or an error</td><td>Filename search works after a scan. For visual search run <span class="ui">Categories → Run AI analysis</span>; for text in images turn on OCR / Captions in the workflow and click <span class="ui">Run workflow now</span>. The first search after starting takes a few seconds while the model loads.</td></tr>
+    <tr><td>People page is empty</td><td>Turn on <i>Faces</i> in Settings → Workflow, then click <span class="ui">Run workflow now</span>.</td></tr>
+    <tr><td>Something went wrong and I want yesterday's state back</td><td><span class="ui">Libraries → Backups → Restore…</span> (section 19). A safety backup of the current state is made first.</td></tr>
+    <tr><td>Is my archive still complete?</td><td><span class="ui">Consolidation → Verify archive</span> (section 20).</td></tr>
     <tr><td>Images I want are missing from the Library</td><td>Check <span class="ui">Exclusions</span>: test the path on the Rules tab, and look in Uncertain origin. Add an "Always include" folder override, then rescan.</td></tr>
     <tr><td>Too many uncertain duplicate groups</td><td>Try the <i>Balanced</i> or <i>Aggressive</i> profile, then <span class="ui">Re-analyze duplicates</span>. Your reviewed groups are kept.</td></tr>
     <tr><td>The export contains duplicates</td><td>Visual duplicates are only left out after you review their groups. Review them (or bulk review), then create a new plan.</td></tr>
@@ -612,7 +643,50 @@
     <tr><td>Manifest</td><td>The log of every copied file, with source, destination, names and checksum.</td></tr>
     <tr><td>Checksum (BLAKE3)</td><td>A fingerprint of a file's bytes, used to prove a copy is identical.</td></tr>
     <tr><td>Job</td><td>A background task (scan, dedup, AI, naming, export).</td></tr>
+    <tr><td>Library</td><td>A separate collection with its own sources, decisions and database. AI models are shared by all libraries.</td></tr>
+    <tr><td>Backup</td><td>A complete copy of a library's database (decisions, categories, names, settings, export history) at one moment.</td></tr>
+    <tr><td>OCR</td><td>Reading the text visible in an image, so it can be searched.</td></tr>
+    <tr><td>Archive verification</td><td>Re-reading every copy in an archive and comparing its checksum with the manifest.</td></tr>
   </table>
+</section>
+
+<!-- 19 -->
+<section class="chapter" id="s19">
+  <h2><span class="num">19</span>Libraries and backups</h2>
+  <p class="lead">A library is one collection: its sources, duplicate decisions, categories, people and export history. You can keep several, for example <i>Family photos</i> and <i>Shop products</i>, and switch between them. Your existing collection is the library called <b>Default</b>; it stays where it always was.</p>
+  <h3>Managing libraries</h3>
+  <ul>
+    <li>Switch library with the <b>library switcher</b> at the top of the sidebar. Switching is not possible while a job runs.</li>
+    <li>On the <span class="ui">Libraries</span> page, type a name and create a new, empty library, rename one with the pencil, or unregister one. <b>Unregister</b> only removes it from the list; its folder and data stay on disk. Default cannot be unregistered.</li>
+    <li>Downloaded AI models are shared by all libraries, so a new library needs no new downloads.</li>
+  </ul>
+  <h3>Duplicates across libraries</h3>
+  <p>Under <span class="ui">Find duplicates across libraries</span>, tick the other libraries and choose <i>Exact (identical bytes)</i> or <i>Visual (look alike)</i>. The result lists images in the open library that also exist elsewhere, with the other path. The other libraries are only read, never changed. Exact matching is complete; visual matching can miss a few.</p>
+  <h3>Backups</h3>
+  <ul>
+    <li>A backup is made automatically after the first <b>scan or workflow run of each day</b>, before every <b>database upgrade</b>, and before every <b>restore</b>. Only daily backups are pruned (the number kept is in Settings).</li>
+    <li><span class="ui">Create backup now</span> makes a manual backup, with an optional label. Manual backups are never pruned.</li>
+    <li><span class="ui">Restore…</span> returns the library to a backup. Type the backup's name to confirm. The current state is backed up first, jobs that were running in the backup are not restarted, and past export folders stay protected from future scans.</li>
+  </ul>
+  <div class="box safe"><b>What a backup contains</b>The library database: sources, duplicate decisions, categories and manual tags, face names, settings, consolidation plans and export history. Thumbnails are not included; they are rebuilt automatically. Your photos are never part of a backup and are never touched by a restore.</div>
+</section>
+
+<!-- 20 -->
+<section class="chapter" id="s20">
+  <h2><span class="num">20</span>Archive verification and storage</h2>
+  <h3>Verify archive</h3>
+  <p>Years after a consolidation, you can check that the archive is still complete and unchanged. On the <span class="ui">Consolidation</span> page, choose a previous export (or <span class="ui">Folder instead (type path)…</span>) and click <span class="ui">Verify archive</span>.</p>
+  <ul>
+    <li>Every copy is re-read and its BLAKE3 checksum compared with the manifest.</li>
+    <li>The result counts copies that are <b>ok</b>, <b>missing</b>, <b>changed</b> or <b>unreadable</b>, plus library images that were <b>never consolidated</b>. Filter by status, or <span class="ui">Download CSV report</span>.</li>
+    <li>Verification only reads the archive. It never repairs, moves or deletes anything there. To fix a problem, make a new consolidation.</li>
+  </ul>
+  <h3>Storage</h3>
+  <p>The <span class="ui">Storage</span> page shows where the space goes: the library's database and thumbnails, the shared AI models, and how much space duplicates take in your sources.</p>
+  <ul>
+    <li><b>Space recommendations:</b> pairs of identical files where one copy could be removed, with <span class="ui">Download CSV</span>. Both files are re-checked byte for byte before a pair is listed, protected project assets are never listed, and <span class="ui">Keep this copy instead</span> changes which copy is suggested. The app itself never deletes these files; the list is for you to act on.</li>
+    <li><b>Clean up app data:</b> clear thumbnails, orphan thumbnails, automatic backups, the search index or captions. Only the app's own files are removed, and each is rebuilt when needed.</li>
+  </ul>
 </section>
 
 </body>
