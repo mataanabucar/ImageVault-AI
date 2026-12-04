@@ -128,6 +128,19 @@ def insert_archive(conn, settings, *, name: str, root, layout: dict, naming_json
         raise SafetyError("Archive folder identity changed since the adoption scan")
     if conn.execute("SELECT 1 FROM managed_archives WHERE root=? COLLATE NOCASE", (str(canonical),)).fetchone():
         raise ArchiveConflict("This folder is already a managed archive")
+    # S2: an export that is queued or running writes into its destination right now (a queued export is still
+    # 'planned' in exports.state; its export job is queued). Never register an archive overlapping it.
+    marks = ",".join("?" * len(ACTIVE_JOB_STATES))
+    for export_id, dest in conn.execute(f"""
+        SELECT e.id,e.dest_root FROM exports e
+        WHERE e.state IN ('queued','running')
+           OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind='export' AND j.state IN ({marks})
+                      AND (j.id=e.job_id OR json_extract(j.params_json,'$.export_id')=e.id))
+    """, ACTIVE_JOB_STATES).fetchall():
+        for path in {dest, os.path.realpath(dest)}:
+            if is_within(canonical, path) or is_within(path, canonical):
+                raise SafetyError(f"Archive folder overlaps the destination of export #{export_id} ({dest}), which "
+                                  "is queued or running; wait for the export to finish before registering it")
     return conn.execute("""
         INSERT INTO managed_archives(name,root,uuid,root_identity_json,organization_json,naming_json,scope_json,
                                      status,dirty,adopted_from_export_id,created_at)
@@ -193,11 +206,27 @@ def patch_archive(conn, archive_id: int, *, name=_UNSET, organization=_UNSET, na
                      f"THEN status ELSE 'out_of_sync' END WHERE id=?", (*updates.values(), archive_id))
 
 
-def unregister(conn, archive_id: int) -> None:
-    """Forget the archive (DB only). Files in the folder, including the quarantine, are never touched."""
+def unregister(conn, archive_id: int, settings=None) -> None:
+    """Forget the archive (DB only). Files in the folder, including the quarantine, are never touched.
+    Refused (409) while the executor's journal has unresolved intents or staging files (M2): forgetting the
+    archive then would lose the record of which files the app owns."""
     get_archive(conn, archive_id)
     if active_job(conn, archive_id):
         raise ArchiveConflict("Wait for the running archive job to finish")
+    from ..config import Settings, get_settings
+    db_file = next((row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main"), "") or ""
+    if settings is None:
+        settings = get_settings()
+    if db_file and os.path.normcase(os.path.realpath(db_file)) != os.path.normcase(
+            os.path.realpath(settings.db_path)):
+        settings = Settings(data_dir=Path(db_file).parent)   # the library this connection belongs to
+    report = recover_archive(conn, archive_id, settings)
+    if report.get("unresolved"):
+        paths = [p["path"] for p in report.get("pending") or [] if isinstance(p, dict) and p.get("path")]
+        raise ArchiveConflict(
+            f"{report['unresolved']} interrupted archive change(s) or staging file(s) are not resolved yet"
+            + (f" ({', '.join(paths[:5])})" if paths else "")
+            + "; reconnect the archive / release locked files and let recovery finish before unregistering it")
     with transaction(conn):
         plans = "SELECT id FROM archive_sync_plans WHERE archive_id=?"
         conn.execute(f"DELETE FROM archive_sync_ops WHERE plan_id IN ({plans})", (archive_id,))
@@ -332,10 +361,39 @@ def library_digest(conn, archive) -> str:
     for sql in queries:
         h.update(repr([tuple(r) for r in conn.execute(sql)]).encode())
         h.update(b"\x00")
+    _organization_digest(conn, archive, h)
     for column in ("organization_json", "naming_json", "scope_json"):
         h.update(str(archive[column]).encode())
         h.update(b"\x00")
     return h.hexdigest()
+
+
+def _organization_digest(conn, archive, h) -> None:
+    """v0.4.0 M3: inputs of the ``organized`` layout (manual primary/subcategory overrides, tags, destination
+    mappings for this archive or the library default, category priority/organizational/parent, evidence tiers).
+    Only archives using that layout depend on them, so only they become dirty."""
+    try:
+        layout = org.options(archive)["layout"]
+    except (ValueError, KeyError, TypeError):
+        layout = None
+    if layout != "organized":
+        return
+    queries = (
+        ("""SELECT count(*),total((content_id*2654435761+coalesce(primary_category_id,0)*40503)%1000000007),
+                   total(coalesce(subcategory_id,0)*(content_id%9973+1)),max(updated_at) FROM content_organization""",
+         ()),
+        ("""SELECT count(*),total((content_id*2654435761+length(tag_key)*40503)%1000000007),
+                   total(unicode(tag)*(content_id%9973+1)+length(tag)),total(length(source)*content_id),
+                   max(created_at) FROM content_tags""", ()),
+        ("""SELECT coalesce(archive_id,0),category_id,template FROM destination_mappings
+            WHERE archive_id IS NULL OR archive_id=? ORDER BY 1,2""", (archive["id"],)),
+        ("SELECT id,priority,organizational,coalesce(parent_id,0) FROM categories ORDER BY id", ()),
+        ("""SELECT count(*),total((content_id*2654435761+category_id*40503)%1000000007*length(decision)),
+                   max(updated_at) FROM category_evidence""", ()),
+    )
+    for sql, args in queries:
+        h.update(repr([tuple(r) for r in conn.execute(sql, args)]).encode())
+        h.update(b"\x00")
 
 
 def counts(conn, archive_id: int) -> dict:

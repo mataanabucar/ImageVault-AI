@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { api, previewUrl } from "../api/client";
 import type { ImageDetail } from "../api/types";
 import ExplainPanel from "./ExplainPanel";
+import { DetailsOrganization } from "./OrgPanels";
 import { Badge, Dialog, NotReady, fmtBytes, fmtDate, fmtDims, fmtScore } from "./common";
 
 function KV({ k, v }: { k: string; v: React.ReactNode }) {
@@ -54,6 +55,7 @@ function Detail({ d }: { d: ImageDetail }) {
             </div>))}
           </div>)}
       </div>
+      <DetailsOrganization key={`org-${d.content_id}`} contentId={d.content_id} />
       <ExplainPanel key={d.content_id} contentId={d.content_id} />
       <div className="sec"><h3>Capture / camera</h3>
         <dl>

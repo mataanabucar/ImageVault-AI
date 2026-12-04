@@ -127,7 +127,7 @@ export interface DupSummary {
   reviewed: number; dismissed: number; recoverable_bytes_exact: number; recoverable_bytes_visual: number;
 }
 
-export type ExportLayout = "category" | "date" | "person" | "original" | "custom";
+export type ExportLayout = "category" | "date" | "person" | "original" | "custom" | "organized";
 export type NamingTemplate = "original" | "description" | "date_description" | "category_description"
   | "date_category_description" | "person_description" | "custom";
 export interface NamingOptions {
@@ -283,16 +283,18 @@ export interface CategoryRules {
 export interface CategoryCounts { assigned?: number; strong?: number; possible?: number; review?: number; conflicts?: number; stale?: number }
 export interface Category {
   id: number; name: string; kind: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number;
-  description?: string | null; parent_id?: number | null; priority?: number; rules?: CategoryRules | null; rules_digest?: string | null; counts?: CategoryCounts | null;
+  description?: string | null; parent_id?: number | null; priority?: number; organizational?: boolean; rules?: CategoryRules | null; rules_digest?: string | null; counts?: CategoryCounts | null;
 }
 export interface CategoryIn { name: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color?: string | null; description?: string | null; rules?: CategoryRules | null }
-export interface CategoryPatch { name?: string; prompts?: string[]; negative_prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean; description?: string | null; rules?: CategoryRules | null; clear_rules?: boolean }
+export interface CategoryPatch { organizational?: boolean; priority?: number; parent_id?: number | null; name?: string; prompts?: string[]; negative_prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean; description?: string | null; rules?: CategoryRules | null; clear_rules?: boolean }
 export type EvidenceTier = "strong" | "possible" | "review" | "rejected";
 export interface CategoryDraft { prompts: string[]; negative_prompts: string[]; rules: CategoryRules | null; threshold: number }
+export interface DestinationImpact { rel_dir: string; before: number; after: number }
 export interface PreviewSample { content_id: number; score: number; decision: string; hard_reasons?: string[]; signals?: ({ label?: string; kind?: string; delta?: number } | string)[] }
 export interface CategoryPreview {
   counts: Partial<Record<EvidenceTier, number>>; before?: { assigned?: number }; after?: { assigned?: number };
   samples: Partial<Record<EvidenceTier, PreviewSample[]>>;
+  destination_impact?: DestinationImpact[] | null;
 }
 export interface CategoryConflict { content_id: number; state?: string; source?: string; hard_reasons?: string[] }
 
@@ -301,7 +303,7 @@ export interface AiActionRun { content_ids?: number[]; category_ids?: number[] }
 
 // ---- v0.4.0 managed archives (M2) ----
 export type ArchiveStatus = "up_to_date" | "out_of_sync" | "awaiting_review" | "processing" | "conflicts" | "offline";
-export interface ArchiveOrganization { layout: ExportLayout; template?: string | null; [k: string]: unknown }
+export interface ArchiveOrganization { layout: ExportLayout | "organized"; fallback?: string; template?: string | null; [k: string]: unknown }
 export interface ArchiveCounts { entries: number; active: number; quarantined: number; conflicts: number; missing: number; untracked: number }
 export interface ManagedArchive {
   id: number; name: string; root: string; status: ArchiveStatus; dirty: boolean; online: boolean; counts: ArchiveCounts;
@@ -345,3 +347,18 @@ export interface ArchiveHistoryPlan {
 }
 export interface ArchiveQuarantineEntry { id: number; entry_id: number; content_id: number | null; rel_path: string; size: number | null; plan_id: number | null; quarantined_at: string | null }
 export interface ArchiveHistory { plans: ArchiveHistoryPlan[]; quarantine: ArchiveQuarantineEntry[] }
+
+// ---- v0.4.0 organization model (M3) ----
+export interface OrgTag { tag: string; source?: string }
+export interface OrgDestination { archive_id: number; name?: string; rel_dir: string }
+export interface OrgArchiveInfo { archive_id: number; name?: string; layout?: string; planned_dir?: string | null; current_rel_path?: string | null }
+export interface OrgInfo {
+  primary_id?: number | null; primary_name?: string | null; sub_id?: number | null; sub_name?: string | null; conflict?: boolean;
+  file_id?: number | null; file_name?: string | null; archives?: OrgArchiveInfo[];
+  /** manual override, when one exists */
+  override?: { primary_category_id?: number | null; subcategory_id?: number | null } | null;
+  manual?: boolean; reason?: string | null; rel_dir?: string | null;
+  tags?: (string | OrgTag)[]; destinations?: OrgDestination[];
+}
+export interface OrgMapping { category_id: number; category_name?: string; inherited?: boolean; template: string; archive_id?: number | null; scope?: "archive" | "default" | string }
+export interface OrgPreview { destinations: { rel_dir: string; count: number }[]; unsorted?: number; conflicts?: number; total?: number; destination_count?: number; archive_id?: number | null }

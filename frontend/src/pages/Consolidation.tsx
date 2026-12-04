@@ -135,7 +135,7 @@ export default function Consolidation() {
           <div className="form-grid">
             <label className="field">Layout
               <select value={layout} onChange={(e) => setLayout(e.target.value as ExportLayout)}>
-                <option value="date">By date (year/month)</option><option value="category">By category</option><option value="person">By person</option><option value="original">Original structure</option><option value="custom">Custom template</option>
+                <option value="date">By date (year/month)</option><option value="category">By category</option><option value="person">By person</option><option value="original">Original structure</option><option value="organized">Organized (primary category → folder)</option><option value="custom">Custom template</option>
               </select></label>
             {layout === "custom" && <label className="field">Template<input value={template} onChange={(e) => setTemplate(e.target.value)} /></label>}
           </div>

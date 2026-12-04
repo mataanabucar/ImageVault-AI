@@ -152,6 +152,17 @@ def _probe(path, identity=None, blake3_hex=None):
         return "error", None
 
 
+def _exists(path) -> bool:
+    """lexists that treats an unexaminable path (access denied, device error) as existing."""
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def _check_components(root: Path, path: Path) -> None:
     """Every existing directory between root and ``path`` must be a plain directory (no junction/symlink)."""
     current = root
@@ -469,9 +480,29 @@ class _Run:
         self.chunk = max(64 * 1024, min(8 * 1024 * 1024, settings.prefs.hash_chunk_bytes))
         self.errors: list[dict] = []
         self.bytes = 0
+        self.open_txn = None                     # intent journaled but not yet resolved (S1)
+        self.txn_records: dict[str, dict] = {}   # in-memory copy of a running step's stage/staged records
+        self.leftover: dict[str, dict] = {}      # staging files that could not be removed, per txn (M3)
 
     def log(self, event):
         self.journal.write(({"plan_id": self.plan_id} if self.plan_id else {}) | event)
+        txn = event.get("txn")
+        if txn and event.get("event") in ("stage", "staged"):
+            self.txn_records.setdefault(txn, {})[event["event"]] = event
+
+    def durable_log(self, event):
+        """Journal write after a filesystem step may have happened: a failure leaves the intent unresolved."""
+        try:
+            self.log(event)
+        except OSError as exc:
+            raise _NotDurable(f"The archive journal could not record a step's outcome ({exc}); the step stays "
+                              f"unresolved until recovery reconciles it with the files") from exc
+
+    def guard_open(self, exc):
+        """An error escaped while an intent is unresolved: never record it as a plain failure (S1)."""
+        if self.open_txn:
+            raise _NotDurable(f"A journaled step ended with an error whose outcome was not recorded ({exc}); "
+                              f"recovery will reconcile it with the files") from exc
 
     def report(self, op_id, path, message):
         if len(self.errors) < _ERRORS_KEPT:
@@ -595,28 +626,92 @@ class _Run:
                 pass
             raise _NotDurable(f"The database update for a verified file change failed ({exc}); the journal keeps "
                               f"the step for recovery") from exc
-        self.log({"txn": txn, "event": "committed", "outcome": outcome})
+        self.retire(txn, outcome)
         return outcome
+
+    def retire(self, txn, outcome):
+        """Mark the intent committed (its outcome is durably in the DB). If a staging file of the step could not
+        be removed, the intent stays open as ``stage_blocked`` (M3): it counts as unresolved until recovery
+        removes the file (identity-verified) or it is gone."""
+        leftover = self.leftover.pop(txn, None)
+        self.txn_records.pop(txn, None)
+        if leftover and not _exists(leftover["stage"]):
+            leftover = None
+        if leftover:
+            self.durable_log({"txn": txn, "event": "stage_blocked", "outcome": outcome, **leftover})
+            self.report(None, leftover["stage"], "Staging file could not be removed; the archive stays unresolved "
+                                                 "until recovery removes it")
+        else:
+            self.durable_log({"txn": txn, "event": "committed", "outcome": outcome})
+        self.open_txn = None
+
+    def resolve(self, txn, record, exc, on_error):
+        """S1: an action raised. The rename/publish may nevertheless have happened (e.g. a failed arrival
+        post-check), so determine the outcome exactly like recovery does: locate the file(s) by identity + hash
+        at their from/to/stage paths. Returns (outcome, effect); raises _NotDurable if undeterminable."""
+        first = record.get({"move": "dst", "copy": "target", "replace": "qpath", "replace_undo": "undo_q"}
+                           .get(record.get("kind"), ""))
+        if first and not _exists(first):    # the step's first change (no-replace rename/publish) never happened
+            return "rolled_back", exc.effect if isinstance(exc, _StepFailure) else on_error(exc)
+        records = {"intent": record, **self.txn_records.get(txn, {})}
+        scratch = _empty_report(self.archive_id)
+        try:
+            outcome, effect = _reconcile(self, record, records, scratch)
+        except (_Unresolved, OSError, SafetyError, ValueError, KeyError, TypeError) as exc2:
+            try:
+                self.log({"txn": txn, "event": "suspended", "error": f"{exc}; outcome undetermined: {exc2}"})
+            except OSError:
+                pass
+            raise _NotDurable(f"A step failed ({exc}) and its outcome could not be determined ({exc2}); the "
+                              f"journal keeps it for recovery") from exc
+        for item in scratch["uncertain"]:
+            self.leftover.setdefault(txn, {"stage": item["path"], "identity": item.get("identity")})
+        if outcome == "completed":
+            return outcome, effect
+
+        def relocates(eff):
+            return any("rel_path" in u.get("set", {}) for u in (eff or {}).get("entries", []))
+        if isinstance(exc, _StepFailure) and (relocates(exc.effect) or not relocates(effect)):
+            return outcome, exc.effect
+        if relocates(effect):               # the file was found elsewhere (e.g. still in quarantine): record that
+            if effect.get("op"):
+                effect["op"] = [effect["op"][0], effect["op"][1], f"{exc}; {effect['op'][2]}"]
+            return outcome, effect
+        return outcome, on_error(exc)       # nothing moved: the file is where it was (or gone / modified)
 
     def step(self, kind, intent, action, done, abort, on_error):
         txn = uuid4().hex
-        self.log({"txn": txn, "event": "intent", "kind": kind, **intent, "done_effect": done, "abort_effect": abort})
+        record = {"txn": txn, "event": "intent", "kind": kind, **intent, "done_effect": done, "abort_effect": abort}
+        self.log(record)
+        self.open_txn = txn
         try:
             identity = action(txn)
-        except JobCancelled:
-            self.log({"txn": txn, "event": "failed", "error": "cancelled", "effect": None})
-            self.log({"txn": txn, "event": "committed", "outcome": "cancelled"})
+        except JobCancelled:              # raised only by ctx.check() while staging, before any change
+            self.durable_log({"txn": txn, "event": "failed", "error": "cancelled", "effect": None})
+            self.retire(txn, "cancelled")
+            raise
+        except SyncRefused:
             raise
         except (OSError, SafetyError, ValueError) as exc:
             if not self.root_intact():   # outcome unknown while the root is away: keep the intent for recovery
-                self.log({"txn": txn, "event": "suspended", "error": str(exc)})
+                try:
+                    self.log({"txn": txn, "event": "suspended", "error": str(exc)})
+                except OSError:
+                    pass
                 raise _RootChanged(f"The archive root changed or went offline during a step: {exc}") from exc
-            effect = exc.effect if isinstance(exc, _StepFailure) else on_error(exc)
-            self.log({"txn": txn, "event": "failed", "error": str(exc), "effect": effect})
+            outcome, effect = self.resolve(txn, record, exc, on_error)
+            if outcome == "completed":
+                self.durable_log({"txn": txn, "event": "done", "effect": effect, "after_error": str(exc)})
+                applied = self.commit(txn, effect, stale_message="File change verified but the database rows "
+                                                                 "changed meanwhile; run verify")
+                if applied in ("applied", "present"):
+                    return True, None
+                return False, "File change verified but the database rows changed meanwhile; run verify"
+            self.durable_log({"txn": txn, "event": "failed", "error": str(exc), "effect": effect})
             self.commit(txn, effect, stale_message=f"Step failed: {exc}")
             return False, str(exc)
         filled = _fill(done, identity)
-        self.log({"txn": txn, "event": "done", "identity": identity, "effect": filled})
+        self.durable_log({"txn": txn, "event": "done", "identity": identity, "effect": filled})
         outcome = self.commit(txn, filled, stale_message="File change verified but the database rows changed "
                                                          "meanwhile; run verify")
         if outcome == "applied" or outcome == "present":
@@ -679,7 +774,7 @@ class _Run:
                     self.ctx.check()
                 self.log({"txn": txn, "event": "stage", "stage": str(stage)})
                 with create_new_file(stage, staged=True) as dst:
-                    holder = _Stage(dst, stage)
+                    holder = _Stage(dst, stage, txn)
                     try:
                         if norm(file_final_path(dst)) != norm(stage):
                             raise SafetyError("Staging file resolved to an unexpected location")
@@ -728,8 +823,8 @@ class _NoCtx:
 
 
 class _Stage:
-    def __init__(self, handle, path):
-        self.handle, self.path, self.identity = handle, path, None
+    def __init__(self, handle, path, txn=None):
+        self.handle, self.path, self.identity, self.txn = handle, path, None, txn
         self.published = self.keep = False
 
     def cleanup(self, run):
@@ -739,6 +834,8 @@ class _Stage:
             remove_export_stage(self.handle, self.path)
         except (OSError, SafetyError) as exc:
             run.report(None, str(self.path), f"Could not remove staging file: {exc}")
+            if self.txn:                  # M3: the step's intent stays open until the stage is gone
+                run.leftover.setdefault(self.txn, {"stage": str(self.path), "identity": self.identity})
 
 
 def _name_set(op):
@@ -928,6 +1025,23 @@ def freeze_approval(conn, plan_id) -> dict:
     return {"plan_id": plan_id, "token": plan["token"], "state_digest": plan["state_digest"], "op_ids": ids}
 
 
+def _check_library_digest(conn, plan, archive_id) -> None:
+    """M1: inside the worker's BEGIN IMMEDIATE, recompute the archive's library digest and refuse (plan_stale)
+    if the library or the archive settings changed after the plan was previewed/approved (e.g. a category
+    assignment edited between enqueue and run). The approved digest is the plan's ``library_digest`` (its
+    ``state_digest``, which the approval freezes and ``_check_approval`` already pinned)."""
+    from .managed import library_digest
+    try:
+        expected = json.loads(plan["summary_json"] or "{}").get("library_digest")
+    except (TypeError, ValueError, AttributeError):
+        expected = None
+    expected = expected or plan["state_digest"]
+    archive = conn.execute("SELECT * FROM managed_archives WHERE id=?", (archive_id,)).fetchone()
+    if archive is None or library_digest(conn, archive) != expected:
+        raise SyncRefused("plan_stale: the library or the archive settings changed since this plan was approved; "
+                          "nothing was changed - create a new preview")
+
+
 def _check_approval(conn, plan, approval) -> list[int]:
     if not isinstance(approval, dict):
         raise SyncRefused("The sync job carries no frozen approval (token, op ids, state digest)")
@@ -1018,6 +1132,7 @@ def execute_plan(conn, plan_id, ctx, settings, approval=None) -> dict:
                                 (archive_id, plan_id)).fetchone():
                     raise SyncRefused("Another plan is running for this archive")
                 op_ids = _check_approval(conn, plan, approval)
+                _check_library_digest(conn, plan, archive_id)
                 conn.execute("UPDATE archive_sync_plans SET state='running',job_id=?,executed_at=? WHERE id=?",
                              (job_id, utcnow(), plan_id))
                 conn.execute("UPDATE managed_archives SET status='processing' WHERE id=?", (archive_id,))
@@ -1048,6 +1163,7 @@ def execute_plan(conn, plan_id, ctx, settings, approval=None) -> dict:
                             _fail_op(run, op, str(exc), exc.entry_id, exc.entry_state)
                         except (OSError, SafetyError, ValueError) as exc:
                             run.require_root()
+                            run.guard_open(exc)
                             _fail_op(run, op, str(exc))
                         last = (op["seq"], op["id"])
                         ctx.progress(add_done=1, add_bytes=run.bytes - before, stage="sync")
@@ -1214,6 +1330,7 @@ def undo_plan(conn, plan_id, ctx, settings) -> dict:
                                 _apply(conn, {"entries": [{"id": exc.entry_id, "set": {"state": exc.entry_state}}]})
                         except (OSError, SafetyError, ValueError, KeyError, TypeError) as exc:
                             run.require_root()
+                            run.guard_open(exc)
                             ok, reason = False, str(exc)
                         if ok:
                             rolled += 1
@@ -1269,6 +1386,7 @@ def restore_entry(conn, entry_id, settings) -> dict:
                     _apply(conn, {"entries": [{"id": entry_id, "set": {"state": exc.entry_state}}]})
                 return {"status": "failed", "entry_id": entry_id, "error": str(exc)}
             except (OSError, SafetyError) as exc:
+                run.guard_open(exc)
                 return {"status": "failed", "entry_id": entry_id, "error": str(exc)}
             if not ok:
                 return {"status": "conflict" if "already exists" in (reason or "") else "failed",
@@ -1381,6 +1499,10 @@ def _recover_locked(conn, actx: _Ctx, journal, settings):
     for txn, records in pending.items():
         intent = records["intent"]
         run.plan_id = intent.get("plan_id")
+        if "stage_blocked" in records:     # outcome already in the DB; only a leftover staging file remains
+            _recover_stage(run, txn, intent, records["stage_blocked"], report, journal)
+            continue
+        uncertain_before = len(report["uncertain"])
         try:
             outcome, effect = _reconcile(run, intent, records, report)
         except _Unresolved as exc:
@@ -1413,6 +1535,14 @@ def _recover_locked(conn, actx: _Ctx, journal, settings):
             report["reconciled"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
                                          "outcome": outcome})
         journal.write({"txn": txn, "event": "recovered", "outcome": outcome})
+        blocked = report["uncertain"][uncertain_before:]
+        if blocked:                        # M3: keep the intent open until the staging file is gone
+            journal.write({"txn": txn, "event": "stage_blocked", "outcome": outcome, "stage": blocked[0]["path"],
+                           "identity": blocked[0].get("identity")})
+            report["unresolved"] += 1
+            report["pending"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
+                                      "path": blocked[0]["path"], "reason": blocked[0]["reason"]})
+            continue
         journal.write({"txn": txn, "event": "committed", "outcome": outcome})
     if report["conflicts"]:
         with transaction(conn):
@@ -1520,15 +1650,50 @@ def _reconcile(run: _Run, intent, records, report):
     return "conflict", _conflict(intent, f"Unknown journal step {kind!r}")
 
 
+_STAGE_UNKNOWN = ("staging file of unknown identity; left in place (never deleted without identity proof) - "
+                  "remove it by hand once you have checked it")
+_STAGE_KEPT = "staging file changed, locked or could not be removed; left in place"
+
+
 def _drop_stage(run, records, report):
+    """Remove the step's own staging file, only with identity proof. A stage that stays (unknown identity,
+    changed, locked, removal failed) is listed in ``report['uncertain']`` with its path and keeps the step
+    unresolved (M3)."""
     staged, stage = records.get("staged"), records.get("stage")
     if staged:
         if run.remove_stage(staged["stage"], staged.get("identity")):
             report["stages_removed"].append(staged["stage"])
-        elif os.path.lexists(staged["stage"]):
-            report["uncertain"].append({"path": staged["stage"], "reason": "staging file changed; left in place"})
-    elif stage and os.path.lexists(stage["stage"]):
-        report["uncertain"].append({"path": stage["stage"], "reason": "staging file of unknown identity; left in place"})
+        elif _exists(staged["stage"]):
+            report["uncertain"].append({"path": staged["stage"], "identity": staged.get("identity"),
+                                        "reason": _STAGE_KEPT})
+    elif stage and _exists(stage["stage"]):
+        report["uncertain"].append({"path": stage["stage"], "identity": None, "reason": _STAGE_UNKNOWN})
+
+
+def _recover_stage(run, txn, intent, blocked, report, journal):
+    """A step whose DB outcome is recorded but whose staging file could not be removed: retire it once the
+    file is gone (removed here only through an identity-verified handle) and otherwise keep it unresolved."""
+    path, identity = blocked.get("stage"), blocked.get("identity")
+    entry = {"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"), "path": path}
+    if not run.root_intact():
+        report["unresolved"] += 1
+        report["pending"].append(entry | {"reason": "Archive root unavailable"})
+        return
+    try:
+        removed = bool(path and identity and run.remove_stage(path, identity))
+    except SafetyError:
+        removed = False
+    if removed:
+        report["stages_removed"].append(path)
+    elif path and _exists(path):
+        reason = _STAGE_KEPT if identity else _STAGE_UNKNOWN
+        report["uncertain"].append({"path": path, "identity": identity, "reason": reason})
+        report["unresolved"] += 1
+        report["pending"].append(entry | {"reason": reason})
+        return
+    journal.write({"txn": txn, "event": "committed", "outcome": blocked.get("outcome") or "stage_removed"})
+    report["reconciled"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
+                                 "outcome": "stage_removed"})
 
 
 # ------------------------------------------------------------------------------------------------- jobs

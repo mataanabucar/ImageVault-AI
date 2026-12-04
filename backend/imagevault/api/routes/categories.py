@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ...ai.categories import EMPTY_COUNTS, category_counts, conflicts as category_conflicts, ensure_digests, seed_categories
@@ -34,6 +34,7 @@ class Category(BaseCategory):
     priority: int = 0
     rules: Optional[dict[str, Any]] = None
     rules_digest: Optional[str] = None
+    organizational: bool = True        # v0.4.0 M3: may be a primary (folder) category
     counts: CategoryCounts = Field(default_factory=CategoryCounts)
 
 
@@ -43,6 +44,7 @@ class CategoryIn(BaseCategoryIn):
     parent_id: Optional[int] = None
     priority: int = 0
     rules: Optional[dict[str, Any]] = None
+    organizational: bool = True
 
 
 class CategoryPatch(BaseCategoryPatch):
@@ -52,6 +54,8 @@ class CategoryPatch(BaseCategoryPatch):
     priority: Optional[int] = None
     rules: Optional[dict[str, Any]] = None
     clear_rules: bool = False          # back to prompt-only scoring (rules_json NULL)
+    organizational: Optional[bool] = None
+    # parent_id: an explicit null clears the parent (subcategory -> top level); omitted = unchanged.
 
 
 class DraftIn(BaseModel):
@@ -66,6 +70,12 @@ class PreviewIn(BaseModel):
     category_id: Optional[int] = None
     draft: DraftIn = Field(default_factory=DraftIn)
     sample_per_tier: int = Field(24, ge=0, le=200)
+    content_ids: Optional[list[int]] = Field(None, max_length=100_000)   # evaluate only these (M3)
+
+
+class ReferenceIn(BaseModel):
+    content_id: int
+    polarity: Literal["positive", "negative"] = "positive"
 
 
 class FeedbackIn(BaseModel):
@@ -94,6 +104,7 @@ def _row(r: sqlite3.Row, counts: dict | None = None) -> Category:
                     image_count=r["image_count"] or 0, negative_prompts=json.loads(r["negative_prompts_json"] or "[]"),
                     description=r["description"], parent_id=r["parent_id"], priority=r["priority"] or 0,
                     rules=json.loads(r["rules_json"]) if r["rules_json"] else None, rules_digest=r["rules_digest"],
+                    organizational=bool(r["organizational"]) if "organizational" in r.keys() else True,
                     counts=CategoryCounts(**(counts or {**EMPTY_COUNTS, "assigned": r["image_count"] or 0})))
 
 
@@ -111,6 +122,14 @@ def _check_parent(conn, cid: int | None, parent_id: int | None) -> None:
         return
     if parent_id == cid or not conn.execute("SELECT 1 FROM categories WHERE id=?", (parent_id,)).fetchone():
         raise HTTPException(422, "invalid parent_id")
+    if cid is not None:                # no cycles: walk up from the new parent (bounded by the category count)
+        seen, node = set(), parent_id
+        while node is not None and node not in seen:
+            if node == cid:
+                raise HTTPException(422, "invalid parent_id: this would create a cycle")
+            seen.add(node)
+            row = conn.execute("SELECT parent_id FROM categories WHERE id=?", (node,)).fetchone()
+            node = row[0] if row else None
 
 
 @router.get("/categories", response_model=list[Category])
@@ -131,10 +150,10 @@ def create_category(body: CategoryIn, conn: sqlite3.Connection = Depends(get_con
     try:
         cur = conn.execute(
             """INSERT INTO categories(name,kind,prompts_json,negative_prompts_json,threshold,color,created_at,
-                                      rules_json,description,parent_id,priority)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                                      rules_json,description,parent_id,priority,organizational)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (name, "custom", json.dumps(prompts), json.dumps(body.negative_prompts), body.threshold, body.color,
-             utcnow(), rules, body.description, body.parent_id, body.priority))
+             utcnow(), rules, body.description, body.parent_id, body.priority, int(body.organizational)))
     except sqlite3.IntegrityError:
         raise HTTPException(409, "category exists")
     return _one(conn, cur.lastrowid)
@@ -153,7 +172,7 @@ def preview(body: PreviewIn, conn: sqlite3.Connection = Depends(get_conn)):
     if body.category_id is None and not draft.get("prompts") and not draft.get("rules"):
         raise HTTPException(422, "draft needs prompts or rules")
     try:
-        return preview_category(conn, body.category_id, draft, body.sample_per_tier)
+        return preview_category(conn, body.category_id, draft, body.sample_per_tier, content_ids=body.content_ids)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -182,8 +201,14 @@ def patch_category(cid: int, body: CategoryPatch, conn: sqlite3.Connection = Dep
     if body.parent_id is not None:
         _check_parent(conn, cid, body.parent_id)
         sets.append("parent_id=?"); args.append(body.parent_id)
+    elif "parent_id" in body.model_fields_set:
+        sets.append("parent_id=NULL")
     if body.priority is not None:
         sets.append("priority=?"); args.append(int(body.priority))
+    if body.organizational is not None:
+        if body.organizational and r["kind"] == "system":
+            raise HTTPException(422, "system categories cannot be folders")
+        sets.append("organizational=?"); args.append(int(body.organizational))
     if body.clear_rules:
         sets.append("rules_json=NULL")
     elif body.rules is not None:
@@ -230,6 +255,56 @@ def get_conflicts(cid: int, conn: sqlite3.Connection = Depends(get_conn)):
     if not conn.execute("SELECT 1 FROM categories WHERE id=?", (cid,)).fetchone():
         raise HTTPException(404, "category not found")
     return category_conflicts(conn, _model(conn), cid)
+
+
+def _set_reference(conn, cid: int, content_id: int, polarity: str | None) -> dict:
+    """Add (polarity) or remove (None) a reference example in rules.references; the rules digest changes, so
+    this category's evidence becomes stale until it is re-applied. A legacy custom category (rules NULL) gets
+    its equivalent synthesized rules; built-in categories on measured legacy scoring need rules first."""
+    from ...ai.rules import effective_rules
+    r = conn.execute("SELECT * FROM categories WHERE id=? AND kind!='system'", (cid,)).fetchone()
+    if r is None:
+        raise HTTPException(404, "category not found")
+    if not conn.execute("SELECT 1 FROM contents WHERE id=?", (content_id,)).fetchone():
+        raise HTTPException(404, "content not found")
+    rules = effective_rules(r["kind"], json.loads(r["prompts_json"] or "[]"),
+                            json.loads(r["negative_prompts_json"] or "[]"), r["rules_json"])
+    if rules is None:
+        raise HTTPException(422, "this built-in category uses measured legacy scoring; give it rules first")
+    refs = rules["references"]
+    for key in ("positive", "negative"):
+        refs[key] = [v for v in refs[key] if v != content_id]
+    if polarity is not None:
+        refs[polarity].append(content_id)
+    with transaction(conn):
+        conn.execute("UPDATE categories SET rules_json=? WHERE id=?", (_validated_rules(rules), cid))
+        ensure_digests(conn)
+    return {"category_id": cid, "references": refs}
+
+
+@router.get("/categories/{cid}/references")
+def get_references(cid: int, conn: sqlite3.Connection = Depends(get_conn)):
+    r = conn.execute("SELECT rules_json FROM categories WHERE id=?", (cid,)).fetchone()
+    if r is None:
+        raise HTTPException(404, "category not found")
+    refs = (json.loads(r[0]) if r[0] else {}).get("references") or {}
+    return {"category_id": cid, "references": {k: list(refs.get(k) or []) for k in ("positive", "negative")}}
+
+
+@router.post("/categories/{cid}/references")
+def add_reference(cid: int, body: ReferenceIn, conn: sqlite3.Connection = Depends(get_conn)):
+    """Use an image as a positive/negative reference example (stored in rules.references)."""
+    return _set_reference(conn, cid, body.content_id, body.polarity)
+
+
+@router.delete("/categories/{cid}/references")
+def remove_reference(cid: int, content_id: Optional[int] = None, body: Optional[ReferenceIn] = Body(None),
+                     conn: sqlite3.Connection = Depends(get_conn)):
+    """``DELETE /categories/{id}/references?content_id=`` (or body ``{content_id}``) removes the example."""
+    target = content_id if content_id is not None else (body.content_id if body else None)
+    if target is None:
+        raise HTTPException(422, "content_id required")
+    return _set_reference(conn, cid, target, None)
 
 
 @router.post("/categories/{cid}/feedback")

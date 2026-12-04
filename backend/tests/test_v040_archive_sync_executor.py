@@ -92,10 +92,16 @@ class Env:
         return __import__("pathlib").Path(
             self.conn.execute("SELECT root FROM managed_archives WHERE id=?", (archive_id,)).fetchone()[0])
 
+    def digest(self, archive_id):
+        from imagevault.archive import managed
+        return managed.library_digest(self.conn, managed.get_archive(self.conn, archive_id))
+
     def plan(self, archive_id, ops, state="previewed"):
+        digest = self.digest(archive_id)            # as the planner records it (M1: the worker re-checks it)
         plan_id = self.conn.execute("""
-            INSERT INTO archive_sync_plans(archive_id,state,token,state_digest,created_at) VALUES (?,?,?,?,?)
-        """, (archive_id, state, "tok", "digest", utcnow())).lastrowid
+            INSERT INTO archive_sync_plans(archive_id,state,token,state_digest,summary_json,created_at)
+            VALUES (?,?,?,?,?,?)
+        """, (archive_id, state, "tok", digest, json.dumps({"library_digest": digest}), utcnow())).lastrowid
         ids = []
         for seq, op in enumerate(ops):
             src = op.get("src")

@@ -3,6 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import { api } from "../api/client";
 import type { ImageItem, ImageQuery } from "../api/types";
 import { errMsg, useToast } from "./common";
+import { BulkOrg } from "./OrgPanels";
 
 const PAGE = 200;
 
@@ -57,6 +58,7 @@ export function BulkBar({ items, selected, clear, showCategories = true, labels 
           <button className="btn sm" disabled={none || cat === "" || bulk.isPending} onClick={() => bulk.mutate("add")}>Assign</button>
           <button className="btn sm" disabled={none || cat === "" || bulk.isPending} onClick={() => bulk.mutate("remove")}>Remove</button>
           <span className="faint">|</span>
+          <BulkOrg ids={ids} />
         </>
       )}
       <button className="btn sm" disabled={none || ov.isPending} onClick={() => ov.mutate("include")}>{labels?.include ?? "Include"}</button>

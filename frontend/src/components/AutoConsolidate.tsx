@@ -161,7 +161,7 @@ export default function AutoConsolidate({ onPlan }: { onPlan: (id: number) => vo
         <div className="row" style={{ flexWrap: "wrap", gap: 14 }}>
           <label className="field">Folders
             <select value={layout} onChange={(e) => setLayout(e.target.value as ExportLayout)}>
-              <option value="category">By category</option><option value="date">By date (year/month)</option><option value="person">By person</option><option value="original">Original structure</option>
+              <option value="category">By category</option><option value="date">By date (year/month)</option><option value="person">By person</option><option value="original">Original structure</option><option value="organized">Organized (primary category → folder)</option>
             </select></label>
           <label className="chk"><input type="checkbox" checked={aiNames} onChange={(e) => setAiNames(e.target.checked)} /> Descriptive AI filenames</label>
         </div>

@@ -607,9 +607,13 @@ def rethreshold_category(conn: sqlite3.Connection, category_id: int) -> int:
     return apply_categories(conn, [category_id], need_model=False)["assigned"]
 
 
-def preview_category(conn: sqlite3.Connection, category_id: int | None, draft: dict, sample_per_tier: int = 24) -> dict:
+def preview_category(conn: sqlite3.Connection, category_id: int | None, draft: dict, sample_per_tier: int = 24,
+                     content_ids=None) -> dict:
     """Counts and samples a draft would produce, from cached embeddings only (text prompts may be embedded).
-    Nothing is written except text-embedding caches."""
+    Nothing is written except text-embedding caches. ``content_ids`` limits the evaluation to a selection
+    (v0.4.0 M3). For an existing organizational category the result adds ``destination_impact``
+    ``[{rel_dir, before, after}]``: how the library-default destinations of the images whose automatic
+    assignment would change move."""
     override = {"id": category_id, **draft}
     clf = Classifier(conn, need_model=True, override=override)
     target = clf.category_ids[0] if clf.category_ids else None
@@ -623,13 +627,33 @@ def preview_category(conn: sqlite3.Connection, category_id: int | None, draft: d
     counts = {"strong": 0, "possible": 0, "review": 0, "rejected": 0}
     heaps: dict[str, list] = {k: [] for k in counts}
     auto_after = 0
-    for ids, mat in iter_embeddings(conn, chunk=2048):
+    organizational = category_id is not None and bool(conn.execute(
+        "SELECT 1 FROM categories WHERE id=? AND organizational=1 AND kind!='system'", (category_id,)).fetchone())
+    current_auto: dict[int, str] = {}
+    if organizational:
+        current_auto = {r[0]: (r[1] if r[1] in ("strong", "possible") else "possible") for r in conn.execute(
+            """SELECT cc.content_id,ev.decision FROM content_categories cc LEFT JOIN category_evidence ev
+               ON ev.content_id=cc.content_id AND ev.category_id=cc.category_id
+               WHERE cc.category_id=? AND cc.state='auto' AND cc.source<>'user'""", (category_id,))}
+    changes: dict[int, str | None] = {}
+    if content_ids is not None:
+        before = conn.execute(
+            """SELECT count(*) FROM content_categories WHERE category_id=? AND state<>'rejected'
+               AND content_id IN (SELECT value FROM json_each(?))""",
+            (category_id if category_id is not None else -1, json.dumps([int(c) for c in content_ids]))).fetchone()[0]
+        selected = {int(c) for c in content_ids}
+        manual = {k: v for k, v in manual.items() if k in selected}
+    for ids, mat in iter_embeddings(conn, chunk=2048, content_ids=content_ids):
         ids = [int(i) for i in ids]
         evals = _classify_cached(conn, clf, ids, mat)[target]
         for cid, e in zip(ids, evals):
             counts[e.decision] += 1
             if cid not in manual and e.decision in ("strong", "possible"):
                 auto_after += 1
+            if organizational and cid not in manual:
+                new = e.decision if e.decision in ("strong", "possible") else None
+                if current_auto.get(cid) != new:
+                    changes[cid] = new
             heap = heaps[e.decision]
             entry = (e.score or 0.0, -cid, {"content_id": cid, "score": e.score, "decision": e.decision,
                                  "hard_reasons": e.hard_reasons, "signals": e.signals})
@@ -639,8 +663,14 @@ def preview_category(conn: sqlite3.Connection, category_id: int | None, draft: d
                 heapq.heappushpop(heap, entry)
     samples = {k: [entry[2] for entry in sorted(h, key=lambda x: (x[0], x[1]), reverse=True)] for k, h in heaps.items()}
     manual_positive = sum(state != "rejected" for state in manual.values())
-    return {"category_id": category_id, "counts": counts, "before": {"assigned": before},
-            "after": {"assigned": auto_after + manual_positive}, "samples": samples}
+    out = {"category_id": category_id, "counts": counts, "before": {"assigned": before},
+           "after": {"assigned": auto_after + manual_positive}, "samples": samples}
+    if content_ids is not None:
+        out["content_ids"] = len(set(int(c) for c in content_ids))
+    if organizational:
+        from ..organization import destination_impact
+        out["destination_impact"] = destination_impact(conn, category_id, changes)
+    return out
 
 
 @model_session

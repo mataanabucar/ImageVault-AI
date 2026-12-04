@@ -17,7 +17,7 @@ from ..safety import SafetyError
 from .deps import origin_allowed
 from .routes import (
     ai, archive, archives, backups, categories, duplicates, exclusions, exports, images, jobs, libraries,
-    naming, native, people, saved_searches, sources, storage, system, workflow,
+    naming, native, organization, people, saved_searches, sources, storage, system, workflow,
 )
 
 
@@ -126,7 +126,7 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=422, content={"detail": "; ".join(messages)})
 
     for mod in (system, sources, jobs, images, exclusions, duplicates, exports, naming, categories, ai, people,
-                native, libraries, backups, workflow, archive, archives, storage, saved_searches):
+                native, libraries, backups, workflow, archive, archives, storage, saved_searches, organization):
         app.include_router(mod.router, prefix="/api")
 
     dist = (PROJECT_ROOT / "frontend" / "dist").resolve()

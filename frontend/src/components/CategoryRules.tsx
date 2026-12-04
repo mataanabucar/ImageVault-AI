@@ -4,6 +4,8 @@ import { Link } from "react-router-dom";
 import { thumbUrl, api } from "../api/client";
 import type { Category, CategoryRules, EvidenceTier, PreviewSample } from "../api/types";
 import { Badge, errMsg, fmtNum, useToast } from "./common";
+import { TemplateField, saveDefaultTemplate, useInvalidateOrg, useMappings } from "./OrgPanels";
+import { useGalleryState } from "./selection";
 
 const lines = (t: string) => t.split("\n").map((x) => x.trim()).filter(Boolean);
 const csv = (t: string) => t.split(",").map((x) => x.trim()).filter(Boolean);
@@ -32,7 +34,7 @@ function fromCategory(c: Category): Form {
   };
 }
 
-function toRules(f: Form): CategoryRules {
+function toRules(f: Form, refs?: CategoryRules["references"]): CategoryRules {
   const people = f.peopleMode === "none" ? { min: null, max: 0 } : f.peopleMode === "atleast" ? { min: f.pMin, max: null }
     : f.peopleMode === "atmost" ? { min: null, max: f.pMax } : f.peopleMode === "between" ? { min: f.pMin, max: f.pMax } : { min: null, max: null };
   return {
@@ -41,6 +43,7 @@ function toRules(f: Form): CategoryRules {
     objects: { require: csv(f.objRequire), exclude: csv(f.objExclude) },
     context: { mode: f.ctxMode, include: csv(f.ctxInclude), exclude: csv(f.ctxExclude) },
     sensitivity: f.sensitivity, verification: f.verification,
+    ...(refs ? { references: refs } : {}),
   };
 }
 
@@ -52,15 +55,22 @@ const sigText = (s: NonNullable<PreviewSample["signals"]>[number]) => (typeof s 
 
 function Preview({ c, form, focusTier }: { c: Category; form: Form; focusTier?: EvidenceTier | null }) {
   const qc = useQueryClient();
+  const gal = useGalleryState();
+  const [onSel, setOnSel] = useState(false);
   const toast = useToast();
   const [shown, setShown] = useState<{ tier: EvidenceTier; s: PreviewSample } | null>(null);
   const pv = useMutation({
-    mutationFn: () => api.previewCategory({ category_id: c.id, sample_per_tier: 24, draft: { prompts: lines(form.prompts), negative_prompts: lines(form.negs), rules: toRules(form), threshold: form.threshold } }),
+    mutationFn: (ids?: number[]) => api.previewCategory({ category_id: c.id, sample_per_tier: 24, ...(ids ? { content_ids: ids } : {}), draft: { prompts: lines(form.prompts), negative_prompts: lines(form.negs), rules: toRules(form, c.rules?.references), threshold: form.threshold } }),
     onError: (e) => toast("err", errMsg(e)),
   });
   const fb = useMutation({
     mutationFn: (a: { id: number; v: "confirm" | "reject" }) => api.categoryFeedback(c.id, a.id, a.v),
     onSuccess: (_, a) => { toast("ok", a.v === "confirm" ? "Marked as a good example. Preview again to see the effect." : "Marked as a bad example. Preview again to see the effect."); qc.invalidateQueries({ queryKey: ["categories"] }); },
+    onError: (e) => toast("err", errMsg(e)),
+  });
+  const ref = useMutation({
+    mutationFn: (a: { id: number; p: "positive" | "negative" }) => api.addCategoryReference(c.id, a.id, a.p),
+    onSuccess: (_, a) => { toast("ok", `Added as a ${a.p} example. Preview again to see the effect.`); if (c.kind === "custom" && !c.rules) toast("ok", "Prompts were converted to rules; edit them under Must show."); qc.invalidateQueries({ queryKey: ["categories"] }); },
     onError: (e) => toast("err", errMsg(e)),
   });
   const d = pv.data;
@@ -72,10 +82,13 @@ function Preview({ c, form, focusTier }: { c: Category; form: Form; focusTier?: 
   const tiers = focusTier ? [...TIERS.filter((t) => t.id === focusTier), ...TIERS.filter((t) => t.id !== focusTier)] : TIERS;
   return (
     <div className="col" style={{ gap: 8 }}>
-      <div className="row"><button className="btn" disabled={pv.isPending} onClick={() => pv.mutate()}>{pv.isPending ? "Previewing..." : "Preview"}</button>
+      <div className="row"><button className="btn" disabled={pv.isPending} onClick={() => { setOnSel(false); pv.mutate(undefined); }}>{pv.isPending ? "Previewing..." : "Preview"}</button>
+        <button className="btn" disabled={pv.isPending || gal.ids.length === 0} title={gal.ids.length ? "" : "Select images in the Library first"}
+          onClick={() => { setOnSel(true); pv.mutate(gal.ids); }}>Test on selection ({fmtNum(gal.ids.length)})</button>
         <span className="faint">Uses stored analysis only. Nothing is changed until you save and apply.</span></div>
       {d && (
         <div className="col" style={{ gap: 8 }} data-testid="category-preview">
+          {onSel && <div className="notice">Showing results for your {fmtNum(gal.ids.length)} selected images only. Nothing is applied.</div>}
           <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
             {TIERS.map((t) => <span key={t.id}><Badge kind={t.kind}>{t.label}</Badge> <b>{fmtNum(d.counts?.[t.id] ?? 0)}</b></span>)}
             <span className="muted">Assigned images: {fmtNum(d.before?.assigned)} now, {fmtNum(d.after?.assigned)} after applying</span>
@@ -105,12 +118,47 @@ function Preview({ c, form, focusTier }: { c: Category; form: Form; focusTier?: 
                   <div className="row">
                     <button className="btn sm" disabled={fb.isPending} onClick={() => fb.mutate({ id: shown.s.content_id, v: "confirm" })}>Yes, this belongs</button>
                     <button className="btn sm" disabled={fb.isPending} onClick={() => fb.mutate({ id: shown.s.content_id, v: "reject" })}>No, this does not belong</button>
+                    {c.kind !== "builtin" && <button className="btn sm" disabled={ref.isPending} onClick={() => ref.mutate({ id: shown.s.content_id, p: "positive" })}>Use as positive example</button>}
+                    {c.kind !== "builtin" && <button className="btn sm" disabled={ref.isPending} onClick={() => ref.mutate({ id: shown.s.content_id, p: "negative" })}>Use as negative example</button>}
                     <Link className="btn sm" to={`/library?content=${shown.s.content_id}`}>Open image</Link>
                   </div>
                 </div>
               </div>
             </div>)}
+          {(d.destination_impact ?? []).length > 0 && (
+            <div data-testid="destination-impact">
+              <div className="muted">Folder impact (images per folder)</div>
+              <table className="t"><thead><tr><th>Folder</th><th className="num">Before</th><th className="num">After</th></tr></thead>
+                <tbody>{(d.destination_impact ?? []).map((x) => <tr key={x.rel_dir}><td className="mono">{x.rel_dir || "(archive root)"}</td><td className="num">{fmtNum(x.before)}</td><td className="num">{fmtNum(x.after)}</td></tr>)}</tbody></table>
+            </div>)}
         </div>)}
+    </div>
+  );
+}
+
+function References({ c }: { c: Category }) {
+  const qc = useQueryClient();
+  const toast = useToast();
+  const rm = useMutation({
+    mutationFn: (id: number) => api.removeCategoryReference(c.id, id),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["categories"] }),
+    onError: (e) => toast("err", errMsg(e)),
+  });
+  const pos = c.rules?.references?.positive ?? [], neg = c.rules?.references?.negative ?? [];
+  const groups = [{ label: "Good examples (should belong)", ids: pos, kind: "ok" as const }, { label: "Bad examples (should not belong)", ids: neg, kind: "err" as const }];
+  return (
+    <div className="col" style={{ gap: 4 }} data-testid="category-references">
+      <div className="muted"><b>Reference examples</b> <span className="faint">- add them from Preview results (open a sample, then "Use as positive/negative example").</span></div>
+      {pos.length + neg.length === 0 && <span className="faint">None yet.</span>}
+      {groups.map((g) => g.ids.length > 0 && (
+        <div key={g.label}><Badge kind={g.kind}>{g.label}</Badge>
+          <div className="row" style={{ flexWrap: "wrap", gap: 6, marginTop: 3 }}>
+            {g.ids.map((id) => (
+              <span key={id} style={{ position: "relative" }}>
+                <img src={thumbUrl(id)} alt="" loading="lazy" style={{ width: 56, height: 56, objectFit: "cover", display: "block" }} />
+                <button className="btn sm" style={{ position: "absolute", top: 0, right: 0, padding: "0 4px" }} title="Remove example" disabled={rm.isPending} onClick={() => rm.mutate(id)}>x</button>
+              </span>))}
+          </div></div>))}
     </div>
   );
 }
@@ -148,10 +196,23 @@ export default function CategoryRulesEditor({ c, onClose, view }: { c: Category;
   const [f, setF] = useState<Form>(() => fromCategory(c));
   const up = <K extends keyof Form>(k: K) => (v: Form[K]) => setF((x) => ({ ...x, [k]: v }));
   const custom = c.kind === "custom";
-  const body = useMemo(() => ({ prompts: lines(f.prompts), negative_prompts: lines(f.negs), threshold: f.threshold, description: f.description, rules: toRules(f) }), [f]);
+  const inv = useInvalidateOrg();
+  const allCats = useQuery({ queryKey: ["categories"], queryFn: api.categories, retry: false });
+  const maps = useMappings(null);
+  const [org, setOrg] = useState({ organizational: c.organizational !== false, priority: c.priority ?? 0, parent: c.parent_id ?? null as number | null });
+  const [tpl, setTpl] = useState<string | null>(null);
+  const curTpl = tpl ?? (maps.data ?? []).find((m) => m.category_id === c.id && !m.inherited)?.template ?? "";
+  // parent choices: not itself, not any of its descendants
+  const parents = useMemo(() => {
+    const list = allCats.data ?? [];
+    const bad = new Set<number>([c.id]);
+    for (let grew = true; grew;) { grew = false; for (const x of list) if (x.parent_id != null && bad.has(x.parent_id) && !bad.has(x.id)) { bad.add(x.id); grew = true; } }
+    return list.filter((x) => !bad.has(x.id));
+  }, [allCats.data, c.id]);
+  const body = useMemo(() => ({ prompts: lines(f.prompts), negative_prompts: lines(f.negs), threshold: f.threshold, description: f.description, rules: toRules(f, c.rules?.references), organizational: org.organizational, priority: org.priority, parent_id: org.parent }), [f, org, c.rules]);
   const saveApply = useMutation({
-    mutationFn: async () => { await api.patchCategory(c.id, body); return api.applyCategory(c.id); },
-    onSuccess: (j) => { toast("ok", `Saved. Applying "${c.name}" (job #${j.id})`); qc.invalidateQueries({ queryKey: ["categories"] }); qc.invalidateQueries({ queryKey: ["jobs"] }); onClose(); },
+    mutationFn: async () => { await api.patchCategory(c.id, body); if (tpl != null) await saveDefaultTemplate(c.id, tpl); return api.applyCategory(c.id); },
+    onSuccess: (j) => { inv(); toast("ok", `Saved. Applying "${c.name}" (job #${j.id})`); qc.invalidateQueries({ queryKey: ["categories"] }); qc.invalidateQueries({ queryKey: ["jobs"] }); onClose(); },
     onError: (e) => { toast("err", errMsg(e)); qc.invalidateQueries({ queryKey: ["categories"] }); },
   });
   const clear = useMutation({
@@ -165,6 +226,21 @@ export default function CategoryRulesEditor({ c, onClose, view }: { c: Category;
       {(c.counts?.stale ?? 0) > 0 && <div className="notice warn">{fmtNum(c.counts?.stale)} images have out-of-date results for this category. Save &amp; apply to refresh them.</div>}
       {!custom && <div className="notice">Built-in categories keep their tuned scoring; you can still add rules on top, but results are best checked with Preview.</div>}
       <label className="field">Description<input value={f.description} onChange={(e) => up("description")(e.target.value)} placeholder="What belongs in this category, in plain words" /></label>
+      <div className="row" style={{ flexWrap: "wrap", gap: 14, alignItems: "flex-start" }} data-testid="category-organization">
+        <label className="field"><span className="row"><input type="checkbox" checked={org.organizational} onChange={(e) => setOrg((o) => ({ ...o, organizational: e.target.checked }))} /> Use as folder</span>
+          <span className="faint">Off = descriptive only; this category never decides a folder.</span></label>
+        {org.organizational && <>
+          <label className="field">Priority
+            <input type="number" style={{ width: 70 }} value={org.priority} onChange={(e) => setOrg((o) => ({ ...o, priority: Number(e.target.value) || 0 }))} />
+            <span className="faint">Higher wins when an image fits several folder categories.</span></label>
+          <label className="field">Parent category (makes this a subcategory)
+            <select value={org.parent ?? ""} onChange={(e) => setOrg((o) => ({ ...o, parent: e.target.value === "" ? null : Number(e.target.value) }))}>
+              <option value="">None (top level)</option>{parents.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+          <div className="field">Destination folder template
+            {maps.isError ? <span className="faint">Not available yet.</span> : <TemplateField value={curTpl} onChange={setTpl} primary={c.name} />}</div></>}
+      </div>
+      {c.kind !== "builtin" && <References c={c} />}
+      {c.kind !== "builtin" && !c.rules && (c.prompts ?? []).length > 0 && <div className="faint">Adding a reference example converts this category's prompts into rules; edit them under Must show.</div>}
       <div className="grid2">
         <Area label="Must show (all groups needed; separate alternatives with |)" v={f.require} set={up("require")} rows={3} ph={"one group per line, e.g.\nan ice dyed shirt | an ice dyed garment\nclothing laid flat or on a hanger"} />
         <Area label="Nice to have (raises the score)" v={f.prefer} set={up("prefer")} rows={3} ph="one per line" />

@@ -20,7 +20,7 @@ from ..jobs.context import JobCancelled
 from ..safety import (SafetyError, create_new_file, file_final_path, file_identity, is_reparse, is_within,
                       open_export_stage, open_manifest_file, open_source_readonly, publish_export_stage,
                       remove_export_stage)
-from .paths import (check_alias_overlap, check_parents, guarded_directory, numbered, relative_destination,
+from .paths import (_component, check_alias_overlap, check_parents, guarded_directory, numbered, relative_destination,
                     validate_root, validate_template)
 from .selection import (apply_groups, categories, check_indexed_file, group_policy, matching_files,
                         person, restrict_selection, selection_rows)
@@ -95,7 +95,12 @@ def _plan_item(conn, req, export_id, root, row, occupied, *, omitted=False, chan
     labels = categories(conn, key) if req.layout in {"category", "custom"} else []
     primary = labels[0] if labels else "Uncategorized"
     who = person(conn, key) if req.layout in {"person", "custom"} else "Unknown person"
-    desired = root / relative_destination(req, row, primary, who)
+    if req.layout == "organized":      # v0.4.0 M3: primary category / subcategory / destination mappings
+        from .. import organization
+        info = organization.resolve(conn, [key], file_ids={key: row["id"]})[key]
+        desired = root.joinpath(*info["rel_dir"].split("/"), organization.safe_component(_component(row["name"])))
+    else:
+        desired = root / relative_destination(req, row, primary, who)
     if not (omitted or changed):
         check_parents(desired.parent)
     dest, collision = (desired, 0) if omitted else _new_name(desired, occupied)

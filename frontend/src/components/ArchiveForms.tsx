@@ -5,6 +5,7 @@ import type { ArchiveOrganization, ManagedArchive, NamingOptions, Scope } from "
 import { Dialog, FolderPicker, errMsg, fmtNum, useToast } from "./common";
 import { DEFAULT_NAMING, NamingOptionsForm } from "./NamingPanel";
 import { useGalleryState } from "./selection";
+import { MappingsEditor } from "./OrgPanels";
 
 type ScopeKind = "all" | "selected" | "categories" | "sources" | "filtered";
 const SCOPES: { id: ScopeKind; label: string }[] = [
@@ -49,17 +50,20 @@ export function ScopePicker({ initial, onChange }: { initial?: Scope | null; onC
 }
 
 /** Organization layout + naming controls (reused from Consolidation). */
-export function LayoutNaming({ org, onOrg, naming, onNaming }: { org: ArchiveOrganization; onOrg: (o: ArchiveOrganization) => void; naming: NamingOptions; onNaming: (n: NamingOptions) => void }) {
+export function LayoutNaming({ org, onOrg, naming, onNaming, archiveId }: { archiveId?: number; org: ArchiveOrganization; onOrg: (o: ArchiveOrganization) => void; naming: NamingOptions; onNaming: (n: NamingOptions) => void }) {
   return (
     <div className="col">
       <div className="row" style={{ flexWrap: "wrap", gap: 14 }}>
         <label className="field">Folder organization
           <select value={org.layout} onChange={(e) => onOrg({ ...org, layout: e.target.value as ArchiveOrganization["layout"] })}>
-            <option value="category">By category</option><option value="date">By date (year/month)</option><option value="person">By person</option>
+            <option value="organized">Organized (primary category → folder)</option><option value="category">By category</option><option value="date">By date (year/month)</option><option value="person">By person</option>
             <option value="original">Original structure</option><option value="custom">Custom template</option>
           </select></label>
         {org.layout === "custom" && <label className="field">Template<input value={org.template ?? ""} onChange={(e) => onOrg({ ...org, template: e.target.value })} /></label>}
       </div>
+      {org.layout === "organized" && (archiveId != null
+        ? <MappingsEditor archiveId={archiveId} fallback={org.fallback ?? ""} onFallback={(f) => onOrg({ ...org, fallback: f })} />
+        : <div className="faint">Each image goes to the folder of its main category. Save the archive, then open its settings to edit folder rules.</div>)}
       {org.layout === "custom" && <div className="faint">Placeholders: {"{year} {month:02} {day:02} {category} {person} {name} {ext}"}</div>}
       <NamingOptionsForm value={naming} onChange={onNaming} />
     </div>
@@ -123,7 +127,7 @@ export function ArchiveSettings({ a, onClose }: { a: ManagedArchive; onClose: ()
     setBusy(true); setErr(null);
     try {
       await api.patchArchive(a.id, { name: name.trim(), organization: org, naming, scope });
-      qc.invalidateQueries({ queryKey: ["archives"] });
+      qc.invalidateQueries({ queryKey: ["archives"] }); qc.invalidateQueries({ queryKey: ["organization"] });
       toast("ok", "Settings saved. No files change until you apply a sync preview.");
       onClose();
     } catch (e) { setErr(errMsg(e)); } finally { setBusy(false); }
@@ -136,7 +140,7 @@ export function ArchiveSettings({ a, onClose }: { a: ManagedArchive; onClose: ()
         <label className="field">Name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
         <div className="muted">Folder: <span className="mono">{a.root}</span></div>
         <ScopePicker initial={a.scope} onChange={(s, e) => { setScope(s); setEmpty(e); }} />
-        <LayoutNaming org={org} onOrg={setOrg} naming={naming} onNaming={setNaming} />
+        <LayoutNaming archiveId={a.id} org={org} onOrg={setOrg} naming={naming} onNaming={setNaming} />
         <div className="notice">Changing these marks the archive as out of sync. Existing files are only moved or renamed after you review and apply a sync preview.</div>
         {err && <div className="notice err">{err}</div>}
       </div>
