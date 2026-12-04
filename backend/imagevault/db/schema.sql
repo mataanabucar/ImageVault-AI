@@ -523,3 +523,37 @@ CREATE TABLE IF NOT EXISTS archive_sync_ops (
   updated_at    TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_archive_sync_ops_plan ON archive_sync_ops(plan_id, op, status);
+
+-- ============================================================== v6 (v0.4.0) organization model
+-- categories.organizational (in database._ADDED_COLUMNS): 1 = may be a primary (folder) category, 0 = descriptive only.
+
+-- Manual primary/subcategory overrides only (automatic primaries are resolved at read time, organization.py).
+CREATE TABLE IF NOT EXISTS content_organization (
+  content_id          INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+  primary_category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+  subcategory_id      INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+  source              TEXT NOT NULL DEFAULT 'user',
+  note                TEXT,
+  updated_at          TEXT NOT NULL
+);
+
+-- User and automatic descriptive tags (category-derived tags are computed at read time).
+CREATE TABLE IF NOT EXISTS content_tags (
+  content_id  INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  tag         TEXT NOT NULL,
+  tag_key     TEXT NOT NULL,                   -- casefolded, whitespace-collapsed
+  source      TEXT NOT NULL,                   -- 'user'|'auto'
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (content_id, tag_key)
+);
+CREATE INDEX IF NOT EXISTS ix_content_tags_key ON content_tags(tag_key);
+
+-- Destination folder template per primary category; archive_id NULL = library default.
+CREATE TABLE IF NOT EXISTS destination_mappings (
+  id          INTEGER PRIMARY KEY,
+  archive_id  INTEGER REFERENCES managed_archives(id) ON DELETE CASCADE,
+  category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+  template    TEXT NOT NULL,                   -- e.g. "Diamond Dyes Products/{sub}"
+  updated_at  TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_destination_mappings ON destination_mappings(COALESCE(archive_id, 0), category_id);

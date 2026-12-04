@@ -164,3 +164,35 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 - `dirty` is computed lazily: a library-state digest (category assignments, duplicate decisions, exclusions, names, archive config) is stored with each plan; GET /archives compares it. No hooks in other modules.
 - Journal: `<library data dir>/archives/<archive_id>/journal.jsonl` via `safety.open_manifest_file`; each op writes `intent` (fsync) before and `done`/`failed` after the filesystem step; DB rows updated only after the step is verified. Recovery inspects each `intent` without `done` and reconciles by identity + hash (file at from or to), never guessing.
 - File primitives: copy = existing export staging (`safety.create_new_file(staged=True)` → BLAKE3 verify → `safety.publish_export_stage`); move/rename/quarantine/restore = `safety.move_managed_file` (identity-pinned, hash-verified, no replace). Quarantine path `.imagevault-quarantine/<plan_id>/<rel_path>` inside the archive root (excluded from desired/actual scans).
+
+## M3 contract — organization model + Smart Category Builder (v0.4.0b)
+
+### Concepts
+- **Descriptive categories** (many per image) stay as today. **Primary organizational category** (one per image) decides the
+  physical folder; optional **subcategory** = a child category (`categories.parent_id`) of the primary that is also assigned.
+- **Tags**: free descriptive labels (e.g. "Ice dyed", "blue", "product photography"), from assigned non-primary
+  categories (source `category`), user (`user`) and optional colour words (`auto`). Tags never decide folders.
+- Primary resolution order: manual override → highest `categories.priority` among *organizational* categories assigned to the image
+  (strong before possible; manual-confirmed before AI) → ties by score then category id → fallback destination. Never "highest AI score" alone.
+- Destination = mapping template for the primary (default `{primary}/{sub}`), else archive fallback (`organization.fallback`, default `Unsorted`).
+  Templates support `{primary}`, `{sub}`, `{year}`, `{month}`, `{person}`, `{source_folder}`; Windows rules as export paths.
+
+### Schema 6 (lead)
+- `categories` + `organizational INTEGER NOT NULL DEFAULT 1` (0 = descriptive only, never a folder).
+- `content_organization(content_id PK, primary_category_id, subcategory_id, source 'user', note, updated_at)` — manual overrides only.
+- `content_tags(content_id, tag, tag_key, source 'user'|'auto', PRIMARY KEY(content_id, tag_key))` — user/auto tags (category tags are derived at read time).
+- `destination_mappings(id, archive_id NULL = library default, category_id, template, UNIQUE(archive_id, category_id))`.
+
+### Backend
+- `organization.py`: `resolve(conn, content_ids, archive=None) -> {cid: {primary_id, sub_id, tags, rel_dir, reason}}`; `resolve_destinations(conn, archive, cids)` keeps the M2 signature (used by archive desired state and, when `layout == "organized"`, export planning).
+- API (`api/routes/organization.py`): `GET /organization/{content_id}`; `PUT /organization/{content_id} {primary_category_id|null, subcategory_id|null}`;
+  `POST /organization/bulk {content_ids, primary_category_id, subcategory_id}`; `GET/POST/DELETE /tags/{content_id}`, `POST /tags/bulk {content_ids, add, remove}`;
+  `GET/PUT /organization/mappings?archive_id=` `[{category_id, template}]`; `GET /organization/preview?archive_id=&limit=` → `{destinations: [{rel_dir, count}], unsorted, conflicts}`.
+- Categories: `priority`, `parent_id`, `organizational` editable via PATCH; preview (C2) adds `destination_impact: [{rel_dir, before, after}]` when the category is organizational.
+- Any change here makes affected managed archives `dirty` (lazy digest already covers categories; extend digest to these tables).
+- Smart builder additions: `POST /categories/{id}/references {content_id, polarity: "positive"|"negative"}` / `DELETE` (stored in rules.references); preview accepts `content_ids` (test on a selection before applying globally).
+
+### UI
+- Category editor: parent (subcategory), priority, "Use as folder" (organizational), destination template, reference examples (add from gallery/preview: "Use as positive/negative example").
+- Image details: primary category + subcategory pickers, tags chips, current/planned archive destination(s).
+- Organization page section: mappings table with live destination preview counts.
