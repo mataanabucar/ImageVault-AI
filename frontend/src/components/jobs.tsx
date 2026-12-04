@@ -4,10 +4,26 @@ import { api } from "../api/client";
 import type { Job } from "../api/types";
 import { Badge, Bar, JOB_STATE_KIND, fmtBytes, fmtDur, fmtNum, isActiveJob, useToast, errMsg } from "./common";
 
+/** Last seen state per job id (shared by every useJobs observer) so a job finishing is detected exactly once. */
+const seenJobs = new Map<number, string>();
+const DATA_KEYS = ["categories", "images", "content", "explain", "reviewqueue", "search", "stats", "aistatus", "ai-actions", "category-conflicts", "category-preview", "dupsummary", "dupgroups"];
+
 export function useJobs(limit = 30) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: ["jobs", limit],
-    queryFn: () => api.jobs(limit),
+    queryFn: async () => {
+      const jobs = await api.jobs(limit);
+      const first = seenJobs.size === 0;
+      let finished = false;
+      for (const j of jobs) {
+        const prev = seenJobs.get(j.id);
+        if (!first && prev !== j.state && !isActiveJob(j.state)) finished = true;
+        seenJobs.set(j.id, j.state);
+      }
+      if (finished) for (const k of DATA_KEYS) qc.invalidateQueries({ queryKey: [k] });
+      return jobs;
+    },
     refetchInterval: (q) => ((q.state.data as Job[] | undefined)?.some((j) => isActiveJob(j.state)) ? 1000 : 4000),
     retry: false,
   });
@@ -62,3 +78,5 @@ export function JobProgress({ job }: { job: Job }) {
     </div>
   );
 }
+
+

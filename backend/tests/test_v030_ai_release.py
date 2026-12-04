@@ -113,7 +113,7 @@ def test_unified_search_backfills_cache_and_tracks_review_changes(library, monke
     assert first["items"][0]["matched"] == ["metadata", "people", "text", "visual"]
     assert "invoice" in first["items"][0]["snippet"].casefold()
     filtered = client.post("/api/search", json={"q": "invoice", "filters": {"min_width": 33}}).json()
-    assert filtered == {"items": [], "total": 0}
+    assert filtered["items"] == [] and filtered["total"] == 0
     assert client.patch("/api/people/clusters/5", json={"name": "Robin"}).status_code == 200
     assert client.post("/api/search", json={"q": "Taylor", "modes": ["people"]}).json()["total"] == 0
     assert client.post("/api/search", json={"q": "Robin", "modes": ["people"]}).json()["total"] == 1

@@ -79,6 +79,7 @@ const LINKS: Record<string, string> = { "/archive": "/consolidation" };
 const LABELS: Record<string, string> = {
   uncertain_duplicates: "Uncertain duplicate groups to review", low_confidence_categories: "Low-confidence category assignments",
   unnamed_people: "People without a name", failed_files: "Files that failed to read", unverified_exports: "Archive copies not yet verified",
+  ambiguous_categories: "Images with uncertain category matches", category_conflicts: "Manual category choices that break a rule",
 };
 
 /** Review queue: counts of things that need a human decision, each linking to the right page. */
@@ -94,9 +95,17 @@ export function ReviewQueuePanel() {
           return items.length === 0 ? <div className="muted">Nothing needs review.</div> : (
             <div className="tiles">
               {items.map((i) => (
-                <Link key={i.kind} to={LINKS[i.link] ?? i.link} className="tile" style={{ textDecoration: "none", color: "inherit" }} data-kind={i.kind}>
-                  <div className="l">{LABELS[i.kind] ?? i.kind.replace(/_/g, " ")}</div><div className="v">{fmtNum(i.count)}</div><div className="s">Open</div>
-                </Link>))}
+                <div key={i.kind} className="tile" data-kind={i.kind}>
+                  <Link to={LINKS[i.link] ?? i.link} style={{ textDecoration: "none", color: "inherit", display: "block" }}>
+                    <div className="l">{LABELS[i.kind] ?? i.kind.replace(/_/g, " ")}</div><div className="v">{fmtNum(i.count)}</div><div className="s">Open</div>
+                  </Link>
+                  {(i.categories ?? []).length > 0 && (
+                    <div className="col" style={{ gap: 2, marginTop: 4 }}>
+                      {(i.categories ?? []).slice(0, 6).map((c) => (
+                        <Link key={c.category_id} to={c.link} className="faint" data-testid="review-category-link">{c.name} ({fmtNum(c.count)})</Link>))}
+                      {(i.categories ?? []).length > 6 && <span className="faint">and {(i.categories ?? []).length - 6} more</span>}
+                    </div>)}
+                </div>))}
             </div>);
         })()}
       </div>

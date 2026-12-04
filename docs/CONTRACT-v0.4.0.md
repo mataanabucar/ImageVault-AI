@@ -96,3 +96,60 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 | Codex S (reliability) | `ai/search.py`, `api/routes/{duplicates,exports,workflow,system,images}.py`, `workflow.py`, `export/{selection,service}.py` (scope only), `dedup/**`, `scanner/pipeline.py` (post-scan chain), `imagevault/__init__.py`, `backend/tests/test_v031_core_*.py`, `backend/tests/test_derivatives.py` |
 | Sonnet UI | `frontend/**` |
 | Lead | schema/db, `config.py`, `api/schemas.py`, docs, integration |
+
+## M2 contract — managed archives (v0.4.0a)
+
+### Concepts
+- **Managed archive** = registered destination root linked to the active library. Not a source; never indexed. Its
+  root is added to `safety.reserved_export_roots` (scanner prunes it; a parent source may contain it — existing
+  prune mechanism, enforced in scan + export; a source inside an archive is refused as today).
+- The app may modify only **owned entries**: files it copied/adopted whose identity (volume serial + file id) and
+  full BLAKE3 match the entry immediately before the change, checked through the same open handle.
+- Never: overwrite, delete, follow reparse points, touch sources, touch untracked/unknown files, act across archives/libraries.
+- "Removal" = same-volume handle-based move into `<root>\.imagevault-quarantine\<plan_id>\<rel_path>`; restorable.
+
+### Schema 5 (lead)
+- `managed_archives(id, name, root, root_identity_json, organization_json, naming_json, scope_json, status, dirty, adopted_from_export_id, created_at, last_sync_at, last_verified_at)`;
+  status: `up_to_date|out_of_sync|awaiting_review|processing|conflicts|offline`.
+- `archive_entries(id, archive_id, content_id, file_id, rel_path, blake3, size, identity_json, state, origin, export_item_id, name_digest, updated_at)`;
+  state: `active|quarantined|missing|modified|conflict`; origin: `export|adopted|sync`. Unique active rel_path per archive (case-insensitive key).
+- `archive_untracked(archive_id, rel_path, size, mtime, blake3, matched_content_id, status)` status `untracked|claimed|ignored`.
+- `archive_sync_plans(id, archive_id, state, state_digest, summary_json, created_at, executed_at)`; state `previewed|running|completed|failed|superseded|interrupted`.
+- `archive_sync_ops(id, plan_id, seq, op, content_id, entry_id, from_rel, to_rel, reason, blake3, size, selected, status, error, updated_at)`;
+  op: `copy|move|rename|replace|quarantine|restore|conflict|noop`; status `pending|done|skipped|failed|postponed|rolled_back`.
+- Journal: `<library>/archives/<archive_id>/journal.jsonl` (intent → done per op, fsync), replayed on next open; DB is updated only after the filesystem step is verified.
+
+### Desired state
+`archive/desired.py: desired_state(conn, archive) -> iterator[(content_id, file_id, rel_path, blake3, size, reason)]`
+- Eligible = archive scope (C5 scope object) ∩ not excluded ∩ duplicate keepers (existing export selection rules, D-8/D-14).
+- Directory from `organization.resolve_destinations(conn, archive, content_ids)` (M3 provides; M2 ships a version
+  using the existing export layouts). Filename from naming; **sticky**: an entry keeps its name unless its naming
+  inputs digest (`name_digest`) or a manual override changed. No churn on unchanged libraries.
+
+### Sync plan (diff desired vs verified actual)
+- new eligible → `copy` (existing staged copy + BLAKE3 verify + exclusive publish)
+- dir change → `move`; name change → `rename`; layout change → `move`
+- representative changed → `replace` (stage+verify new, quarantine old, publish new; on failure restore old)
+- no longer eligible → `quarantine`; eligible again with a quarantined entry → `restore` (else `copy`)
+- external modification (hash/identity mismatch) → `conflict` (no action); missing → `restore` from source (copy) if source verified
+- unchanged → counted only (`noop` not stored per file).
+- Destination name collisions with untracked files → `conflict`, never overwrite.
+
+### API (`api/routes/archives.py`)
+- `GET /archives` → `[{id, name, root, status, dirty, counts:{entries, active, quarantined, conflicts, untracked}, last_sync_at, online}]`
+- `POST /archives {name, root, organization, naming, scope}` → archive (validates root like export dest + identity)
+- `PATCH /archives/{id}` (organization/naming/scope/name) → marks dirty; `DELETE /archives/{id}` → unregister only.
+- `POST /archives/adopt/preview {root, export_ids?, manifest_paths?, name}` → Job `archive_adopt_scan` (read-only; hashes files) ;
+  `GET /archives/adopt/{job_id}` → `{verified:[…], missing:[…], changed:[…], untracked:[…], matched_untracked:[…], conflicts:[…], totals}`;
+  `POST /archives/adopt/{job_id}/apply {name, claim_rel_paths:[…], confirm:true}` → archive (DB only; no file changes).
+- `POST /archives/{id}/plan` → Job `archive_plan` → `GET /archives/{id}/plans/{plan_id}?op=&limit=&offset=` → `{summary:{copy,move,rename,replace,quarantine,restore,conflict,unchanged,bytes_to_copy,bytes_freed_to_quarantine}, ops:[{id, op, from_rel, to_rel, reason, size, selected, status}]}`
+- `PATCH /archives/{id}/plans/{plan_id}/ops {op_ids, selected|postponed}`; `POST /archives/{id}/plans/{plan_id}/execute {token, confirm:true}` → Job `archive_sync` (executes exactly the selected ops; re-verifies each op's preconditions; 409 if plan superseded).
+- `GET /archives/{id}/history`, `POST /archives/{id}/quarantine/{entry_id}/restore`, `POST /archives/{id}/plans/{plan_id}/undo` (reverse completed reversible ops: moves/renames/quarantines; copies are quarantined, never deleted).
+- `POST /archives/{id}/verify` → reuse archive verification job over entries.
+- Library changes (category/name/decision/exclusion edits) set `dirty=1` on affected archives; nothing is modified until a plan is executed.
+
+### M2 ownership
+| Owner | Paths |
+|---|---|
+| Codex A (archives) | `archive/managed.py`, `archive/desired.py`, `archive/sync.py`, `archive/adopt.py`, `organization.py` (M2 stub), `api/routes/archives.py`, register in `api/app.py`, `backend/tests/test_v040_archive_*.py` |
+| Lead | schema 5, `safety.py` additions (handle-pinned move/rename primitive, reserved roots), docs |

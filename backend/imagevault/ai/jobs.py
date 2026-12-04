@@ -26,20 +26,31 @@ def run_ai(ctx: JobContext) -> None:
         seed_categories(conn)
         text.ensure_index_tracking(conn)
         if ctx.params.get("rescore"):
-            n = service.rescore_all(conn, ctx)
-            log_activity(conn, "info", "ai", f"Categories re-applied to {n} images from stored embeddings")
+            result = service.apply_categories(conn, ctx.params.get("category_ids"), ctx)
+            if ctx.params.get("category_ids") is None:
+                service._cache_put(conn, "category_scoring_version", 3)
+            log_activity(conn, "info", "ai", f"Categories re-applied to {result['images']} images from stored embeddings")
             return
+        # content_ids (AI action "reanalyze_selected"): only those images are re-run.
+        selection = ctx.params.get("content_ids")
+        cond, args = "c.ai_status='pending'", ()
+        if selection is not None:
+            cond += " AND c.id IN (SELECT value FROM json_each(?))"
+            args = (json.dumps([int(c) for c in selection]),)
         if ctx.params.get("recompute"):
-            conn.execute("UPDATE contents SET ai_status='pending' WHERE ai_status!='pending'")
-        total = conn.execute("SELECT COUNT(*) FROM (" + _PENDING.format(cond="c.ai_status='pending'") + ")",
-                             (10**12,)).fetchone()[0]
+            if selection is not None:
+                conn.execute("UPDATE contents SET ai_status='pending' WHERE id IN (SELECT value FROM json_each(?))", args)
+            else:
+                conn.execute("UPDATE contents SET ai_status='pending' WHERE ai_status!='pending'")
+        total = conn.execute("SELECT COUNT(*) FROM (" + _PENDING.format(cond=cond) + ")",
+                             (*args, 10**12)).fetchone()[0]
         ctx.progress(0, total, stage="classify")
         manager().pick_device()
         done = 0
         bs = max(64, st.limits.ai_batch_size * 4)  # DB fetch chunk; GPU batching is adaptive inside
         while True:
             ctx.check()
-            rows = conn.execute(_PENDING.format(cond="c.ai_status='pending'"), (bs,)).fetchall()
+            rows = conn.execute(_PENDING.format(cond=cond), (*args, bs)).fetchall()
             if not rows:
                 break
             try:
@@ -168,3 +179,43 @@ def run_faces_recluster(ctx: JobContext) -> None:
     from .faces import recluster
     with closing(connect(ctx.db_path)) as conn:
         recluster(conn, ctx)
+
+
+@register("category_apply")
+def run_category_apply(ctx: JobContext) -> None:
+    """Re-apply categories from cached embeddings/detections only (no image inference). params:
+    category_id | category_ids (None = all enabled categories). Manual decisions are never changed."""
+    from . import service
+    ids = ctx.params.get("category_ids")
+    if ids is None and ctx.params.get("category_id") is not None:
+        ids = [ctx.params["category_id"]]
+    with closing(connect(ctx.db_path)) as conn:
+        seed_categories(conn)
+        from .models import manager, model_lock
+        try:
+            with model_lock:      # text embeddings of new prompts may load the SigLIP text tower
+                result = service.apply_categories(conn, ids, ctx)
+        finally:
+            manager().unload_all()
+        if ids is None:
+            service._cache_put(conn, "category_scoring_version", 3)
+        log_activity(conn, "info", "ai", f"Category rules applied to {result['images']} images "
+                                         f"({result['assigned']} automatic assignments)",
+                     json.dumps({"category_ids": result["categories"]}))
+
+
+@register("ai_verify")
+def run_ai_verify(ctx: JobContext) -> None:
+    """Advanced verification: Florence-2 captions for items in ``review`` (C1 step 'advanced')."""
+    from . import service
+    from .models import manager, model_lock
+    with closing(connect(ctx.db_path)) as conn:
+        seed_categories(conn)
+        try:
+            with model_lock:
+                result = service.verify_uncertain(conn, ctx, content_ids=ctx.params.get("content_ids"),
+                                                  category_ids=ctx.params.get("category_ids"))
+        finally:
+            manager().unload_all()
+        log_activity(conn, "info", "ai", f"Verified {result['verified']} uncertain images; "
+                                         f"{result['changed']} decisions changed")

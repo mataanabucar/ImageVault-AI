@@ -6,7 +6,7 @@ import json
 import sqlite3
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from ...config import get_settings
@@ -24,10 +24,20 @@ class AiRunIn(BaseModel):
     faces: Optional[bool] = None
 
 
-class SemanticIn(BaseModel):
+class SearchFiltersIn(BaseModel):
+    """v0.3.1 relevance + filters shared by /search, /search/semantic and /search/image (contract C4)."""
+    relevance: Literal["strict", "balanced", "broad"] = "balanced"
+    min_relevance: Optional[float] = Field(None, ge=0, le=1)   # overrides the preset cut-off
+    category_ids: Optional[list[int]] = None                   # any of these
+    exclude_category_ids: Optional[list[int]] = None           # none of these
+    people: Optional[dict] = None                              # {min?, max?, unknown: include|exclude|only}
+
+
+class SemanticIn(SearchFiltersIn):
     query: str
     filter: Optional[ImageQuery] = None
-    limit: int = 200
+    limit: int = Field(200, ge=1, le=1000)
+    offset: int = Field(0, ge=0)
 
 
 class AnalyzeIn(BaseModel):
@@ -40,7 +50,7 @@ class ModelSelection(BaseModel):
     id: str
 
 
-class SearchIn(BaseModel):
+class SearchIn(SearchFiltersIn):
     q: str = ""
     modes: list[Literal["visual", "text", "metadata", "people"]] = Field(
         default_factory=lambda: ["visual", "text", "metadata", "people"])
@@ -165,37 +175,175 @@ def explain(content_id: int, conn: sqlite3.Connection = Depends(get_conn)):
     return result
 
 
+# ------------------------------------------------------------------ AI actions (C3)
+class AiAction(BaseModel):
+    id: str
+    label: str
+    description: str
+    uses_cache: bool
+    affected: int
+
+
+class AiActionRunIn(BaseModel):
+    content_ids: Optional[list[int]] = None
+    category_ids: Optional[list[int]] = None
+
+
+_ACTIONS = {
+    "analyze_pending": ("Analyze new images", "Runs AI on images that have not been analyzed yet.", False),
+    "reapply_rules": ("Re-apply category rules", "Re-evaluates categories from stored embeddings and detections. "
+                      "No image inference; manual decisions are kept.", True),
+    "reanalyze_selected": ("Re-analyze selected images", "Runs AI inference again for the selected images.", False),
+    "reanalyze_all": ("Re-analyze all images", "Runs AI inference again for every image (slow).", False),
+    "verify_uncertain": ("Verify uncertain matches", "Florence-2 checks images in review for categories with "
+                         "balanced or advanced verification. Hard rules still apply.", False),
+}
+_ANALYZABLE = """FROM contents c WHERE c.decode_status='ok' AND c.thumb_path IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM files f WHERE f.content_id=c.id AND f.excluded=0 AND f.status!='missing')"""
+
+
+def _id_list(value: Optional[str]) -> Optional[list[int]]:
+    if value is None or not value.strip():
+        return None
+    try:
+        return [int(v) for v in value.split(",") if v.strip()]
+    except ValueError:
+        raise HTTPException(422, "content_ids must be comma-separated integers")
+
+
+def _affected(conn, action: str, content_ids: Optional[list[int]]) -> int:
+    from ...ai.categories import ensure_digests
+    from ...ai.service import embedding_key
+    selection = json.dumps(content_ids) if content_ids is not None else None
+    sel = " AND c.id IN (SELECT value FROM json_each(?))" if selection else ""
+    args = (selection,) if selection else ()
+    if action == "analyze_pending":
+        return conn.execute(f"SELECT count(*) {_ANALYZABLE} AND c.ai_status='pending'{sel}", args).fetchone()[0]
+    if action in ("reanalyze_all", "reanalyze_selected"):
+        if action == "reanalyze_selected" and not selection:
+            return 0
+        return conn.execute(f"SELECT count(*) {_ANALYZABLE}{sel}", args).fetchone()[0]
+    if action == "reapply_rules":
+        return conn.execute(f"SELECT count(*) FROM embeddings e JOIN contents c ON c.id=e.content_id WHERE e.model=?{sel}",
+                            (embedding_key(conn), *args)).fetchone()[0]
+    ensure_digests(conn)
+    return conn.execute(
+        f"""SELECT count(DISTINCT ce.content_id) FROM category_evidence ce JOIN categories k ON k.id=ce.category_id
+            JOIN contents c ON c.id=ce.content_id
+            WHERE ce.decision='review' AND ce.model=? AND ce.rules_digest=k.rules_digest
+              AND NOT (k.kind='builtin' AND k.rules_json IS NULL)
+              AND COALESCE(json_extract(k.rules_json,'$.verification'),'balanced')<>'fast'{sel}""",
+        (embedding_key(conn), *args)).fetchone()[0]
+
+
+@router.get("/ai/actions", response_model=list[AiAction])
+def ai_actions(content_ids: Optional[str] = None, conn: sqlite3.Connection = Depends(get_conn)):
+    ids = _id_list(content_ids)
+    return [AiAction(id=key, label=label, description=text, uses_cache=cache, affected=_affected(conn, key, ids))
+            for key, (label, text, cache) in _ACTIONS.items()]
+
+
+@router.post("/ai/actions/{action_id}/run", response_model=Job)
+def run_ai_action(action_id: str, body: AiActionRunIn = AiActionRunIn()):
+    """Starts the job for an AI action. Category counts and review data are current when it completes."""
+    if action_id not in _ACTIONS:
+        raise HTTPException(404, "Unknown AI action")
+    st = get_settings()
+    if action_id == "analyze_pending":
+        return submit_job("ai", {"faces": st.prefs.face_grouping_enabled})
+    if action_id == "reapply_rules":
+        return submit_job("category_apply", {"category_ids": body.category_ids})
+    if action_id == "reanalyze_selected":
+        if not body.content_ids:
+            raise HTTPException(422, "content_ids required")
+        return submit_job("ai", {"recompute": True, "content_ids": body.content_ids,
+                                 "faces": st.prefs.face_grouping_enabled})
+    if action_id == "reanalyze_all":
+        return submit_job("ai", {"recompute": True, "faces": st.prefs.face_grouping_enabled})
+    return submit_job("ai_verify", {"content_ids": body.content_ids, "category_ids": body.category_ids})
+
+
+def _search_options(body: SearchFiltersIn) -> dict:
+    """Validated relevance/filter keyword arguments for ai.search.search (C4)."""
+    from pydantic import ValidationError
+
+    from .images import PeopleFilter
+    try:
+        people = PeopleFilter.model_validate(body.people) if body.people is not None else None
+    except ValidationError as exc:
+        raise HTTPException(422, f"Invalid people filter: {exc.errors()[0]['msg']}") from exc
+    return {"relevance": body.relevance, "min_relevance": body.min_relevance, "category_ids": body.category_ids,
+            "exclude_category_ids": body.exclude_category_ids, "people": people}
+
+
 @router.post("/search")
 def search(body: SearchIn, conn: sqlite3.Connection = Depends(get_conn)):
     from ...ai.search import search as unified_search
-    return unified_search(conn, body.q.strip(), set(body.modes), body.filters, body.limit, body.offset)
+    return unified_search(conn, body.q.strip(), set(body.modes), body.filters, body.limit, body.offset,
+                          **_search_options(body))
 
 
-def _hits_to_page(conn, hits: list[tuple[int, float]], flt: Optional[ImageQuery], limit: int):
+def _ranked_page(conn, result: dict, flt: Optional[ImageQuery], options: dict, limit: int) -> dict:
+    """Hydrate ranked search hits into gallery items (same filters), keeping relevance and tier."""
+    from ...ai.search import effective_filters
     from .images import items_for_content_ids  # WS-A helper (lead integration point)
-    return items_for_content_ids(conn, hits, flt, limit)
+    ranked = {item["content_id"]: item for item in result["items"]}
+    query = effective_filters(flt, category_ids=options["category_ids"],
+                              exclude_category_ids=options["exclude_category_ids"], people=options["people"])
+    page = items_for_content_ids(conn, [(cid, item["score"]) for cid, item in ranked.items()], query, limit)
+    items = [item.model_dump() | {"score": ranked[item.content_id]["score"], "tier": ranked[item.content_id]["tier"]}
+             for item in page["items"]]
+    return {"items": items, "total": result["total"], "tier_counts": result["tier_counts"],
+            "min_relevance": result["min_relevance"]}
 
 
 @router.post("/search/semantic")
 def search_semantic(body: SemanticIn, conn: sqlite3.Connection = Depends(get_conn)):
-    from ...ai import service
+    from ...ai.search import search as unified_search
     if not body.query.strip():
         raise HTTPException(400, "query required")
-    hits = service.search_text(conn, body.query.strip(), limit=max(body.limit * 5, 500))
-    return _hits_to_page(conn, hits, body.filter, body.limit)
+    options = _search_options(body)
+    result = unified_search(conn, body.query.strip(), {"visual"}, body.filter, body.limit, body.offset, **options)
+    return _ranked_page(conn, result, body.filter, options, body.limit)
+
+
+class ImageSearchIn(SearchFiltersIn):
+    content_id: Optional[int] = None
+    filter: Optional[ImageQuery] = None
+    limit: int = Field(200, ge=1, le=1000)
+    offset: int = Field(0, ge=0)
 
 
 @router.post("/search/image")
-async def search_image(file: Optional[UploadFile] = File(None), content_id: Optional[int] = Form(None),
-                       limit: int = Form(200), conn: sqlite3.Connection = Depends(get_conn)):
-    """Reference image: uploaded bytes are processed in memory only and never stored or sent anywhere."""
+async def search_image(request: Request, conn: sqlite3.Connection = Depends(get_conn)):
+    """Reference image search. JSON body (ImageSearchIn) or multipart form (file | content_id, limit,
+    relevance, min_relevance). Uploaded bytes are processed in memory only and never stored or sent anywhere."""
     from PIL import Image
+    from pydantic import ValidationError
 
     from ...ai import service
-    if content_id is not None:
-        hits = service.search_similar_content(conn, content_id, limit=max(limit * 5, 500))
-    elif file is not None:
-        data = await file.read()
+    from ...ai.models import model_lock
+    from ...ai.search import search as unified_search
+
+    upload = None
+    try:
+        if request.headers.get("content-type", "").startswith("multipart/"):
+            form = await request.form()
+            upload = form.get("file")
+            fields = {key: form.get(key) for key in ("content_id", "limit", "offset", "relevance", "min_relevance")
+                      if form.get(key) not in (None, "")}
+            body = ImageSearchIn.model_validate(fields)
+        else:
+            body = ImageSearchIn.model_validate(await request.json())
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(422, "Invalid image search request") from exc
+    options = _search_options(body)
+    flt = (body.filter or ImageQuery())
+    vector = None
+    if body.content_id is not None:
+        flt = flt.model_copy(update={"similar_to_content_id": body.content_id})
+    elif upload is not None and hasattr(upload, "read"):
+        data = await upload.read()
         if len(data) > 100 * 2**20:
             raise HTTPException(413, "reference image too large")
         try:
@@ -203,7 +351,9 @@ async def search_image(file: Optional[UploadFile] = File(None), content_id: Opti
             img.thumbnail((512, 512))
         except Exception:
             raise HTTPException(400, "unreadable image")
-        hits = service.search_image(conn, img, limit=max(limit * 5, 500))
+        with model_lock:
+            vector = service.embed_images([img])[0]
     else:
         raise HTTPException(400, "file or content_id required")
-    return _hits_to_page(conn, hits, None, limit)
+    result = unified_search(conn, "", {"visual"}, flt, body.limit, body.offset, reference_vector=vector, **options)
+    return _ranked_page(conn, result, flt, options, body.limit)

@@ -23,7 +23,7 @@ from ..safety import (SafetyError, create_new_file, file_final_path, file_identi
 from .paths import (check_alias_overlap, check_parents, guarded_directory, numbered, relative_destination,
                     validate_root, validate_template)
 from .selection import (apply_groups, categories, check_indexed_file, group_policy, matching_files,
-                        person, selection_rows)
+                        person, restrict_selection, selection_rows)
 
 _COLLISION = "Collision with filename: "
 _CHANGED = "changed since scan"
@@ -53,6 +53,7 @@ def plan_export(conn, req, settings) -> int:
     with transaction(conn):
         root = validate_root(conn, Path(req.dest_root), settings)
         matching_files(conn, req.filter)
+        restrict_selection(conn, getattr(req, "scope", None))   # v0.3.1 scope (empty = whole library)
         apply_groups(conn)
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS ws_b_export_names(path TEXT PRIMARY KEY) WITHOUT ROWID")
         conn.execute("DELETE FROM ws_b_export_names")
@@ -77,7 +78,15 @@ def plan_export(conn, req, settings) -> int:
         _refresh_plan_totals(conn, export_id)
     if req.naming is not None and req.naming.enabled:
         from ..naming.service import apply_names
-        apply_names(conn, export_id)   # uses cached descriptions; the naming job fills the rest
+        try:
+            apply_names(conn, export_id)   # uses cached descriptions; the naming job fills the rest
+        except Exception as exc:
+            # v0.3.1: the plan exists, so leave a detectable error state instead of a bare 500
+            # (exports.naming_stats_json.state='failed' -> Export.plan_error in the API).
+            with transaction(conn):
+                conn.execute("UPDATE exports SET naming_stats_json=? WHERE id=?", (json.dumps(
+                    {"state": "failed", "error": f"Filename planning failed: {type(exc).__name__}: {exc}"}),
+                    export_id))
     return export_id
 
 
@@ -124,6 +133,7 @@ def _recheck_omissions(conn, ctx, export, root):
         req = ExportRequest(dest_root=str(root), layout=export["layout"], template=export["template"],
                             filter=options.get("filter", options))
     matching_files(conn, req.filter)
+    restrict_selection(conn, json.loads(export["filter_json"]).get("scope"))   # same scope as the preview
     apply_groups(conn)
 
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS ws_b_export_names(path TEXT PRIMARY KEY) WITHOUT ROWID")

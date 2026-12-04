@@ -26,7 +26,7 @@ _MB = 1024 * 1024
 _disk_lock = Lock()
 _disk_sample = None
 _settings_lock = Lock()
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 
 class ActiveJob(BaseModel):

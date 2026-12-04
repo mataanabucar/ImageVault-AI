@@ -8,7 +8,9 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 import hashlib
+import hmac
 import uuid
+from typing import Optional
 
 from pydantic import BaseModel
 
@@ -16,9 +18,10 @@ from ...config import get_settings
 from ...db.database import transaction, utcnow
 from ...dedup.engine import content_files
 from ...dedup.relations import LOCAL_VERIFICATION_VERSION
-from ...quality.classify import ARCHIVAL_MASTER, EQUIVALENT, REDUNDANT, classify_group
+from ...quality.classify import ARCHIVAL_MASTER, EQUIVALENT, REDUNDANT, VARIANT, classify_group
 from ...quality.context import content_context
 from ..deps import get_conn
+from .images import Scope
 from ..schemas import (BulkReviewApply, BulkReviewPreview, BulkReviewRequest, BulkReviewResult, DupDecision,
                        DupGroup, DupGroupPage, DupSummary, Job)
 
@@ -349,23 +352,62 @@ def bulk_apply(req: BulkReviewApply, conn=Depends(get_conn)):
 
 class AutoDecideRequest(BaseModel):
     # "recommended": keep the best version plus anything that is not clearly a copy of it (edits, crops,
-    #                uncertain matches); "one_per_group": keep only the single best version of each group.
+    #                uncertain matches); "one_per_group": keep only the single best version of each group
+    #                (meaningful variants are still kept: they are different images, never auto-excluded).
     mode: Literal["recommended", "one_per_group"] = "recommended"
-    replace_decisions: bool = False     # also re-decide groups the user already reviewed or dismissed
+    replace_decisions: bool = False     # legacy name of replace_manual
+    replace_manual: bool = False        # also re-decide groups the user already reviewed or dismissed
+    scope: Optional[Scope] = None       # v0.3.1: groups with a member in scope; empty = whole library
+
+    @property
+    def replace(self) -> bool:
+        return bool(self.replace_manual or self.replace_decisions)
 
 
-class AutoDecideApply(AutoDecideRequest):
+class AutoDecideApply(BaseModel):
+    """Apply exactly the stored preview (decision_plans row); never regenerated."""
+    plan_id: Optional[int] = None
     token: str
     confirm: bool = False
 
 
+def _group_state(conn, group_id) -> str:
+    """Digest of everything an auto-decide plan depends on for one group: the group row and decision,
+    its members/roles/relations and which members still have an available file."""
+    row = conn.execute("""SELECT id,kind,status,user_keep_json,reviewed_at,recommended_content_id,recommended_file_id,
+                                 recommendation_json,algo_version,confidence FROM dup_groups WHERE id=?""",
+                       (group_id,)).fetchone()
+    if row is None:
+        return "missing"
+    members = conn.execute("""SELECT m.content_id,m.role,m.relation,m.similarity,
+            (SELECT f.path FROM files f WHERE f.content_id=m.content_id AND f.excluded=0
+             AND f.status NOT IN ('missing','error') ORDER BY f.id LIMIT 1) AS available
+        FROM dup_members m WHERE m.group_id=? ORDER BY m.content_id""", (group_id,)).fetchall()
+    canonical = json.dumps([list(row), [list(m) for m in members]], separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()[:24]
+
+
+def _scoped_group_ids(conn, scope):
+    from ...export.selection import resolve_scope
+    if not resolve_scope(conn, scope, "auto_decide_scope"):
+        return None
+    try:
+        return {r[0] for r in conn.execute(
+            "SELECT DISTINCT group_id FROM dup_members WHERE content_id IN (SELECT id FROM auto_decide_scope)")}
+    finally:
+        conn.execute("DROP TABLE IF EXISTS temp.auto_decide_scope")
+
+
 def _auto_plan(conn, req: AutoDecideRequest) -> dict:
     groups, exact_reset, skipped_decided, skipped_no_master = [], [], 0, 0
+    in_scope = _scoped_group_ids(conn, req.scope)
     rows = conn.execute(f"SELECT * FROM ({_SIZES}) ORDER BY id").fetchall()
     for row in rows:
+        if in_scope is not None and row["id"] not in in_scope:
+            continue
         decided = row["status"] in ("reviewed", "dismissed")
-        if decided and not req.replace_decisions:
-            skipped_decided += 1
+        if decided and not req.replace:
+            skipped_decided += 1           # manual decisions are preserved
             continue
         if row["kind"] == "exact":
             # Byte-identical copies are always archived once unless the group was dismissed.
@@ -386,7 +428,9 @@ def _auto_plan(conn, req: AutoDecideRequest) -> dict:
             if m["id"] == master:
                 continue
             c = by_id.get(m["id"], {})
-            if req.mode == "recommended" and not c.get("redundant"):
+            # Meaningful variants are different images: never excluded automatically, in any mode.
+            variant = c.get("classification") == VARIANT or m.get("role") == "variant"
+            if variant or (req.mode == "recommended" and not c.get("redundant")):
                 keep.append(m["id"])          # edits, crops, uncertain matches: not clearly a copy
                 continue
             f = _available(conn, m["id"])
@@ -398,10 +442,9 @@ def _auto_plan(conn, req: AutoDecideRequest) -> dict:
             groups.append({"group_id": row["id"], "master_content_id": master, "master_path": master_file["path"],
                            "master_thumb_url": f"/api/thumbs/{master}", "keep_content_ids": sorted(keep),
                            "exclude": exclude, "bytes": sum(e["size"] for e in exclude)})
-    canonical = json.dumps([req.mode, req.replace_decisions, exact_reset,
-                            [[g["group_id"], g["keep_content_ids"]] for g in groups]], separators=(",", ":"))
-    return {"token": hashlib.sha256(canonical.encode()).hexdigest()[:32], "mode": req.mode,
-            "replace_decisions": req.replace_decisions, "groups": groups, "total_groups": len(groups),
+    return {"mode": req.mode, "replace_decisions": req.replace, "replace_manual": req.replace,
+            "scope": req.scope.model_dump(exclude_none=True) if req.scope else None,
+            "groups": groups, "total_groups": len(groups),
             "total_items": sum(len(g["exclude"]) for g in groups), "total_bytes": sum(g["bytes"] for g in groups),
             "exact_groups_reset": len(exact_reset), "exact_reset_ids": exact_reset,
             "skipped_decided_groups": skipped_decided, "skipped_no_master": skipped_no_master,
@@ -409,46 +452,99 @@ def _auto_plan(conn, req: AutoDecideRequest) -> dict:
                 "SELECT count(*) FROM dup_groups WHERE status IN ('reviewed','dismissed')").fetchone()[0]}
 
 
+def _plan_token(plan_id, plan_json, state_digest):
+    return hashlib.sha256(f"{plan_id}:{plan_json}:{state_digest}".encode()).hexdigest()[:32]
+
+
 @router.post("/duplicates/auto-decide/preview")
 def auto_preview(req: AutoDecideRequest = AutoDecideRequest(), conn=Depends(get_conn)):
-    plan = _auto_plan(conn, req)
+    """Compute the decisions once and store them exactly (decision_plans). Apply never regenerates."""
+    with transaction(conn):
+        plan = _auto_plan(conn, req)
+        decisions = {"groups": [{"group_id": g["group_id"], "status": "reviewed", "keep": g["keep_content_ids"],
+                                 "exclude": sorted(e["content_id"] for e in g["exclude"]), "bytes": g["bytes"]}
+                                for g in plan["groups"]],
+                     "exact_reset": plan["exact_reset_ids"]}
+        involved = sorted({g["group_id"] for g in decisions["groups"]} | set(decisions["exact_reset"]))
+        group_digests = {str(gid): _group_state(conn, gid) for gid in involved}
+        decisions["group_digests"] = group_digests
+        decisions["totals"] = {"groups": plan["total_groups"], "items": plan["total_items"],
+                               "bytes": plan["total_bytes"], "exact_groups_reset": plan["exact_groups_reset"]}
+        plan_json = json.dumps(decisions, separators=(",", ":"), sort_keys=True)
+        state_digest = hashlib.sha256(json.dumps(group_digests, sort_keys=True).encode()).hexdigest()
+        # Older unapplied previews can no longer be applied once a newer one exists.
+        conn.execute("UPDATE decision_plans SET state='superseded' WHERE kind='auto_decide' AND state='previewed'")
+        plan_id = conn.execute("""INSERT INTO decision_plans(kind,scope_json,params_json,plan_json,state_digest,state,
+                                                             created_at) VALUES ('auto_decide',?,?,?,?,'previewed',?)""",
+                               (json.dumps(plan["scope"] or {}),
+                                json.dumps({"mode": req.mode, "replace_manual": req.replace}),
+                                plan_json, state_digest, utcnow())).lastrowid
     plan.pop("exact_reset_ids")
-    return plan
+    return {"plan_id": plan_id, "token": _plan_token(plan_id, plan_json, state_digest), **plan}
+
+
+def _stale(conn, plan_id, changed, message):
+    conn.execute("UPDATE decision_plans SET state='stale' WHERE id=? AND state='previewed'", (plan_id,))
+    return {"code": "plan_stale", "changed_groups": changed, "message": message}
 
 
 @router.post("/duplicates/auto-decide/apply")
 def auto_apply(req: AutoDecideApply, conn=Depends(get_conn)):
     if not req.confirm:
         raise HTTPException(400, "Explicit confirmation required (confirm=true)")
-    plan = _auto_plan(conn, req)
-    if plan["token"] != req.token:
-        raise HTTPException(409, "Duplicate groups changed since the preview; preview again before applying")
-    batch_id = uuid.uuid4().hex[:12]
-    stamp = utcnow()
-    record = {"created_at": stamp, "min_confidence": None, "classes": [f"auto:{req.mode}"],
-              "items": plan["total_items"], "bytes": plan["total_bytes"], "groups": []}
+    if req.plan_id is None:
+        raise HTTPException(422, "plan_id is required: preview the decisions, then apply that preview")
+    stale = None
     with transaction(conn):
-        def remember(group_id, status, keep_json, reviewed_at):
-            prev = conn.execute("SELECT status,user_keep_json,reviewed_at FROM dup_groups WHERE id=?",
-                                (group_id,)).fetchone()
-            record["groups"].append({"id": group_id, "prev_status": prev["status"], "prev_keep": prev["user_keep_json"],
-                                     "prev_reviewed_at": prev["reviewed_at"], "applied_keep": keep_json,
-                                     "applied_status": status})
-            conn.execute("UPDATE dup_groups SET status=?, user_keep_json=?, reviewed_at=? WHERE id=?",
-                         (status, keep_json, reviewed_at, group_id))
-        for g in plan["groups"]:
-            remember(g["group_id"], "reviewed", json.dumps(g["keep_content_ids"]), stamp)
-        for group_id in plan["exact_reset_ids"]:
-            remember(group_id, "confirmed", None, None)
-        conn.execute("INSERT INTO settings(key,value_json) VALUES (?,?)",
-                     (f"bulk_review_batch:{batch_id}", json.dumps(record)))
-        conn.execute("INSERT INTO activity_log(ts,level,component,message,data_json) VALUES (?,?,?,?,?)",
-                     (stamp, "info", "duplicates",
-                      f"Auto-decide {batch_id} ({req.mode}): best version chosen in {plan['total_groups']} groups, "
-                      f"{plan['total_items']} copies excluded from the archive (no source files touched)",
-                      json.dumps({"batch_id": batch_id})))
-    return {"batch_id": batch_id, "groups_updated": plan["total_groups"] + plan["exact_groups_reset"],
-            "items_excluded": plan["total_items"], "bytes": plan["total_bytes"]}
+        row = conn.execute("SELECT * FROM decision_plans WHERE id=? AND kind='auto_decide'", (req.plan_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Plan not found")
+        if not hmac.compare_digest(_plan_token(row["id"], row["plan_json"], row["state_digest"]), req.token):
+            raise HTTPException(409, {"code": "plan_token_mismatch", "message": "Token does not match this plan"})
+        if row["state"] != "previewed":
+            raise HTTPException(409, {"code": "plan_" + row["state"], "changed_groups": [],
+                                      "message": f"This preview is {row['state']}; preview again"})
+        decisions = json.loads(row["plan_json"])
+        changed = sorted(int(gid) for gid, digest in decisions["group_digests"].items()
+                         if _group_state(conn, int(gid)) != digest)
+        if changed:
+            # Commit the 'stale' mark, then refuse (409) outside the transaction.
+            stale = _stale(conn, row["id"], changed,
+                           "Duplicate groups changed since the preview; preview again before applying")
+        else:
+            totals = decisions["totals"]
+            params = json.loads(row["params_json"])
+            batch_id = uuid.uuid4().hex[:12]
+            stamp = utcnow()
+            record = {"created_at": stamp, "min_confidence": None, "classes": [f"auto:{params['mode']}"],
+                      "items": totals["items"], "bytes": totals["bytes"], "groups": [], "plan_id": row["id"]}
+
+            def remember(group_id, status, keep_json, reviewed_at):
+                prev = conn.execute("SELECT status,user_keep_json,reviewed_at FROM dup_groups WHERE id=?",
+                                    (group_id,)).fetchone()
+                record["groups"].append({"id": group_id, "prev_status": prev["status"],
+                                         "prev_keep": prev["user_keep_json"], "prev_reviewed_at": prev["reviewed_at"],
+                                         "applied_keep": keep_json, "applied_status": status})
+                conn.execute("UPDATE dup_groups SET status=?, user_keep_json=?, reviewed_at=? WHERE id=?",
+                             (status, keep_json, reviewed_at, group_id))
+
+            for g in decisions["groups"]:
+                remember(g["group_id"], g["status"], json.dumps(g["keep"]), stamp)
+            for group_id in decisions["exact_reset"]:
+                remember(group_id, "confirmed", None, None)
+            conn.execute("UPDATE decision_plans SET state='applied',applied_at=? WHERE id=?", (stamp, row["id"]))
+            conn.execute("INSERT INTO settings(key,value_json) VALUES (?,?)",
+                         (f"bulk_review_batch:{batch_id}", json.dumps(record)))
+            conn.execute("INSERT INTO activity_log(ts,level,component,message,data_json) VALUES (?,?,?,?,?)",
+                         (stamp, "info", "duplicates",
+                          f"Auto-decide {batch_id} ({params['mode']}, plan {row['id']}): best version chosen in "
+                          f"{totals['groups']} groups, {totals['items']} copies excluded from the archive "
+                          f"(no source files touched)", json.dumps({"batch_id": batch_id, "plan_id": row["id"]})))
+    if stale is not None:
+        raise HTTPException(409, stale)
+    return {"batch_id": batch_id, "plan_id": req.plan_id,
+            "groups_updated": totals["groups"] + totals["exact_groups_reset"],
+            "items_excluded": totals["items"], "bytes": totals["bytes"]}
 
 
 @router.get("/duplicates/bulk-review/batches")

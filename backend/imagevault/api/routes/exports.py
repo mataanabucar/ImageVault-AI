@@ -8,6 +8,7 @@ from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from shutil import disk_usage
 from threading import Lock
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
@@ -16,8 +17,21 @@ from ...export.service import executable_export, plan_export, plan_quarantine
 from ...safety import SafetyError
 from ..deps import origin_allowed, get_conn, settings_dep
 from ..schemas import Export, ExportItem, ExportRequest, Job, QuarantinePlan
+from .images import Scope
 
 router = APIRouter()
+
+
+class ExportPlanRequest(ExportRequest):
+    """v0.3.1: ExportRequest + scope (local extension; lead may fold ``scope`` into api/schemas)."""
+    scope: Optional[Scope] = None
+
+
+class ExportOut(Export):
+    """v0.3.1: ``plan_error`` is non-null when the plan cannot be used as previewed, e.g.
+    {"stage": "naming", "message": "..."} after a filename-planning failure. The UI chain stops on it."""
+    scope: Optional[dict[str, Any]] = None
+    plan_error: Optional[dict[str, Any]] = None
 _submit_lock = Lock()
 _SESSION_COOKIE = "imagevault_export_session"
 _SESSION_KEY = token_bytes(32)
@@ -85,7 +99,18 @@ def _details(conn, row, preview=True):
     keys = row.keys()
     naming = json.loads(row["naming_json"]) if "naming_json" in keys and row["naming_json"] else None
     stats = json.loads(row["naming_stats_json"]) if "naming_stats_json" in keys and row["naming_stats_json"] else None
-    return dict(row) | {"dest_free_bytes": free, "naming": naming, "naming_stats": stats,
+    try:
+        scope = json.loads(row["filter_json"] or "{}").get("scope")
+        scope = {key: value for key, value in scope.items() if value is not None} if scope else None
+    except (TypeError, ValueError, AttributeError):
+        scope = None
+    plan_error = None
+    if stats and stats.get("state") == "failed":
+        plan_error = {"stage": "naming", "message": stats.get("error") or "Filename generation failed"}
+    elif row["state"] == "failed":
+        plan_error = {"stage": "export", "message": "The export job failed; see the job errors"}
+    return dict(row) | {"dest_free_bytes": free, "naming": naming, "naming_stats": stats, "scope": scope,
+                        "plan_error": plan_error,
                         "tree_preview": [{"path": path, **values} for path, values in sorted(tree.items())]}
 
 
@@ -93,8 +118,8 @@ def _safety(exc):
     return HTTPException(409, f"SAFETY: {exc}")
 
 
-@router.post("/exports/plan", response_model=Export, dependencies=[Depends(_export_session)])
-def make_plan(req: ExportRequest, conn=Depends(get_conn), settings=Depends(settings_dep)):
+@router.post("/exports/plan", response_model=ExportOut, dependencies=[Depends(_export_session)])
+def make_plan(req: ExportPlanRequest, conn=Depends(get_conn), settings=Depends(settings_dep)):
     try:
         key = plan_export(conn, req, settings)
     except SafetyError as exc:
@@ -106,7 +131,7 @@ def make_plan(req: ExportRequest, conn=Depends(get_conn), settings=Depends(setti
     return _details(conn, _row(conn, key))
 
 
-@router.get("/exports", response_model=list[Export], dependencies=[Depends(_export_session)])
+@router.get("/exports", response_model=list[ExportOut], dependencies=[Depends(_export_session)])
 def list_exports(conn=Depends(get_conn)):
     return [_details(conn, row, preview=False) for row in conn.execute("SELECT * FROM exports ORDER BY id DESC")]
 
@@ -121,7 +146,7 @@ def make_quarantine_plan(conn=Depends(get_conn), settings=Depends(settings_dep))
         raise HTTPException(409, str(exc)) from exc
 
 
-@router.get("/exports/{export_id}", response_model=Export, dependencies=[Depends(_export_session)])
+@router.get("/exports/{export_id}", response_model=ExportOut, dependencies=[Depends(_export_session)])
 def get_export(export_id: int, conn=Depends(get_conn)):
     return _details(conn, _row(conn, export_id))
 

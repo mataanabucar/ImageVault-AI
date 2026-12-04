@@ -24,6 +24,46 @@ def _date(value, *, end=False):
     return date.isoformat()
 
 
+def resolve_scope(conn, scope, table="scope_contents") -> bool:
+    """Materialize a v0.3.1 Scope into TEMP ``table(id)`` of content ids. Returns False (and creates
+    nothing) when the scope is empty, i.e. the whole library."""
+    if scope is None:
+        return False
+    if isinstance(scope, dict):
+        from ..api.routes.images import Scope
+        scope = Scope.model_validate(scope)
+    if scope.is_empty():
+        return False
+    terms, args = [], []
+    if scope.content_ids:
+        terms.append("c.id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(sorted(set(scope.content_ids))))
+    if scope.category_ids:
+        terms.append("""EXISTS (SELECT 1 FROM content_categories a WHERE a.content_id=c.id AND a.state<>'rejected'
+                        AND a.category_id IN (SELECT value FROM json_each(?)))""")
+        args.append(json.dumps(sorted(set(scope.category_ids))))
+    if scope.source_ids:
+        terms.append("""EXISTS (SELECT 1 FROM files sf WHERE sf.content_id=c.id AND sf.status<>'missing'
+                        AND sf.source_id IN (SELECT value FROM json_each(?)))""")
+        args.append(json.dumps(sorted(set(scope.source_ids))))
+    if scope.filter is not None:
+        from ..api.routes.images import _filters
+        predicates, filter_args = _filters(scope.filter)
+        terms.append(f"EXISTS (SELECT 1 FROM files f WHERE f.content_id=c.id AND {predicates})")
+        args.extend(filter_args)
+    conn.execute(f"DROP TABLE IF EXISTS temp.{table}")
+    conn.execute(f"CREATE TEMP TABLE {table}(id INTEGER PRIMARY KEY)")
+    conn.execute(f"INSERT INTO {table} SELECT c.id FROM contents c WHERE {' AND '.join(terms)}", args)
+    return True
+
+
+def restrict_selection(conn, scope) -> None:
+    """Drop export candidates outside the scope (call after matching_files)."""
+    if resolve_scope(conn, scope, "ws_b_export_scope"):
+        conn.execute("DELETE FROM ws_b_export_selection WHERE content_id NOT IN (SELECT id FROM ws_b_export_scope)")
+        conn.execute("DROP TABLE temp.ws_b_export_scope")
+
+
 def matching_files(conn, query):
     if query.semantic or query.similar_to_content_id is not None:
         raise ValueError("Export filters do not support semantic or reference-image search")

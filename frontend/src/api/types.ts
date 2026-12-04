@@ -112,9 +112,9 @@ export interface BulkReviewGroup { group_id: number; master_content_id: number; 
 export interface BulkReviewPreview { token: string; min_confidence: number; classes: string[]; include_protected: boolean; groups: BulkReviewGroup[]; total_groups: number; total_items: number; total_bytes: number; skipped_protected: number; skipped_low_confidence: number; skipped_uncertain_groups: number; skipped_stale_groups?: number }
 export interface BulkReviewResult { batch_id: string; groups_updated: number; items_excluded: number; bytes: number }
 export interface BulkReviewBatch { batch_id: string; created_at: string; groups: number; items: number; bytes: number; classes: string[]; min_confidence: number | null }
-export interface AutoDecideRequest { mode: "recommended" | "one_per_group"; replace_decisions: boolean }
-export interface AutoDecidePreview { token: string; mode: string; replace_decisions: boolean; groups: (BulkReviewGroup & { exclude: { content_id: number; classification: string | null; size: number; path: string; thumb_url: string }[] })[]; total_groups: number; total_items: number; total_bytes: number; exact_groups_reset: number; skipped_decided_groups: number; skipped_no_master: number; decided_groups: number }
-export interface AutoDecideResult { batch_id: string; groups_updated: number; items_excluded: number; bytes: number }
+export interface AutoDecideRequest { mode: "recommended" | "one_per_group"; replace_decisions: boolean; replace_manual?: boolean; scope?: Scope | null }
+export interface AutoDecidePreview { plan_id?: number | string | null; token: string; scope?: Scope | null; replace_manual?: boolean; mode: string; replace_decisions: boolean; groups: (BulkReviewGroup & { exclude: { content_id: number; classification: string | null; size: number; path: string; thumb_url: string }[] })[]; total_groups: number; total_items: number; total_bytes: number; exact_groups_reset: number; skipped_decided_groups: number; skipped_no_master: number; decided_groups: number }
+export interface AutoDecideResult { batch_id: string; plan_id?: number | null; groups_updated: number; items_excluded: number; bytes: number }
 export interface DupGroup {
   id: number; kind: "exact" | "visual"; status: "confirmed" | "uncertain" | "reviewed" | "dismissed"; confidence: number;
   recommended_content_id: number | null; recommendation: DupRecommendation;
@@ -138,7 +138,7 @@ export interface NamingOptions {
 export interface NamingStats {
   job_id?: number | null; state?: string; mode?: string; images?: number; cached?: number; generated?: number; failed?: number;
   ocr?: number; concepts?: boolean; model?: string | null; device?: string | null; fp16?: boolean | null; batch_size?: number | null;
-  model_error?: string | null; seconds?: number; images_per_second?: number | null; finished_at?: string;
+  model_error?: string | null; error?: string | null; seconds?: number; images_per_second?: number | null; finished_at?: string;
 }
 export interface NamingSummary {
   export_id: number; editable: boolean; naming: NamingOptions; stats: NamingStats | null; job_id: number | null;
@@ -152,7 +152,7 @@ export interface NamingItem {
 }
 export interface ExportRequest {
   dest_root: string; layout: ExportLayout; template?: string | null; filter: ImageQuery;
-  include_uncertain_duplicates: boolean; dry_run: boolean; naming?: NamingOptions | null;
+  include_uncertain_duplicates: boolean; dry_run: boolean; naming?: NamingOptions | null; scope?: Scope | null;
 }
 export interface ExportItem {
   id: number; content_id: number; file_id: number; src_path: string; dest_path: string; size: number;
@@ -163,13 +163,15 @@ export interface Export {
   manifest_path: string | null; files_planned: number; files_copied: number; files_verified: number; bytes_planned: number;
   conflicts: number; errors: number; dest_free_bytes: number | null; created_at: string; finished_at: string | null;
   tree_preview: { path: string; count: number; bytes: number }[];
-  naming?: NamingOptions | null; naming_stats?: NamingStats | null;
+  naming?: NamingOptions | null; naming_stats?: NamingStats | null; error?: string | null; message?: string | null;
+  scope?: Scope | null; plan_error?: PlanError | null;
 }
+export interface PlanError { stage: "naming" | "export"; message: string }
 export interface QuarantinePlan { generated_at: string; groups: number; files: number; bytes: number; manifest_path: string; protected_skipped?: number }
 
-export interface Category { id: number; name: string; kind: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number }
-export interface CategoryIn { name: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color?: string | null }
-export interface CategoryPatch { name?: string; prompts?: string[]; negative_prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean }
+
+
+
 export interface BulkCategoryRequest { content_ids: number[]; category_id: number; action: "add" | "remove" | "confirm" | "reject" }
 export interface AiStatus {
   device: string; model: string; model_loaded: boolean; embedded: number; pending: number; faces_detected: number;
@@ -179,7 +181,7 @@ export interface FaceCluster { id: number; name: string | null; face_count: numb
 export interface Face { id: number; content_id: number; bbox: number[]; score: number; cluster_id: number | null; crop_url: string; ignored?: boolean }
 export interface ActivityEntry { id: number; ts: string; level: string; component: string; message: string; data?: Record<string, unknown> | null }
 
-/** Settings.to_public_dict() — free-form key/value map. */
+/** Settings.to_public_dict() â€” free-form key/value map. */
 export type SettingsMap = Record<string, unknown>;
 
 export interface PickFoldersRequest { multiple?: boolean; initial?: string | null }
@@ -223,20 +225,34 @@ export interface AiModel {
   active: boolean; removable: boolean; license: string; vram_gb: number | null; measured: string | null;
 }
 export interface ExplainSignal { kind: "prompt" | "negative" | "detector" | "path" | "examples" | "advanced"; label: string; delta: number }
-export interface ExplainCategory { category_id: number; name: string; score: number; threshold: number; state: string; source: string; signals: ExplainSignal[] }
+export interface ExplainCategory {
+  category_id: number; name: string; score: number; threshold: number; state: string; source: string; signals: ExplainSignal[];
+  decision?: EvidenceTier | null; tier?: EvidenceTier | null; hard_reasons?: string[]; stale?: boolean; conflict?: boolean;
+}
 export interface Explain { categories: ExplainCategory[]; caption: string | null; ocr_text: string | null; people: string[] }
 
 export type SearchMode = "visual" | "text" | "metadata" | "people";
-export interface SearchHit { content_id: number; score: number; matched: SearchMode[]; snippet: string | null }
-export interface SearchResult { items: SearchHit[]; total: number }
+export type Relevance = "strict" | "balanced" | "broad";
+export type SearchTier = "strong" | "possible" | "weak";
+export type UnknownPeople = "include" | "exclude" | "only";
+export interface SearchPeopleFilter { min?: number | null; max?: number | null; unknown: UnknownPeople }
+export interface SearchRequest {
+  q: string; modes?: SearchMode[]; filters?: ImageQuery; limit?: number; offset?: number;
+  relevance?: Relevance; min_relevance?: number | null; category_ids?: number[]; exclude_category_ids?: number[]; people?: SearchPeopleFilter | null;
+}
+export interface SearchHit { content_id: number; score: number; matched: SearchMode[]; snippet: string | null; tier?: SearchTier }
+export interface SearchResult { items: SearchHit[]; total: number; tier_counts?: Partial<Record<SearchTier, number>>; min_relevance?: number; relevance?: Relevance }
 
 export interface SavedSearch { id: number; name: string; kind: string; query: Record<string, unknown>; pinned: boolean }
 
 export type WorkflowStages = { scan: boolean; dedup: boolean; classify: boolean; faces: boolean; ocr: boolean; captions: boolean; index: boolean };
 export interface ReviewQueue {
   uncertain_duplicates: number; low_confidence_categories: number; unnamed_people: number; failed_files: number; unverified_exports: number;
-  items: { kind: string; count: number; link: string }[];
+  ambiguous_categories?: number; category_conflicts?: number;
+  items: ReviewQueueItem[];
 }
+export interface ReviewQueueCategory { category_id: number; name: string; count: number; link: string }
+export interface ReviewQueueItem { kind: string; count: number; link: string; categories?: ReviewQueueCategory[] }
 
 export interface VerifyStart { export_id?: number | null; dest_root?: string | null; manifest_path?: string | null }
 export interface Verification {
@@ -251,3 +267,34 @@ export interface StorageSummary {
 }
 export interface StorageRecs { items: { file_id: number; path: string; size: number; reason: string; keep_path: string | null; protected: boolean }[]; total: number; recoverable_bytes: number }
 export type StorageTarget = "thumbs" | "logs" | "auto_backups" | "orphan_thumbs" | "search_index" | "captions";
+
+// ---------------- v0.3.1 (docs/CONTRACT-v0.4.0.md C1-C6) ----------------
+/** Shared scope for auto-decide and export planning. Empty = whole library. */
+export interface Scope { content_ids?: number[]; category_ids?: number[]; source_ids?: number[]; filter?: ImageQuery }
+
+export interface CategoryRules {
+  require?: string[][]; prefer?: string[]; exclude?: string[]; avoid?: string[];
+  people?: { min?: number | null; max?: number | null };
+  objects?: { require?: string[]; exclude?: string[] };
+  context?: { mode?: "off" | "boost" | "require"; include?: string[]; exclude?: string[] };
+  sensitivity?: "strict" | "balanced" | "loose"; verification?: "fast" | "balanced" | "advanced";
+  references?: { positive?: number[]; negative?: number[] };
+}
+export interface CategoryCounts { assigned?: number; strong?: number; possible?: number; review?: number; conflicts?: number; stale?: number }
+export interface Category {
+  id: number; name: string; kind: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color: string | null; enabled: boolean; image_count: number;
+  description?: string | null; parent_id?: number | null; priority?: number; rules?: CategoryRules | null; rules_digest?: string | null; counts?: CategoryCounts | null;
+}
+export interface CategoryIn { name: string; prompts: string[]; negative_prompts?: string[]; threshold: number; color?: string | null; description?: string | null; rules?: CategoryRules | null }
+export interface CategoryPatch { name?: string; prompts?: string[]; negative_prompts?: string[]; threshold?: number; color?: string | null; enabled?: boolean; description?: string | null; rules?: CategoryRules | null; clear_rules?: boolean }
+export type EvidenceTier = "strong" | "possible" | "review" | "rejected";
+export interface CategoryDraft { prompts: string[]; negative_prompts: string[]; rules: CategoryRules | null; threshold: number }
+export interface PreviewSample { content_id: number; score: number; decision: string; hard_reasons?: string[]; signals?: ({ label?: string; kind?: string; delta?: number } | string)[] }
+export interface CategoryPreview {
+  counts: Partial<Record<EvidenceTier, number>>; before?: { assigned?: number }; after?: { assigned?: number };
+  samples: Partial<Record<EvidenceTier, PreviewSample[]>>;
+}
+export interface CategoryConflict { content_id: number; state?: string; source?: string; hard_reasons?: string[] }
+
+export interface AiAction { id: string; label: string; description: string; uses_cache: boolean; affected: number }
+export interface AiActionRun { content_ids?: number[]; category_ids?: number[] }

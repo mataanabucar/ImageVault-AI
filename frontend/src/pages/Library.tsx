@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import type { ImageItem, ImageQuery, Origin } from "../api/types";
 import Gallery from "../components/Gallery";
@@ -7,6 +7,7 @@ import DetailsPanel from "../components/DetailsPanel";
 import { BulkBar, useImageBrowser } from "../components/bulk";
 import SavedSearches from "../components/SavedSearches";
 import { NotReady, fmtNum } from "../components/common";
+import { scopeFilter, setGalleryFilter, setGallerySelection } from "../components/selection";
 
 export function queryFromParams(sp: URLSearchParams): ImageQuery {
   const q: ImageQuery = { sort: "capture_desc" };
@@ -25,12 +26,14 @@ export default function Library() {
   const [sp] = useSearchParams();
   const [query, setQuery] = useState<ImageQuery>(() => queryFromParams(sp));
   const [selected, setSelected] = useState<Set<number>>(new Set());
-  const [cursor, setCursor] = useState<number | null>(null);
+  const [cursor, setCursor] = useState<number | null>(() => (sp.get("content") ? Number(sp.get("content")) : null));
   const [detail, setDetail] = useState(true);
   const [size, setSize] = useState(150);
   const { q, items, total } = useImageBrowser(query);
   const more = useCallback(() => { if (q.hasNextPage && !q.isFetchingNextPage) q.fetchNextPage(); }, [q]);
   const open = (_: ImageItem) => setDetail(true);
+  useEffect(() => { setGallerySelection(selected); }, [selected]);
+  useEffect(() => { setGalleryFilter(scopeFilter(query)); }, [query]);
 
   return (
     <div className={`lib ${detail ? "" : "nodetail"}`}>
@@ -58,3 +61,4 @@ export default function Library() {
     </div>
   );
 }
+

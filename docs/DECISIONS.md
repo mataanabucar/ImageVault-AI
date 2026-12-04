@@ -98,3 +98,17 @@
 - D-24 Performance profiles (Low resource / Balanced / Maximum performance / Maximum accuracy) only set resource limits and speed/accuracy preferences (caption beams, face resolution). They never change safety rules, duplicate verification or checksums.
   - Automatic workflow toggles chain duplicates and classification after scans, and never approve groups or copy.
 
+- D-25 (v0.3.1) Structured category rules (`ai/rules.py`), evaluated in a fixed order on every path (analyze, incremental, re-apply, threshold change, detailed, advanced verification, preview):
+  detector constraints → hard semantic/context exclusions → required groups (AND of ORs) → soft evidence (prefer, avoid, context boost, learned/reference examples) → tier.
+  - Unknown detector results are never treated as absence: they give `review`. Ambiguous people evidence (boxes scoring 0.3–0.6, small or cropped boxes, semantic body evidence) under `people.max` is never `strong`.
+  - A required group's score is its best prompt's sigmoid share against the 3 strongest concepts of a fixed background vocabulary (the naming fast-mode concepts), not a softmax across the user's categories. Stored score = clip((raw − 0.30) / 0.50, 0, 1). The category score is the weakest group.
+  - Built-in categories keep the measured D-21 scoring (softmax over built-ins only) and also write `category_evidence`. Custom categories without rules run as `{require: [prompts], avoid: negatives}`.
+  - Evidence is keyed by `rules_digest` and model. Stale evidence is recomputed from cached embeddings and detections only, with no image inference. Manual decisions are never changed. Manual positives that hit a hard rule are reported as conflicts.
+  - Detector: all COCO labels scoring ≥ 0.3 are stored (`detector_version=2`). `people_count` still counts persons scoring ≥ 0.6.
+- D-26 (v0.3.1) Previews that the user confirms are stored server-side (`decision_plans`). Apply executes the stored plan exactly, or returns 409 `plan_stale` when any involved group changed. Plans are never regenerated on apply.
+  - Consolidation scopes: selected images, categories, sources, filter, whole library.
+- D-27 (v0.3.1) Search relevance presets: strict 0.70, balanced 0.45, broad 0.20.
+  - Visual text→image cosine 0.05..0.15 and image→image 0.65..0.95 map onto 0..1, calibrated on a 5.3k-image library.
+  - `total` counts only results above the cut-off. An unknown people count is never 0.
+- D-28 (v0.3.1) The dedup follow-up after a scan is skipped when a digest of its inputs (file rows, dedup prefs, algorithm version) is unchanged. Explicit dedup runs always run.
+  - Bulk review: a resized derivative below the 0.90 redundancy confidence correctly stays in the kept set. The e2e test now checks that the applied keep set equals the preview's.

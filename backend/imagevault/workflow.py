@@ -34,7 +34,8 @@ def run_followups(ctx, conn, settings):
     checkpoint = ctx.get_checkpoint() or {}
     finished = set(checkpoint.get("completed_stages", []))
     handlers = {
-        "dedup": ("dedup", {}),
+        # C6: an unchanged rescan does not re-run duplicate analysis (dedup.jobs input digest).
+        "dedup": ("dedup", {"skip_if_unchanged": True}),
         "classify": ("ai", {} if legacy_scan else {"faces": False}),
         "faces": ("workflow_faces", {}),
         "ocr": ("ai_ocr", {"only_missing": True}),
@@ -102,7 +103,7 @@ def run_faces(ctx):
 def review_queue(conn):
     counts, items = {}, []
     for kind, link, query in (
-        ("uncertain_duplicates", "/duplicates", "SELECT count(*) FROM dup_groups WHERE status='uncertain'"),
+        ("uncertain_duplicates", "/duplicates?status=uncertain", "SELECT count(*) FROM dup_groups WHERE status='uncertain'"),
         ("low_confidence_categories", "/categories", """
             SELECT count(DISTINCT cc.content_id) FROM content_categories cc
             JOIN categories c ON c.id=cc.category_id
@@ -123,4 +124,40 @@ def review_queue(conn):
     ):
         counts[kind] = conn.execute(query).fetchone()[0]
         items.append(dict(kind=kind, count=counts[kind], link=link))
+    for kind, link, rows in (
+        ("ambiguous_categories", "/categories?tier=review", _ambiguous_categories(conn)),
+        ("category_conflicts", "/categories?view=conflicts", _category_conflicts(conn)),
+    ):
+        counts[kind] = sum(row["count"] for row in rows)
+        items.append(dict(kind=kind, count=counts[kind], link=link, categories=rows))
     return {**counts, "items": items}
+
+
+# Current evidence only: the evidence digest must equal the category's current rules_digest.
+_CURRENT_EVIDENCE = """FROM category_evidence e JOIN categories c ON c.id=e.category_id
+    WHERE c.enabled=1 AND c.rules_digest IS NOT NULL AND e.rules_digest=c.rules_digest"""
+
+
+def _ambiguous_categories(conn):
+    """Per category: current evidence with decision 'review' and no manual decision on the image.
+    link selects exactly those items: /categories?category=<id>&tier=review."""
+    return [dict(category_id=row[0], name=row[1], count=row[2], link=f"/categories?category={row[0]}&tier=review")
+            for row in conn.execute(f"""
+        SELECT c.id,c.name,count(*) {_CURRENT_EVIDENCE} AND e.decision='review'
+        AND NOT EXISTS (SELECT 1 FROM content_categories a WHERE a.content_id=e.content_id
+                        AND a.category_id=e.category_id AND (a.source='user' OR a.state IN ('confirmed','rejected')))
+        GROUP BY c.id ORDER BY c.name COLLATE NOCASE,c.id""")]
+
+
+def _category_conflicts(conn):
+    """Per category: manual positive assignments whose current evidence has hard reasons.
+    link selects exactly those items: /categories?category=<id>&view=conflicts
+    (same rows as GET /categories/{id}/conflicts)."""
+    return [dict(category_id=row[0], name=row[1], count=row[2], link=f"/categories?category={row[0]}&view=conflicts")
+            for row in conn.execute(f"""
+        SELECT c.id,c.name,count(*) {_CURRENT_EVIDENCE}
+        AND coalesce(e.hard_reasons_json,'[]') NOT IN ('','[]')
+        AND EXISTS (SELECT 1 FROM content_categories a WHERE a.content_id=e.content_id
+                    AND a.category_id=e.category_id AND a.state<>'rejected'
+                    AND (a.source='user' OR a.state='confirmed'))
+        GROUP BY c.id ORDER BY c.name COLLATE NOCASE,c.id""")]

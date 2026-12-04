@@ -76,7 +76,7 @@ export default function Duplicates() {
     onSuccess: (d, p) => { qc.setQueryData(["settings"], d); toast("ok", `Detection profile: ${p}. Re-analyze duplicates to apply it.`); },
     onError: (e) => toast("err", errMsg(e)),
   });
-  const [status, setStatus] = useState("");
+  const [status, setStatus] = useState(() => { const s = sp.get("status"); return s && ["confirmed", "uncertain", "reviewed", "dismissed"].includes(s) ? s : ""; });
   const [picked, setPicked] = useState<Set<number>>(new Set());
   const [confirmBulk, setConfirmBulk] = useState<null | "accept" | "dismiss">(null);
   const [bulkBusy, setBulkBusy] = useState<string | null>(null);

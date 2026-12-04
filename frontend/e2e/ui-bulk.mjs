@@ -11,7 +11,10 @@ ok('protected badge shown', /protected/.test(t));
 ok('archive vs source wording', /never removes or modifies source files/.test(t));
 await p.screenshot({ path: out + '/dup-classes.png' });
 await p.getByRole('button', { name: /Bulk review derivatives/ }).click(); await p.waitForTimeout(800);
+const previewResp = p.waitForResponse(r => r.url().includes('/api/duplicates/bulk-review/preview') && r.ok());
 await p.getByRole('button', { name: /^Preview$/ }).click(); await p.waitForTimeout(1500);
+const preview = await (await previewResp).json();
+const g1 = preview.groups.find(x => x.group_id === 1);
 const apply = p.getByRole('button', { name: /Exclude \d+ from archive/ });
 const name = await apply.textContent(); const n = Number(name.match(/\d+/)[0]);
 ok('preview lists derivatives', n === 4, name);
@@ -21,8 +24,15 @@ await p.getByLabel(/I reviewed this preview/).check(); await p.getByLabel(/Type 
 ok('apply enabled after confirmation', !(await apply.isDisabled()));
 await apply.click(); await p.waitForTimeout(1500);
 const g = await (await p.request.get(base + '/api/duplicates/groups/1')).json();
-const kept = g.members.filter(m => m.user_keep).map(m => m.classification);
-ok('group reviewed: only master/variants kept', g.status === 'reviewed' && kept.every(c => ['archival_master', 'meaningful_variant'].includes(c)), kept.join(','));
+// D-17 / v0.3.1: bulk review excludes only redundant derivatives at or above min_confidence; keep-role
+// trade-offs and lower-confidence derivatives (e.g. a half-size web copy, confidence ~0.70 < 0.90) stay in
+// the kept set. The applied keep set must equal exactly the preview's keep set for this group.
+const keptIds = g.members.filter(m => m.user_keep).map(m => m.content_id).sort((a, b) => a - b);
+const wantIds = (g1 ? g1.keep_content_ids : []).slice().sort((a, b) => a - b);
+const excludedIds = new Set((g1 ? g1.exclude : []).map(e => e.content_id));
+ok('group reviewed: kept set == preview keep set', g.status === 'reviewed' && g1 && JSON.stringify(keptIds) === JSON.stringify(wantIds)
+   && keptIds.every(id => !excludedIds.has(id)) && g.members.filter(m => m.user_keep).some(m => m.classification === 'archival_master'),
+   g.members.filter(m => m.user_keep).map(m => m.classification).join(','));
 await p.screenshot({ path: out + '/bulk-applied.png' });
 ok('no page errors / HTTP errors', errs.length === 0, errs.join(' | '));
 await b.close();

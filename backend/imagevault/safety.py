@@ -324,6 +324,7 @@ def reserved_export_roots(conn) -> list[str]:
     if row:
         import json
         roots.extend(r for r in json.loads(row[0]) if r not in roots)
+    roots.extend(r for r in managed_archive_roots(conn) if r not in roots)   # v0.4.0
     return roots
 
 
@@ -341,3 +342,114 @@ def assert_app_owned(path: str | os.PathLike, data_dir: str | os.PathLike) -> No
     """Guard for any deletion: only app-owned files under the data dir may be removed."""
     if not is_within(path, data_dir):
         raise SafetyError(f"Refusing to modify non-app-owned path {path!r}")
+
+
+# ----------------------------------------------------------------------------- v0.4.0 managed archives
+def _rename_by_handle(handle: BinaryIO, destination: Path) -> None:
+    """Rename the open file to ``destination`` without ever replacing an existing name."""
+    if os.name != "nt":
+        raise NotImplementedError
+
+    class RenameInfo(ct.Structure):
+        _fields_ = [("flags", win.DWORD), ("root", win.HANDLE), ("length", win.DWORD),
+                    ("name", win.WCHAR * (len(str(destination).encode("utf-16-le")) // 2 + 1))]
+
+    name = str(destination)
+    rename = RenameInfo(0, None, len(name.encode("utf-16-le")), name)   # ReplaceIfExists = FALSE
+    if not _set_info(msvcrt.get_osfhandle(handle.fileno()), 3, ct.byref(rename), ct.sizeof(rename)):
+        error = ct.get_last_error()
+        if error in (80, 183):
+            raise FileExistsError(destination)
+        raise ct.WinError(error)
+
+
+def ensure_managed_dir(root: str | os.PathLike, directory: str | os.PathLike) -> Path:
+    """Create ``directory`` (inside the managed archive ``root``) component by component, refusing any
+    existing component that is not a plain directory (junctions, symlinks, files)."""
+    root_p, target = Path(root), Path(directory)
+    if not is_within(target, root_p):
+        raise SafetyError(f"Refusing directory outside the managed archive: {target}")
+    info = root_p.lstat()
+    if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+        raise SafetyError(f"Unsafe archive root: {root_p}")
+    current = root_p
+    for part in target.relative_to(root_p).parts if norm(target) != norm(root_p) else ():
+        current = current / part
+        try:
+            os.mkdir(current)
+        except FileExistsError:
+            pass
+        info = current.lstat()
+        if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+            raise SafetyError(f"Unsafe directory inside the managed archive: {current}")
+    return target
+
+
+def hash_handle(handle: BinaryIO, chunk: int = 8 << 20) -> str:
+    import blake3
+    handle.seek(0)
+    digest = blake3.blake3()
+    while block := handle.read(chunk):
+        digest.update(block)
+    return digest.hexdigest()
+
+
+def open_managed_file(path: str | os.PathLike) -> BinaryIO:
+    """Open an archive file for an identity-pinned change: read + delete access; other processes may read
+    it but cannot write, rename or delete it while the handle is open. Never follows reparse points."""
+    if os.name == "nt":
+        return _windows_stream(path, _READ | _DELETE, _SHARE_READ, _OPEN_EXISTING, "rb", os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return os.fdopen(fd, "rb", buffering=0)
+
+
+def check_managed_file(handle: BinaryIO, path: str | os.PathLike, *, identity=None, blake3_hex=None) -> tuple[int, int]:
+    """Verify, through the open handle, that it is the expected plain file (single link, final path, identity,
+    full BLAKE3). Raises SafetyError on any mismatch. Returns the identity."""
+    info = os.fstat(handle.fileno())
+    if not stat.S_ISREG(info.st_mode) or is_reparse(info) or info.st_nlink != 1:
+        raise SafetyError(f"Managed file is not a plain single-link file: {path}")
+    if norm(file_final_path(handle)) != norm(os.path.abspath(path)):
+        raise SafetyError(f"Managed file path changed: {path}")
+    current = file_identity(handle)
+    if identity is not None and list(current) != list(identity):
+        raise SafetyError(f"Managed file identity changed: {path}")
+    if blake3_hex is not None and hash_handle(handle) != blake3_hex:
+        raise SafetyError(f"Managed file content changed: {path}")
+    return current
+
+
+def move_managed_file(root: str | os.PathLike, src: str | os.PathLike, dst: str | os.PathLike, *,
+                      identity=None, blake3_hex: str | None = None) -> tuple[int, int]:
+    """Move/rename one owned file inside a managed archive ``root`` (also used for quarantine and restore).
+
+    The file is opened once (deny write/delete to others), verified through that handle (plain file, single
+    link, final path, identity, full BLAKE3), then renamed by handle with ReplaceIfExists=FALSE, so an existing
+    destination raises FileExistsError and is never overwritten. Both paths must be inside ``root``.
+    Returns the (unchanged) file identity. Never deletes anything."""
+    src_p, dst_p = Path(os.path.abspath(src)), Path(os.path.abspath(dst))
+    for p in (src_p, dst_p):
+        if not is_within(p, root) or norm(p) == norm(root):
+            raise SafetyError(f"Refusing managed-archive change outside {root!r}: {p}")
+    ensure_managed_dir(root, dst_p.parent)
+    with open_managed_file(src_p) as handle:
+        ident = check_managed_file(handle, src_p, identity=identity, blake3_hex=blake3_hex)
+        if os.name == "nt":
+            with pin_directory(dst_p.parent):
+                _rename_by_handle(handle, dst_p)
+        else:
+            if dst_p.exists() or dst_p.is_symlink():
+                raise FileExistsError(dst_p)
+            os.link(src_p, dst_p, follow_symlinks=False)
+            os.unlink(src_p)
+        if norm(file_final_path(handle)) != norm(dst_p) or list(file_identity(handle)) != list(ident):
+            raise SafetyError(f"Managed file did not arrive at {dst_p}")
+        return ident
+
+
+def managed_archive_roots(conn) -> list[str]:
+    """Roots of managed archives registered in this library (scanner prunes them like export roots)."""
+    try:
+        return [row[0] for row in conn.execute("SELECT root FROM managed_archives")]
+    except Exception:   # table absent before schema 5
+        return []

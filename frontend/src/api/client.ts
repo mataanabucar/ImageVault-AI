@@ -2,32 +2,39 @@ import type * as T from "./types";
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
+  detail?: unknown;
+  constructor(status: number, message: string, detail?: unknown) { super(message); this.status = status; this.detail = detail; }
+  /** detail.code for structured errors such as plan_stale. */
+  get code(): string | undefined { const d = this.detail as { code?: string } | undefined; return d && typeof d === "object" ? d.code : undefined; }
   get safety() { return this.message.startsWith("SAFETY:"); }
   get missing() { return this.status === 404 || this.status === 405 || this.status === 501 || this.status === 0; }
 }
 
 const BASE = "/api";
 
-async function req<R>(method: string, path: string, body?: unknown, form?: FormData): Promise<R> {
+async function req<R>(method: string, path: string, body?: unknown, form?: FormData, signal?: AbortSignal): Promise<R> {
   let res: Response;
+  let detail: unknown;
   try {
     res = await fetch(BASE + path, {
       method,
       headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
       body: form ?? (body !== undefined ? JSON.stringify(body) : undefined),
+      signal,
     });
-  } catch {
+  } catch (e) {
+    if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new ApiError(0, "Backend unreachable (is it running?)");
   }
   if (!res.ok) {
     let msg = res.statusText || `HTTP ${res.status}`;
     try {
       const j = await res.json();
+      detail = j?.detail;
       if (typeof j?.detail === "string") msg = j.detail;
       else if (j?.detail) msg = JSON.stringify(j.detail);
     } catch { /* ignore */ }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, detail);
   }
   if (res.status === 204) return undefined as R;
   const ct = res.headers.get("content-type") ?? "";
@@ -101,7 +108,7 @@ export const api = {
   bulkUndo: (batch_id: string) => post<{ batch_id: string; restored: number; skipped_changed: number }>("/duplicates/bulk-review/undo", { batch_id }),
   runDedup: () => post<T.Job>("/dedup/run"),
   autoDecidePreview: (b: T.AutoDecideRequest) => post<T.AutoDecidePreview>("/duplicates/auto-decide/preview", b),
-  autoDecideApply: (b: T.AutoDecideRequest & { token: string; confirm: boolean }) => post<T.AutoDecideResult>("/duplicates/auto-decide/apply", b),
+  autoDecideApply: (b: { plan_id: number | string | null | undefined; token: string; confirm: true }) => post<T.AutoDecideResult>("/duplicates/auto-decide/apply", b),
 
   planExport: (b: T.ExportRequest) => post<T.Export>("/exports/plan", b),
   exports: () => get<T.Export[]>("/exports"),
@@ -124,6 +131,12 @@ export const api = {
   patchCategory: (id: number, b: T.CategoryPatch) => patch<T.Category>(`/categories/${id}`, b),
   deleteCategory: (id: number) => del<void>(`/categories/${id}`),
   bulkCategory: (b: T.BulkCategoryRequest) => post<{ updated: number }>("/categories/bulk", b),
+  previewCategory: (b: { category_id?: number; draft: T.CategoryDraft; sample_per_tier?: number }) => post<T.CategoryPreview>("/categories/preview", b),
+  applyCategory: (id: number) => post<T.Job>(`/categories/${id}/apply`),
+  categoryConflicts: (id: number) => get<T.CategoryConflict[]>(`/categories/${id}/conflicts`),
+  categoryFeedback: (id: number, content_id: number, verdict: "confirm" | "reject") => post<unknown>(`/categories/${id}/feedback`, { content_id, verdict }),
+  aiActions: (content_ids?: number[]) => get<T.AiAction[]>("/ai/actions" + qs({ content_ids: content_ids?.length ? content_ids.join(",") : undefined })),
+  runAiAction: (id: string, b: T.AiActionRun) => post<T.Job>(`/ai/actions/${encodeURIComponent(id)}/run`, b),
   aiStatus: () => get<T.AiStatus>("/ai/status"),
   aiRun: () => post<T.Job>("/ai/run"),
   aiRescore: () => post<T.Job>("/ai/run", { rescore: true }),
@@ -161,7 +174,7 @@ export const api = {
   selectModel: (role: string, id: string) => post<T.SettingsMap>("/ai/models/select", { role, id }),
   aiAnalyze: (content_ids: number[], detailed = true) => post<T.Job>("/ai/analyze", { content_ids, detailed }),
   explain: (id: number) => get<T.Explain>(`/ai/explain/${id}`),
-  search: (b: { q: string; modes?: T.SearchMode[]; filters?: T.ImageQuery; limit?: number; offset?: number }) => post<T.SearchResult>("/search", b),
+  search: (b: T.SearchRequest, signal?: AbortSignal) => req<T.SearchResult>("POST", "/search", b, undefined, signal),
 
   splitCluster: (cid: number, face_ids: number[]) => post<T.FaceCluster>(`/people/clusters/${cid}/split`, { face_ids }),
   unassignFace: (fid: number) => post<T.Face>(`/people/faces/${fid}/unassign`),
@@ -196,3 +209,4 @@ export const storageCsvUrl = () => `${BASE}/storage/recommendations.csv`;
 export const thumbUrl = (contentId: number) => `${BASE}/thumbs/${contentId}`;
 export const previewUrl = (contentId: number, max = 2048) => `${BASE}/contents/${contentId}/preview?max=${max}`;
 export const faceCropUrl = (faceId: number) => `${BASE}/faces/${faceId}/crop`;
+

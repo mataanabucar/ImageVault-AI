@@ -17,9 +17,63 @@ from ...media.decode import DecodeError, decode_stream
 from ...scanner.discovery import checked_stat, forbidden, forbidden_roots
 from ...scanner.rules import RuleEngine
 from ..deps import get_conn, settings_dep
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
 from ..schemas import ImageDetail, ImageItem, ImagePage, ImageQuery, OverrideRequest
 
 router = APIRouter()
+
+
+class PeopleFilter(BaseModel):
+    """v0.3.1 people filter. ``people_count IS NULL`` (no detector result) is UNKNOWN, never 0.
+    unknown: include = known matches OR unknown; exclude = known matches only; only = unknown only.
+    ``unknown`` omitted: unknown images are excluded when min/max is set, otherwise no restriction."""
+    min: Optional[int] = Field(None, ge=0)
+    max: Optional[int] = Field(None, ge=0)
+    unknown: Optional[Literal["include", "exclude", "only"]] = None
+
+
+class ImageQueryV031(ImageQuery):
+    """ImageQuery plus the v0.3.1 category/people filters shared by /images/query and /search.
+    Local extension of the lead-owned schema (candidate to fold into api/schemas.ImageQuery)."""
+    category_ids: Optional[list[int]] = None          # any of these (merged with categories_any)
+    exclude_category_ids: Optional[list[int]] = None  # none of these (merged with categories_none)
+    people: Optional[PeopleFilter] = None
+
+
+class Scope(BaseModel):
+    """v0.3.1 consolidation scope (auto-decide and export planning). Criteria are ANDed;
+    empty/omitted = whole library. ``filter`` uses the gallery filter semantics of /images/query."""
+    content_ids: Optional[list[int]] = None
+    category_ids: Optional[list[int]] = None      # any of these (non-rejected assignment)
+    source_ids: Optional[list[int]] = None
+    filter: Optional[ImageQueryV031] = None
+
+    def is_empty(self) -> bool:
+        return not (self.content_ids or self.category_ids or self.source_ids) and self.filter is None
+
+
+def people_predicate(people):
+    """(sql, args) over ``c.people_count`` for a PeopleFilter, or None when it restricts nothing."""
+    if people is None:
+        return None
+    known, args = ["c.people_count IS NOT NULL"], []
+    if people.min is not None:
+        known.append("c.people_count>=?")
+        args.append(people.min)
+    if people.max is not None:
+        known.append("c.people_count<=?")
+        args.append(people.max)
+    bounded = people.min is not None or people.max is not None
+    if people.unknown == "only":
+        return "c.people_count IS NULL", []
+    if people.unknown == "include":
+        return (f"(({' AND '.join(known)}) OR c.people_count IS NULL)", args) if bounded else None
+    if people.unknown == "exclude" or bounded:
+        return f"({' AND '.join(known)})", args
+    return None
 
 _MTIME = "strftime('%Y-%m-%dT%H:%M:%S', f.mtime_ns / 1000000000, 'unixepoch')"
 _FILE_COUNT = """(SELECT count(*) FROM files copies WHERE copies.content_id=c.id
@@ -112,9 +166,15 @@ def _filters(query):
     if query.dup_status in duplicate_filters:
         add(duplicate_filters[query.dup_status])
 
+    people = people_predicate(getattr(query, "people", None))
+    if people is not None:
+        add(people[0], *people[1])
+
     assignments = "FROM content_categories a WHERE a.content_id=c.id AND a.state<>'rejected'"
+    merged = {"categories_any": getattr(query, "category_ids", None),
+              "categories_none": getattr(query, "exclude_category_ids", None)}
     for field, match in (("categories_all", "all"), ("categories_any", "exists"), ("categories_none", "not exists")):
-        values = sorted(set(getattr(query, field) or []))
+        values = sorted(set(getattr(query, field) or []) | set(merged.get(field) or []))
         if not values:
             continue
         restriction = f"{assignments} AND a.category_id IN (SELECT value FROM json_each(?))"
@@ -260,7 +320,7 @@ def items_for_content_ids(conn, hits: list[tuple[int, float]], flt: ImageQuery |
 
 
 @router.post("/images/query", response_model=ImagePage)
-def query_images(body: ImageQuery, conn=Depends(get_conn)):
+def query_images(body: ImageQueryV031, conn=Depends(get_conn)):
     return query_page(conn, body, hits=_hits(conn, body))
 
 

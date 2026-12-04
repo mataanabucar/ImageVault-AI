@@ -224,7 +224,9 @@ def test_auto_decide_one_click(lib):
         assert ids["edited"] not in excluded and ids["edited"] in dress["keep_content_ids"]
         strict = c.post("/api/duplicates/auto-decide/preview", json={"mode": "one_per_group"}).json()
         dress_strict = next(g for g in strict["groups"] if g["group_id"] == group["id"])
-        assert dress_strict["keep_content_ids"] == [ids["master"]]
+        # v0.3.1: one-per-group keeps only the best copy, but a meaningful variant is never auto-excluded
+        assert dress_strict["keep_content_ids"] == sorted([ids["master"], ids["edited"]])
+        assert {ids["jpeg"], ids["webp_site"], ids["webp_small"]} <= {e["content_id"] for e in dress_strict["exclude"]}
         # a group marked "not duplicates" is left alone unless the user asks to replace decisions
         c.post(f"/api/duplicates/groups/{group['id']}/decision", json={"action": "dismiss"})
         kept = c.post("/api/duplicates/auto-decide/preview", json={}).json()
@@ -232,9 +234,10 @@ def test_auto_decide_one_click(lib):
         body = {"replace_decisions": True}
         pv = c.post("/api/duplicates/auto-decide/preview", json=body).json()
         assert any(g["group_id"] == group["id"] for g in pv["groups"])
-        assert c.post("/api/duplicates/auto-decide/apply", json=body | {"token": pv["token"]}).status_code == 400
-        assert c.post("/api/duplicates/auto-decide/apply", json=body | {"token": "0" * 32, "confirm": True}).status_code == 409
-        res = c.post("/api/duplicates/auto-decide/apply", json=body | {"token": pv["token"], "confirm": True}).json()
+        plan = {"plan_id": pv["plan_id"], "token": pv["token"]}
+        assert c.post("/api/duplicates/auto-decide/apply", json=plan).status_code == 400
+        assert c.post("/api/duplicates/auto-decide/apply", json=plan | {"token": "0" * 32, "confirm": True}).status_code == 409
+        res = c.post("/api/duplicates/auto-decide/apply", json=plan | {"confirm": True}).json()
         assert res["items_excluded"] == pv["total_items"]
         g = _group_of(c, ids["master"])
         assert g["status"] == "reviewed"

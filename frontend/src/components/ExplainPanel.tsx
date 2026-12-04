@@ -7,6 +7,8 @@ const KIND_LABEL: Record<string, string> = {
   prompt: "matches prompt", negative: "negative prompt", detector: "detector", path: "folder/file name", examples: "your examples", advanced: "advanced re-check",
 };
 
+const TIER_KIND: Record<string, "ok" | "info" | "warn" | "err"> = { strong: "ok", possible: "info", review: "warn", rejected: "err" };
+
 /** "Why these categories?" explanation for one image (GET /ai/explain/{id}); collapsed until opened. */
 export default function ExplainPanel({ contentId }: { contentId: number }) {
   const [open, setOpen] = useState(false);
@@ -38,8 +40,12 @@ export default function ExplainPanel({ contentId }: { contentId: number }) {
                 <div className="row" style={{ gap: 4 }}>
                   <b>{c.name}</b><Badge kind={c.state === "confirmed" ? "ok" : c.state === "rejected" ? "err" : undefined}>{c.state}</Badge>
                   <span className="faint">{c.source}</span>
+                  {c.tier && <Badge kind={TIER_KIND[c.tier]} title="Evidence tier from the category rules">{c.tier}</Badge>}
+                  {c.conflict && <Badge kind="err" title="You assigned this by hand, but the rules say it does not belong">conflict</Badge>}
+                  {c.stale && <Badge kind="warn" title="Rules or model changed since this was scored; re-apply the category">stale</Badge>}
                   <span className="grow" /><span className="mono" title="similarity share vs threshold; not a probability">{c.score.toFixed(2)} / {c.threshold.toFixed(2)}</span>
                 </div>
+                {(c.hard_reasons ?? []).length > 0 && <div className="err" style={{ marginLeft: 8 }}>Hard reasons: {(c.hard_reasons ?? []).join("; ")}</div>}
                 {c.signals.map((s, i) => (
                   <div key={i} className="row faint" style={{ gap: 4, marginLeft: 8 }}>
                     <span className={s.delta >= 0 ? "ok" : "err"} style={{ width: 44, textAlign: "right" }}>{s.delta >= 0 ? "+" : ""}{s.delta.toFixed(2)}</span>

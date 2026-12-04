@@ -1,7 +1,7 @@
 """Built-in category definitions + seeding (lead-owned).
 
-Prompts are used for zero-shot SigLIP 2 scoring; threshold applies to the relative share
-(softmax across categories, see service._score_categories). Scores are relative shares from a contrastive
+Prompts are used for zero-shot SigLIP 2 scoring. Built-ins without rules keep the relative share
+(softmax across built-ins, service._score_categories); custom and rule-based categories use ai/rules.py. Scores come from a contrastive
 model: uncalibrated, so the UI labels them "model score", never "probability".
 'system' categories (Uncategorized, Needs review) are derived, not prompted.
 """
@@ -111,3 +111,77 @@ def reference_adjust(shares, emb, positives, negatives=None):
         neg /= max(np.linalg.norm(neg), 1e-8)
         delta = delta - emb @ neg
     return np.clip(shares + REFERENCE_WEIGHT * delta, 0.0, 1.0)
+
+
+# ----------------------------------------------------------------------------- v0.3.1 rules digests + counts
+def category_digest(row) -> str:
+    """rules_digest for a categories row (dict or sqlite3.Row)."""
+    from .rules import rules_digest
+    keys = row.keys()
+    return rules_digest(row["kind"], json.loads(row["prompts_json"] or "[]"),
+                        json.loads((row["negative_prompts_json"] if "negative_prompts_json" in keys else None) or "[]"),
+                        row["rules_json"] if "rules_json" in keys else None, row["threshold"],
+                        legacy_version=SCORING_VERSION)
+
+
+def ensure_digests(conn: sqlite3.Connection) -> dict[int, str]:
+    """Bring categories.rules_digest up to date (cheap: one row per category) and return {id: digest}."""
+    out, changed = {}, []
+    for r in conn.execute("SELECT id, kind, prompts_json, negative_prompts_json, rules_json, threshold, rules_digest "
+                          "FROM categories"):
+        digest = category_digest(r) if r["kind"] != "system" else "system"
+        out[r["id"]] = digest
+        if r["rules_digest"] != digest:
+            changed.append((digest, r["id"]))
+    if changed:
+        conn.executemany("UPDATE categories SET rules_digest=? WHERE id=?", changed)
+    return out
+
+
+EMPTY_COUNTS = {"assigned": 0, "strong": 0, "possible": 0, "review": 0, "conflicts": 0, "stale": 0}
+
+# Manual positive decision: the user's own row (source 'user') or a confirmed one, not rejected.
+MANUAL_POSITIVE = "cc.state<>'rejected' AND (cc.source='user' OR cc.state='confirmed')"
+
+
+def category_counts(conn: sqlite3.Connection, model: str, category_id: int | None = None) -> dict[int, dict]:
+    """{category_id: {assigned, strong, possible, review, conflicts, stale}} from three grouped queries.
+    Evidence whose rules_digest or model differs from the category's current one counts only as stale."""
+    ensure_digests(conn)
+    where, args = ("WHERE c.id=?", (category_id,)) if category_id is not None else ("", ())
+    out: dict[int, dict] = {}
+
+    def slot(cid):
+        return out.setdefault(cid, dict(EMPTY_COUNTS))
+    for cid, n in conn.execute(f"""SELECT c.id, count(cc.content_id) FROM categories c JOIN content_categories cc
+                                   ON cc.category_id=c.id AND cc.state<>'rejected' {where} GROUP BY c.id""", args):
+        slot(cid)["assigned"] = n
+    for cid, decision, fresh, n in conn.execute(
+            f"""SELECT c.id, ce.decision, (ce.model=? AND ce.rules_digest=c.rules_digest) AS fresh, count(*)
+                FROM categories c JOIN category_evidence ce ON ce.category_id=c.id {where}
+                GROUP BY c.id, ce.decision, fresh""", (model, *args)):
+        s = slot(cid)
+        if not fresh:
+            s["stale"] += n
+        elif decision in ("strong", "possible", "review"):
+            s[decision] += n
+    for cid, n in conn.execute(
+            f"""SELECT c.id, count(*) FROM categories c JOIN content_categories cc ON cc.category_id=c.id
+                JOIN category_evidence ce ON ce.content_id=cc.content_id AND ce.category_id=cc.category_id
+                WHERE {MANUAL_POSITIVE} AND ce.hard_reasons_json<>'[]' AND ce.model=? AND ce.rules_digest=c.rules_digest
+                {where.replace('WHERE', 'AND')} GROUP BY c.id""", (model, *args)):
+        slot(cid)["conflicts"] = n
+    return out
+
+
+def conflicts(conn: sqlite3.Connection, model: str, category_id: int) -> list[dict]:
+    """Manual positive decisions whose current evidence has hard reasons (never changed automatically)."""
+    ensure_digests(conn)
+    return [{"content_id": r[0], "state": r[1], "source": r[2], "hard_reasons": json.loads(r[3])}
+            for r in conn.execute(
+                f"""SELECT cc.content_id, cc.state, cc.source, ce.hard_reasons_json FROM content_categories cc
+                    JOIN categories c ON c.id=cc.category_id
+                    JOIN category_evidence ce ON ce.content_id=cc.content_id AND ce.category_id=cc.category_id
+                    WHERE cc.category_id=? AND {MANUAL_POSITIVE} AND ce.hard_reasons_json<>'[]'
+                      AND ce.model=? AND ce.rules_digest=c.rules_digest ORDER BY cc.content_id""",
+                (category_id, model))]
