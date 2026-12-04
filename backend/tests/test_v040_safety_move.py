@@ -198,9 +198,12 @@ def test_relative_publish_remains_contained_after_directory_reparse_change(tmp_p
     outside.mkdir()
     stage = root / "stage"
     rename = safety._nt_set
+    changed = False
 
     def swap_then_rename(*args):
+        nonlocal changed
         _make_junction_in_place(parent, outside)
+        changed = True
         return rename(*args)
 
     with safety.create_new_file(stage, staged=True) as handle:
@@ -210,6 +213,7 @@ def test_relative_publish_remains_contained_after_directory_reparse_change(tmp_p
             safety.publish_export_stage(handle, stage, parent / "copy")
         except (safety.SafetyError, OSError):
             pass
+    assert changed
     assert not list(outside.iterdir())
 
 

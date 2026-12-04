@@ -139,8 +139,8 @@ def test_review_queue_category_items(small_library):
     assert items["uncertain_duplicates"]["link"] == "/duplicates?status=uncertain"
 
 
-def test_version_is_031(small_library):
+def test_release_version_is_040(small_library):
     import imagevault
-    assert imagevault.__version__ == "0.3.1"
+    assert imagevault.__version__ == "0.4.0"
     with _client() as client:
-        assert client.get("/api/health").json()["version"] == "0.3.1"
+        assert client.get("/api/health").json()["version"] == "0.4.0"

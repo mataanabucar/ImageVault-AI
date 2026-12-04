@@ -2,7 +2,9 @@
 
 Local Windows workstation for discovering, deduplicating, categorizing and consolidating images
 across folders and drives. All processing is local (CUDA when available); nothing is uploaded.
-**Sources are read-only. Nothing is ever deleted, moved or modified. Consolidation is copy-only.**
+**Sources are read-only. Consolidation creates verified copies. Managed archives can move owned copies after approval.**
+
+[The v0.4.0 release notes](docs/RELEASE-v0.4.0.md) cover the isolated preview, managed archive safety and library migration.
 
 ## Start
 ```

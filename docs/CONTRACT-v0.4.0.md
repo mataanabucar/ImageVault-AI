@@ -117,7 +117,7 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 - `archive_sync_plans(id, archive_id, state, state_digest, summary_json, created_at, executed_at)`; state `previewed|running|completed|failed|superseded|interrupted`.
 - `archive_sync_ops(id, plan_id, seq, op, content_id, entry_id, from_rel, to_rel, reason, blake3, size, selected, status, error, updated_at)`;
   op: `copy|move|rename|replace|quarantine|restore|conflict|noop`; status `pending|done|skipped|failed|postponed|rolled_back`.
-- Journal: `<library>/archives/<archive_id>/journal.jsonl` (intent → done per op, fsync), replayed on next open; DB is updated only after the filesystem step is verified.
+- Journal: `<library>/archives/<archive_uuid>/journal.jsonl` (intent → done per op, fsync), replayed on next open; DB is updated only after the filesystem step is verified.
 
 ### Desired state
 `archive/desired.py: desired_state(conn, archive) -> iterator[(content_id, file_id, rel_path, blake3, size, reason)]`
@@ -139,6 +139,7 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 - `GET /archives` → `[{id, name, root, status, dirty, counts:{entries, active, quarantined, conflicts, untracked}, last_sync_at, online}]`
 - `POST /archives {name, root, organization, naming, scope}` → archive (validates root like export dest + identity)
 - `PATCH /archives/{id}` (organization/naming/scope/name) → marks dirty; `DELETE /archives/{id}` → unregister only.
+- `PUT /archives/{id}/filenames/{content_id} {name: string|null}` saves a library- and archive-scoped manual filename stem. It changes the next plan, and null restores the archive naming rule. The image's organization response includes the saved value.
 - `POST /archives/adopt/preview {root, export_ids?, manifest_paths?, name}` → Job `archive_adopt_scan` (read-only; hashes files) ;
   `GET /archives/adopt/{job_id}` → `{verified:[…], missing:[…], changed:[…], untracked:[…], matched_untracked:[…], conflicts:[…], totals}`;
   `POST /archives/adopt/{job_id}/apply {name, claim_rel_paths:[…], confirm:true}` → archive (DB only; no file changes).
@@ -162,7 +163,7 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 | UI | `frontend/**` Archive screens |
 - Interface P→X: `archive.sync.execute_plan(conn, plan_id, ctx, settings) -> dict` and `archive.sync.recover(conn, archive_id, settings)`, `archive.sync.undo_plan(conn, plan_id, ctx, settings)`, `archive.sync.restore_entry(conn, entry_id, settings)`. Agent P registers job kinds `archive_adopt_scan`, `archive_plan`; Agent X registers `archive_sync`, `archive_undo` (jobs/registry @register) and the routes call them.
 - `dirty` is computed lazily: a library-state digest (category assignments, duplicate decisions, exclusions, names, archive config) is stored with each plan; GET /archives compares it. No hooks in other modules.
-- Journal: `<library data dir>/archives/<archive_id>/journal.jsonl` via `safety.open_manifest_file`; each op writes `intent` (fsync) before and `done`/`failed` after the filesystem step; DB rows updated only after the step is verified. Recovery inspects each `intent` without `done` and reconciles by identity + hash (file at from or to), never guessing.
+- Each operation journals its intent before changing files and records the resulting DB effect after verifying the change. A commit marker follows the SQLite commit. Recovery verifies incomplete changes by file identity and hash, and retains unresolved intents until it can establish their outcome. Startup also rechecks recently committed ownership records.
 - File primitives: copy = existing export staging (`safety.create_new_file(staged=True)` → BLAKE3 verify → `safety.publish_export_stage`); move/rename/quarantine/restore = `safety.move_managed_file` (identity-pinned, hash-verified, no replace). Quarantine path `.imagevault-quarantine/<plan_id>/<rel_path>` inside the archive root (excluded from desired/actual scans).
 
 ## M3 contract — organization model + Smart Category Builder (v0.4.0b)

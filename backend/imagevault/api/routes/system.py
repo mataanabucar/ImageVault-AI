@@ -14,6 +14,7 @@ import psutil
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
+from ... import __version__ as VERSION
 from ...config import get_settings, set_settings
 from ...dedup.profiles import PROFILES
 from ...scanner.pipeline import MAX_READ_RETRIES
@@ -26,7 +27,6 @@ _MB = 1024 * 1024
 _disk_lock = Lock()
 _disk_sample = None
 _settings_lock = Lock()
-VERSION = "0.3.1"
 
 
 class ActiveJob(BaseModel):

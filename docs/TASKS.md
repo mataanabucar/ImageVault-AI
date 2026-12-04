@@ -1,5 +1,13 @@
 # Tasks & progress
 
+## Status (v0.4.0 development)
+
+- M1 v0.3.1 is implemented, including category rules, evidence, search and exact-plan consolidation.
+- M2 managed archives, adoption, sync and recovery are integrated with the latest safety fixes.
+- M3 organizational categories and mappings feed managed archive plans.
+- M4 projects, workspace navigation and the Review center are integrated and browser-tested.
+- Production promotion is pending explicit acceptance. See docs/RELEASE-v0.4.0.md for validation and limits.
+
 ## Status (release 0.3.0)
 v0.3.0: AI modes + model manager, OCR/caption full-text search, face tools, named libraries, backup/restore,
 configurable workflow + review queue, archive verification, storage page, saved searches, settings UI.
