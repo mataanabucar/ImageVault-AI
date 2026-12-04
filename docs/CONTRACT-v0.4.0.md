@@ -153,3 +153,14 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 |---|---|
 | Codex A (archives) | `archive/managed.py`, `archive/desired.py`, `archive/sync.py`, `archive/adopt.py`, `organization.py` (M2 stub), `api/routes/archives.py`, register in `api/app.py`, `backend/tests/test_v040_archive_*.py` |
 | Lead | schema 5, `safety.py` additions (handle-pinned move/rename primitive, reserved roots), docs |
+
+### M2 split (supersedes the M2 ownership table above)
+| Owner | Paths |
+|---|---|
+| Agent P (plan/adopt) | `archive/managed.py` (registry, status, lazy dirty), `archive/desired.py`, `archive/planner.py`, `archive/adopt.py`, `organization.py` (M2 version: existing export layouts), `api/routes/archives.py`, register router in `api/app.py`, `backend/tests/test_v040_archive_plan_*.py` |
+| Agent X (executor) | `archive/sync.py` (execute selected ops, journal, recovery, quarantine/restore, replace, undo), `backend/tests/test_v040_archive_sync_*.py` |
+| UI | `frontend/**` Archive screens |
+- Interface P→X: `archive.sync.execute_plan(conn, plan_id, ctx, settings) -> dict` and `archive.sync.recover(conn, archive_id, settings)`, `archive.sync.undo_plan(conn, plan_id, ctx, settings)`, `archive.sync.restore_entry(conn, entry_id, settings)`. Agent P registers job kinds `archive_adopt_scan`, `archive_plan`; Agent X registers `archive_sync`, `archive_undo` (jobs/registry @register) and the routes call them.
+- `dirty` is computed lazily: a library-state digest (category assignments, duplicate decisions, exclusions, names, archive config) is stored with each plan; GET /archives compares it. No hooks in other modules.
+- Journal: `<library data dir>/archives/<archive_id>/journal.jsonl` via `safety.open_manifest_file`; each op writes `intent` (fsync) before and `done`/`failed` after the filesystem step; DB rows updated only after the step is verified. Recovery inspects each `intent` without `done` and reconciles by identity + hash (file at from or to), never guessing.
+- File primitives: copy = existing export staging (`safety.create_new_file(staged=True)` → BLAKE3 verify → `safety.publish_export_stage`); move/rename/quarantine/restore = `safety.move_managed_file` (identity-pinned, hash-verified, no replace). Quarantine path `.imagevault-quarantine/<plan_id>/<rel_path>` inside the archive root (excluded from desired/actual scans).

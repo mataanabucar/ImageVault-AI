@@ -437,3 +437,85 @@ CREATE TABLE IF NOT EXISTS decision_plans (
   created_at   TEXT NOT NULL,
   applied_at   TEXT
 );
+
+-- ============================================================== v5 (v0.4.0) managed archives
+-- A managed archive is a registered destination linked to this library. It is never a source and never
+-- indexed; its root is pruned by the scanner (safety.reserved_export_roots). The app modifies only owned
+-- entries, after identity + full BLAKE3 verification through the open handle; removal = quarantine move.
+CREATE TABLE IF NOT EXISTS managed_archives (
+  id            INTEGER PRIMARY KEY,
+  name          TEXT NOT NULL,
+  root          TEXT NOT NULL UNIQUE,
+  root_identity_json TEXT NOT NULL,             -- [volume, file id] of the root directory
+  organization_json TEXT NOT NULL DEFAULT '{}', -- layout / destination rules (M3 organization model)
+  naming_json   TEXT,                           -- NamingOptions JSON (NULL = original names)
+  scope_json    TEXT NOT NULL DEFAULT '{}',     -- C5 scope object; {} = whole library
+  status        TEXT NOT NULL DEFAULT 'out_of_sync', -- up_to_date|out_of_sync|awaiting_review|processing|conflicts|offline
+  dirty         INTEGER NOT NULL DEFAULT 1,     -- library changed since the last plan
+  adopted_from_export_id INTEGER REFERENCES exports(id),
+  created_at    TEXT NOT NULL,
+  last_sync_at  TEXT,
+  last_verified_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS archive_entries (
+  id            INTEGER PRIMARY KEY,
+  archive_id    INTEGER NOT NULL REFERENCES managed_archives(id) ON DELETE CASCADE,
+  content_id    INTEGER REFERENCES contents(id),
+  file_id       INTEGER REFERENCES files(id),   -- source file the copy came from
+  rel_path      TEXT NOT NULL,                  -- relative to root (quarantined: relative path inside quarantine)
+  rel_key       TEXT NOT NULL,                  -- casefolded rel_path, for case-insensitive uniqueness
+  blake3        TEXT NOT NULL,
+  size          INTEGER NOT NULL,
+  identity_json TEXT,                           -- [volume, file id] when last verified
+  state         TEXT NOT NULL,                  -- active|quarantined|missing|modified|conflict
+  origin        TEXT NOT NULL,                  -- export|adopted|sync
+  export_item_id INTEGER REFERENCES export_items(id),
+  name_digest   TEXT,                           -- naming inputs digest (sticky names)
+  updated_at    TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_archive_entries_active ON archive_entries(archive_id, rel_key) WHERE state <> 'quarantined';
+CREATE INDEX IF NOT EXISTS ix_archive_entries_content ON archive_entries(archive_id, content_id);
+
+CREATE TABLE IF NOT EXISTS archive_untracked (
+  archive_id    INTEGER NOT NULL REFERENCES managed_archives(id) ON DELETE CASCADE,
+  rel_path      TEXT NOT NULL,
+  size          INTEGER,
+  mtime         REAL,
+  blake3        TEXT,
+  matched_content_id INTEGER,
+  status        TEXT NOT NULL DEFAULT 'untracked', -- untracked|claimed|ignored
+  PRIMARY KEY (archive_id, rel_path)
+);
+
+CREATE TABLE IF NOT EXISTS archive_sync_plans (
+  id            INTEGER PRIMARY KEY,
+  archive_id    INTEGER NOT NULL REFERENCES managed_archives(id) ON DELETE CASCADE,
+  job_id        INTEGER REFERENCES jobs(id),
+  state         TEXT NOT NULL,                  -- previewed|running|completed|failed|superseded|interrupted
+  token         TEXT NOT NULL,
+  state_digest  TEXT NOT NULL,
+  summary_json  TEXT NOT NULL DEFAULT '{}',
+  created_at    TEXT NOT NULL,
+  executed_at   TEXT
+);
+
+CREATE TABLE IF NOT EXISTS archive_sync_ops (
+  id            INTEGER PRIMARY KEY,
+  plan_id       INTEGER NOT NULL REFERENCES archive_sync_plans(id) ON DELETE CASCADE,
+  seq           INTEGER NOT NULL,
+  op            TEXT NOT NULL,                  -- copy|move|rename|replace|quarantine|restore|conflict
+  content_id    INTEGER,
+  entry_id      INTEGER REFERENCES archive_entries(id),
+  file_id       INTEGER,
+  from_rel      TEXT,
+  to_rel        TEXT,
+  reason        TEXT NOT NULL,
+  blake3        TEXT,
+  size          INTEGER,
+  selected      INTEGER NOT NULL DEFAULT 1,
+  status        TEXT NOT NULL DEFAULT 'pending', -- pending|done|skipped|failed|postponed|rolled_back
+  error         TEXT,
+  updated_at    TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_archive_sync_ops_plan ON archive_sync_ops(plan_id, op, status);

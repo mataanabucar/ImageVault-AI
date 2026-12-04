@@ -15,9 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 4   # 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
+SCHEMA_VERSION = 5   # 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
                      #    archive verification, category negative prompts, face ignore/scale);
-                     # 4: v0.3.1 (structured category rules, category_evidence, decision_plans)
+                     # 4: v0.3.1 (structured category rules, category_evidence, decision_plans); 5: v0.4.0 managed archives
 _SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 _init_lock = threading.Lock()
 
