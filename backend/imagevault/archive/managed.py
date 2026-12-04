@@ -11,9 +11,11 @@ import json
 import os
 import stat
 from pathlib import Path
+from uuid import uuid4
 
 from ..db.database import transaction, utcnow
 from ..export.paths import check_alias_overlap, validate_root
+from .. import safety
 from ..safety import SafetyError, directory_identity, is_reparse, is_within, norm
 from .. import organization as org
 
@@ -59,6 +61,17 @@ def validate_archive_root(conn, root, settings, *, ignore_id: int | None = None)
         raise SafetyError(f"Archive folder is a link or is not a directory: {canonical}")
     if canonical == Path(canonical.anchor):
         raise SafetyError("A drive root cannot be a managed archive")
+    # Explicit boundary re-check (validate_root covers these too): no overlap in either direction with any
+    # source of this library, the app storage, or any library's managed archive.
+    for row in conn.execute("SELECT path FROM sources"):
+        for source in {row[0], os.path.realpath(row[0])}:
+            if is_within(canonical, source) or is_within(source, canonical):
+                raise SafetyError(f"Archive folder overlaps source {source}")
+    data_dir = Path(settings.data_dir)
+    for app_root in {str(data_dir), os.path.realpath(data_dir)}:
+        if is_within(canonical, app_root) or is_within(app_root, canonical):
+            raise SafetyError(f"Archive folder overlaps application storage {app_root}")
+    safety.refuse_managed_archive_overlap(canonical, conn, settings.data_dir, allow_root=None)
     others = []
     for row in conn.execute("SELECT id,root FROM managed_archives"):
         if row["id"] == ignore_id:
@@ -94,29 +107,54 @@ def _scope_json(scope) -> str:
 
 
 # ----------------------------------------------------------------------------- registry
-def create_archive(conn, settings, *, name: str, root, organization=None, naming=None, scope=None,
-                   adopted_from_export_id: int | None = None, identity: list[int] | None = None) -> int:
+def prepare_options(*, name: str, organization=None, naming=None, scope=None) -> tuple[str, dict, str | None, str]:
+    """Validate the non-filesystem registration options (raises ArchiveError)."""
     name = (name or "").strip()
     if not name or len(name) > 200:
         raise ArchiveError("Archive name must be 1-200 characters")
     try:
-        layout = org.check(organization)
-        naming_json = _naming_json(naming)
-        scope_json = _scope_json(scope)
+        return name, org.check(organization), _naming_json(naming), _scope_json(scope)
     except ValueError as exc:
         raise ArchiveError(str(exc)) from exc
+
+
+def insert_archive(conn, settings, *, name: str, root, layout: dict, naming_json, scope_json,
+                   adopted_from_export_id: int | None = None, identity: list[int] | None = None) -> int:
+    """Validate the root and INSERT the registry row. The caller MUST hold ``safety.boundary_lock`` and an
+    open ``transaction(conn)`` so the boundary check and the registration are one atomic step (a source or
+    another archive registered concurrently cannot slip in between)."""
     canonical, current = validate_archive_root(conn, root, settings)
     if identity is not None and list(identity) != current:
         raise SafetyError("Archive folder identity changed since the adoption scan")
-    with transaction(conn):
-        if conn.execute("SELECT 1 FROM managed_archives WHERE root=? COLLATE NOCASE", (str(canonical),)).fetchone():
-            raise ArchiveConflict("This folder is already a managed archive")
-        return conn.execute("""
-            INSERT INTO managed_archives(name,root,root_identity_json,organization_json,naming_json,scope_json,
-                                         status,dirty,adopted_from_export_id,created_at)
-            VALUES (?,?,?,?,?,?,'out_of_sync',1,?,?)
-        """, (name, str(canonical), json.dumps(current), json.dumps(layout, sort_keys=True), naming_json,
-              scope_json, adopted_from_export_id, utcnow())).lastrowid
+    if conn.execute("SELECT 1 FROM managed_archives WHERE root=? COLLATE NOCASE", (str(canonical),)).fetchone():
+        raise ArchiveConflict("This folder is already a managed archive")
+    return conn.execute("""
+        INSERT INTO managed_archives(name,root,uuid,root_identity_json,organization_json,naming_json,scope_json,
+                                     status,dirty,adopted_from_export_id,created_at)
+        VALUES (?,?,?,?,?,?,?,'out_of_sync',1,?,?)
+    """, (name, str(canonical), str(uuid4()), json.dumps(current), json.dumps(layout, sort_keys=True), naming_json,
+          scope_json, adopted_from_export_id, utcnow())).lastrowid
+
+
+def create_archive(conn, settings, *, name: str, root, organization=None, naming=None, scope=None,
+                   adopted_from_export_id: int | None = None, identity: list[int] | None = None) -> int:
+    name, layout, naming_json, scope_json = prepare_options(name=name, organization=organization, naming=naming,
+                                                            scope=scope)
+    with safety.boundary_lock, transaction(conn):     # serialized with source registration (B6)
+        return insert_archive(conn, settings, name=name, root=root, layout=layout, naming_json=naming_json,
+                              scope_json=scope_json, adopted_from_export_id=adopted_from_export_id,
+                              identity=identity)
+
+
+def ensure_uuids(conn) -> int:
+    """Backfill the immutable registration uuid of archives registered before it existed."""
+    rows = conn.execute("SELECT id FROM managed_archives WHERE uuid IS NULL OR uuid=''").fetchall()
+    if rows:
+        with transaction(conn):
+            for row in rows:
+                conn.execute("UPDATE managed_archives SET uuid=? WHERE id=? AND (uuid IS NULL OR uuid='')",
+                             (str(uuid4()), row[0]))
+    return len(rows)
 
 
 def get_archive(conn, archive_id: int):
@@ -166,7 +204,77 @@ def unregister(conn, archive_id: int) -> None:
         conn.execute("DELETE FROM archive_sync_plans WHERE archive_id=?", (archive_id,))
         conn.execute("DELETE FROM archive_untracked WHERE archive_id=?", (archive_id,))
         conn.execute("DELETE FROM archive_entries WHERE archive_id=?", (archive_id,))
+        conn.execute("DELETE FROM settings WHERE key=?", (_recovery_key(archive_id),))
         conn.execute("DELETE FROM managed_archives WHERE id=?", (archive_id,))
+
+
+# ----------------------------------------------------------------------------- recovery (S1)
+def _recovery_key(archive_id: int) -> str:
+    return f"archive_recovery_unresolved:{int(archive_id)}"
+
+
+def unresolved_recovery(conn, archive_id: int) -> int:
+    """Journal intents that the last recovery could not reconcile (0 = clean)."""
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (_recovery_key(archive_id),)).fetchone()
+    try:
+        return int(json.loads(row[0])) if row else 0
+    except (TypeError, ValueError):
+        return 1
+
+
+def _record_unresolved(conn, archive_id: int, count: int) -> None:
+    with transaction(conn):
+        if count:
+            conn.execute("INSERT OR REPLACE INTO settings(key,value_json) VALUES (?,?)",
+                         (_recovery_key(archive_id), json.dumps(int(count))))
+            conn.execute("UPDATE managed_archives SET status='conflicts' WHERE id=? AND status<>'offline'",
+                         (archive_id,))
+        else:
+            conn.execute("DELETE FROM settings WHERE key=?", (_recovery_key(archive_id),))
+
+
+def recover_archive(conn, archive_id: int, settings) -> dict:
+    """Run the executor's journal recovery for one archive (``archive.sync.recover``) and record how many
+    intents stay unresolved. Never raises for an offline archive (recovery reports it)."""
+    try:
+        from . import sync
+    except ImportError:                                   # pragma: no cover - partial build
+        return {"archive_id": archive_id, "unresolved": 0, "skipped": "sync engine unavailable"}
+    report = dict(sync.recover(conn, archive_id, settings) or {})
+    unresolved = report.get("unresolved")
+    if unresolved is None:                                # older executor: uncertain steps are unresolved
+        unresolved = len(report.get("uncertain") or [])
+    report["unresolved"] = int(unresolved)
+    if not report.get("offline"):
+        _record_unresolved(conn, archive_id, report["unresolved"])
+    return report
+
+
+def require_recovered(conn, archive_id: int, settings) -> dict:
+    """Recovery before planning / verifying: refuse (ArchiveConflict -> 409) while intents are unresolved."""
+    report = recover_archive(conn, archive_id, settings)
+    if report["unresolved"]:
+        raise ArchiveConflict(
+            f"{report['unresolved']} interrupted archive change(s) could not be reconciled with the files on "
+            "disk. Nothing was planned; review the archive's conflicts (the journal keeps every detail) before "
+            "planning again.")
+    return report
+
+
+def recover_all(conn, settings) -> list[dict]:
+    """Startup hook (wired by the app lifespan): backfill uuids, then recover every registered archive.
+    Errors are reported per archive and never raised."""
+    try:
+        ensure_uuids(conn)
+    except Exception:                                     # a busy database must not block startup
+        pass
+    reports = []
+    for (archive_id,) in conn.execute("SELECT id FROM managed_archives ORDER BY id").fetchall():
+        try:
+            reports.append(recover_archive(conn, archive_id, settings))
+        except Exception as exc:                          # noqa: BLE001 - reported, startup continues
+            reports.append({"archive_id": archive_id, "error": str(exc), "unresolved": None})
+    return reports
 
 
 # ----------------------------------------------------------------------------- state
@@ -261,9 +369,9 @@ def evaluate(conn, archive, *, write: bool = True) -> dict:
     c = counts(conn, archive["id"])
     if not online:
         status = "offline"
-    elif active_job(conn, archive["id"]) or (plan is not None and plan["state"] == "running"):
+    elif active_job(conn, archive["id"]) or (plan is not None and plan["state"] in ("queued", "running")):
         status = "processing"
-    elif c["conflicts"]:
+    elif c["conflicts"] or unresolved_recovery(conn, archive["id"]):
         status = "conflicts"
     elif plan is None or dirty or plan["state"] in ("failed", "interrupted"):
         status = "out_of_sync"

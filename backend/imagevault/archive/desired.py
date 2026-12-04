@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path, PurePosixPath
 from typing import Iterator, NamedTuple
 
@@ -28,6 +29,72 @@ from .managed import rel_key
 
 _CHUNK = 500
 QUARANTINE_DIR = org.QUARANTINE_DIR
+MAX_PATH = 259                     # longest full path the executor may create (Windows MAX_PATH - 1)
+QUARANTINE_TAG_MAX = 20            # "<plan id>" / "<plan id>-undo" quarantine sub-folder
+STAGE_NAME_LEN = len(org.STAGE_PREFIX) + 32
+_SUFFIX_RESERVE = 10               # collision suffix room ("-9999" / "-<hash8>")
+KEPT = "kept:"                     # name_digest prefix: the name was kept (sticky), not computed from the digest
+
+
+def rel_budget(root) -> int:
+    """Longest root-relative path whose full path, quarantine path
+    (``<root>/.imagevault-quarantine/<tag>/<rel>``) and staging name all fit MAX_PATH."""
+    base = len(str(root).rstrip("\\/")) + 1
+    return MAX_PATH - base - (len(QUARANTINE_DIR) + 1 + QUARANTINE_TAG_MAX + 1)
+
+
+def path_problem(root, rel: str) -> str | None:
+    """Why ``rel`` must not become an archive target (None = fine): reserved/invalid names or a full,
+    quarantine or staging path longer than MAX_PATH."""
+    parts = PurePosixPath(rel.replace("\\", "/")).parts
+    if not parts:
+        return "empty target path"
+    for part in parts:
+        reason = org.reserved_component(part)
+        if reason:
+            return reason
+    if len("/".join(parts)) > rel_budget(root):
+        return f"path too long for Windows (its quarantine path would exceed {MAX_PATH} characters)"
+    parent = "/".join(parts[:-1])
+    if len(str(root).rstrip("\\/")) + 1 + (len(parent) + 1 if parent else 0) + STAGE_NAME_LEN > MAX_PATH:
+        return f"folder too deep for Windows (staging path would exceed {MAX_PATH} characters)"
+    return None
+
+
+def fit_name(root, folder: str, name: str) -> str:
+    """Deterministically shorten ``name`` (stem + ``~`` + 8-char hash + suffix) so the target, its collision
+    variants and its quarantine path fit MAX_PATH. Returns ``name`` unchanged when it already fits or when
+    the folder alone is too deep (``path_problem`` then makes it a conflict)."""
+    budget = rel_budget(root) - _SUFFIX_RESERVE
+    used = len(folder) + 1 if folder else 0
+    if used + len(name) <= budget:
+        return name
+    path = PurePosixPath(name)
+    suffix = path.suffix if len(path.suffix) <= 16 else ""
+    stem = name[:-len(suffix)] if suffix else name
+    tag = "~" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:8]
+    keep = budget - used - len(suffix) - len(tag)
+    if keep < 1:
+        return name
+    short = stem[:keep].rstrip(" .") + tag + suffix
+    return org.safe_component(short)
+
+
+def _name_matches(current: str, computed: str, separator: str) -> bool:
+    """``current`` is ``computed`` itself or one of its deterministic variants (collision number / hash
+    suffix): the name was produced from the computed name."""
+    a, b = current.casefold(), computed.casefold()
+    if a == b:
+        return True
+    stem, suffix = PurePosixPath(b).stem, PurePosixPath(b).suffix
+    if suffix and not a.endswith(suffix):
+        return False
+    middle = a[:len(a) - len(suffix)] if suffix else a
+    if not middle.startswith(stem):
+        return False
+    rest = middle[len(stem):]
+    sep = re.escape(separator.casefold())
+    return re.fullmatch(rf"(?:(?:-|{sep})[0-9a-f]{{8}})?(?:-\d+)?", rest) is not None
 
 
 class DesiredItem(NamedTuple):
@@ -139,7 +206,7 @@ class _Namer:
                     "dest_path": str(Path(self.root, *PurePosixPath(dest.dir).parts, dest.base_name))}
             # {sequence} is the content id: stable across plans, so adding images never renames others.
             name, _source = _name_for(fake, template, options, main, fast, cats, people, str(key).zfill(6))
-            name = _component(name)
+            name = org.safe_component(_component(name))
             out[key] = (name, _digest(self.options_key, name))
         return out
 
@@ -156,7 +223,7 @@ def build_desired(conn, archive, *, check_disk: bool = True, verified: bool = Fa
     conn.execute("""CREATE TEMP TABLE arc_desired(content_id INTEGER PRIMARY KEY, file_id INTEGER, blake3 TEXT,
                     size INTEGER, rel_path TEXT, rel_key TEXT, name_digest TEXT, computed_name TEXT,
                     entry_id INTEGER, entry_rel TEXT, entry_digest TEXT, q_entry_id INTEGER, q_entry_rel TEXT,
-                    replaces_entry_id INTEGER, blocked TEXT, reason TEXT)""")
+                    replaces_entry_id INTEGER, blocked TEXT, reason TEXT, target_digest TEXT)""")
     conn.execute("DROP TABLE IF EXISTS temp.arc_names")
     conn.execute("CREATE TEMP TABLE arc_names(key TEXT PRIMARY KEY, kind TEXT, owner INTEGER) WITHOUT ROWID")
     # Primary (lowest id) non-quarantined entry per content; extras are duplicates the planner quarantines.
@@ -205,21 +272,30 @@ def build_desired(conn, archive, *, check_disk: bool = True, verified: bool = Fa
                                  (row["q_entry_id"],)).fetchone()
                 q_rel, q_digest = q["rel_path"], q["name_digest"]
             sticky_rel, sticky_digest = (row["entry_rel"], row["entry_digest"]) if row["entry_id"] else (q_rel, q_digest)
-            name = computed
-            if sticky_rel is not None and (sticky_digest is None or sticky_digest == digest):
-                name = PurePosixPath(sticky_rel.replace("\\", "/")).name   # sticky: unchanged inputs keep the name
             folder = dirs[key].dir
+            name, target_digest = fit_name(root, folder, computed), digest
+            if sticky_rel is not None and sticky_digest in (None, digest, KEPT + digest):
+                # Sticky: unchanged naming inputs keep the existing name. Its digest is recorded only when the
+                # name really was produced from these inputs; otherwise it is marked as merely kept (S5).
+                name = PurePosixPath(sticky_rel.replace("\\", "/")).name
+                if sticky_digest is not None:
+                    target_digest = sticky_digest
+                elif not _name_matches(name, computed, separator):
+                    target_digest = KEPT + digest
             wanted = f"{folder}/{name}" if folder else name
             owner_ok = {row["entry_id"], replaced.get(key)} - {None}
             final, blocked, renumbered = _assign(conn, root, wanted, owner_ok, check_disk=check_disk,
                                                  hash_suffix=(row["blake3"] or "")[:8] if collision_hash else None,
                                                  separator=separator)
+            current = row["entry_rel"] if row["entry_id"] else None
+            if not blocked and (current is None or rel_key(final) != rel_key(current)):
+                blocked = path_problem(root, final)       # a new target must be a valid, short enough path
             stats["blocked"] += bool(blocked)
             stats["renumbered"] += renumbered
             out.append((key, row["file_id"], row["blake3"], row["size"], final, rel_key(final), digest, computed,
                         row["entry_id"], row["entry_rel"], row["entry_digest"], row["q_entry_id"], q_rel,
-                        replaced.get(key), blocked, "eligible"))
-        conn.executemany("INSERT INTO arc_desired VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", out)
+                        replaced.get(key), blocked, "eligible", target_digest))
+        conn.executemany("INSERT INTO arc_desired VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", out)
     return stats
 
 

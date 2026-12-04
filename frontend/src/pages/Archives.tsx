@@ -49,7 +49,10 @@ function Card({ a, onPlan, onHistory }: { a: ManagedArchive; onPlan: (planId: nu
   const start = useMutation({
     mutationFn: (k: "plan" | "verify") => (k === "plan" ? api.archivePlan(a.id) : api.archiveVerifyEntries(a.id)),
     onSuccess: (jb, k) => { setKind(k); setJobId(jb.id); },
-    onError: (e) => toast("err", e instanceof ApiError && e.missing ? "Not available yet on this backend." : errMsg(e)),
+    onError: (e) => {
+      if (e instanceof ApiError && e.status === 409) toast("err", `${errMsg(e)} An interrupted operation needs attention before planning. Nothing was changed.`);
+      else toast("err", e instanceof ApiError && e.missing ? "Not available yet on this backend." : errMsg(e));
+    },
   });
   const unregister = useMutation({
     mutationFn: () => api.deleteArchive(a.id),

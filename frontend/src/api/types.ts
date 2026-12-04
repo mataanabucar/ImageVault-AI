@@ -321,7 +321,7 @@ export interface AdoptResult {
   verified?: AdoptEntry[]; missing?: AdoptEntry[]; changed?: AdoptEntry[]; untracked?: AdoptEntry[];
   matched_untracked?: AdoptEntry[]; conflicts?: AdoptEntry[]; totals: Record<string, number>;
 }
-export interface AdoptApplyReport { entries: number; missing: number; untracked: number; claimed: number; skipped_claims: number }
+export interface AdoptApplyReport { entries: number; missing: number; untracked: number; claimed: number; unclaimed_verified?: number; claim_all_verified?: boolean; skipped_claims: { rel_path: string; reason: string }[] }
 export type ArchiveOpKind = "copy" | "move" | "rename" | "replace" | "quarantine" | "restore" | "conflict";
 export interface ArchivePlanSummary {
   copy?: number; move?: number; rename?: number; replace?: number; quarantine?: number; restore?: number; conflict?: number;

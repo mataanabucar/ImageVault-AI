@@ -4,14 +4,18 @@
 skipping ``.imagevault-quarantine`` and export staging files), hashes every file (BLAKE3, streamed) and
 classifies it against export records / JSONL export journals:
 
-  verified           recorded + hash matches + content known in the library   -> entry (origin 'export')
-  missing            recorded, file absent                                    -> entry state 'missing'
+  verified           recorded + hash matches + content known in the library (+ file identity equals the
+                     export journal's identity when the journal recorded one)  -> claimable
+  missing            recorded, file absent                                    -> claimable ('missing' entry)
   changed            recorded, hash differs                                   -> untracked (never owned)
   untracked          no record (or recorded content unknown to the library)   -> untracked
-  matched_untracked  no record but the bytes equal a library content          -> untracked unless claimed
+  matched_untracked  bytes equal a library content but no record, or the recorded identity differs
+                                                                              -> claimable
   conflicts          several records disagree for one path, or unreadable     -> untracked
 
-Results go to ``<library>/archives/adopt/<job>.jsonl``. Applying is DB only (no file changes).
+Results go to ``<library>/archives/adopt/<job>.jsonl``. Applying is DB only (no file changes) and claims
+NOTHING implicitly (B3): only rows named in ``claim_rel_paths`` or, with ``claim_all_verified``, the verified
+and missing rows. Every claimed file is re-verified at apply time through a handle inside a pinned tree.
 """
 from __future__ import annotations
 
@@ -27,10 +31,12 @@ from ..config import get_settings
 from ..db.database import connect, transaction, utcnow
 from ..export.paths import guarded_directory
 from ..jobs.registry import register
-from ..safety import (SafetyError, file_final_path, file_identity, is_reparse, is_within, norm,
-                      open_manifest_file, open_source_readonly)
+from .. import safety
+from ..safety import (SafetyError, check_managed_file, file_final_path, file_identity, is_reparse, is_within, norm,
+                      open_managed_file, open_manifest_file, open_source_readonly, pinned_tree)
 from .jobs import _manifest_records, absolute_path
-from .managed import ArchiveConflict, ArchiveError, create_archive, rel_key, to_rel, validate_archive_root
+from .managed import (ArchiveConflict, ArchiveError, insert_archive, prepare_options, rel_key, to_rel,
+                      validate_archive_root)
 from ..organization import QUARANTINE_DIR
 
 CLASSES = ("verified", "missing", "changed", "untracked", "matched_untracked", "conflicts")
@@ -55,7 +61,23 @@ def _load_records(conn, ctx, root: Path, export_ids, manifest_paths) -> dict:
     conn.execute("""CREATE TEMP TABLE arc_rec(rel_key TEXT, rel_path TEXT, blake3 TEXT, size INTEGER,
                     file_id INTEGER, export_item_id INTEGER, export_id INTEGER, origin TEXT,
                     PRIMARY KEY(rel_key, blake3)) WITHOUT ROWID""")
-    stats = {"export_records": 0, "manifest_records": 0, "outside_root": 0, "exports": []}
+    conn.execute("DROP TABLE IF EXISTS temp.arc_rec_ids")
+    conn.execute("""CREATE TEMP TABLE arc_rec_ids(rel_key TEXT, identity_json TEXT,
+                    PRIMARY KEY(rel_key, identity_json)) WITHOUT ROWID""")
+    stats = {"export_records": 0, "manifest_records": 0, "outside_root": 0, "exports": [], "identities": 0}
+
+    def identity_of(record):
+        ident = record.get("identity")
+        if (isinstance(ident, list) and len(ident) == 2 and all(isinstance(v, int) for v in ident)):
+            return json.dumps(ident)
+        return None
+
+    def remember_identity(path, record):
+        ident = identity_of(record)
+        if ident is None or not is_within(path, root) or norm(path) == norm(root):
+            return
+        conn.execute("INSERT OR IGNORE INTO arc_rec_ids VALUES (?,?)", (rel_key(to_rel(root, path)), ident))
+        stats["identities"] += 1
     if export_ids is None and not manifest_paths:
         export_ids = [row[0] for row in conn.execute("SELECT id,dest_root FROM exports WHERE dry_run=0 ORDER BY id")
                       if norm(row[1]) == norm(root)]
@@ -64,6 +86,15 @@ def _load_records(conn, ctx, root: Path, export_ids, manifest_paths) -> dict:
         if export is None:
             raise ArchiveError(f"Export #{export_id} not found")
         stats["exports"].append(export_id)
+        # Historical identities from the export's own journal (best effort: a lost journal = unknown).
+        if export["manifest_path"]:
+            try:
+                with closing(_manifest_records(absolute_path(export["manifest_path"]), ctx)) as records:
+                    for record in records:
+                        if record.get("event") == "verified" and isinstance(record.get("dest_path"), str):
+                            remember_identity(record["dest_path"], record)
+            except (OSError, ValueError, SafetyError):
+                pass
         for item in conn.execute("""SELECT id,file_id,dest_path,blake3,size FROM export_items WHERE export_id=?
                                     AND status IN ('verified','skipped_exists','copied') ORDER BY id""",
                                  (export_id,)).fetchall():
@@ -90,6 +121,7 @@ def _load_records(conn, ctx, root: Path, export_ids, manifest_paths) -> dict:
                     stats["outside_root"] += 1
                     continue
                 rel = to_rel(root, path)
+                remember_identity(path, record)
                 item_id = record.get("item_id")
                 if isinstance(item_id, int):
                     row = conn.execute("SELECT id,file_id,dest_path FROM export_items WHERE id=?", (item_id,)).fetchone()
@@ -234,16 +266,22 @@ def _classify(conn, ctx, out) -> dict:
                 rec = recs[0]
                 record = {"expected_blake3": rec["blake3"], "export_id": rec["export_id"],
                           "export_item_id": rec["export_item_id"], "file_id": rec["file_id"], "record": rec["origin"]}
+                known = [json.loads(r[0]) for r in conn.execute(
+                    "SELECT identity_json FROM arc_rec_ids WHERE rel_key=?", (f["rel_key"],))]
                 if f["blake3"] != rec["blake3"]:
                     emit("changed", base | record | {"content_id": content})
                 elif content is None:
                     emit("untracked", base | record | {"reason": "recorded content is not in this library"})
+                elif known and base["identity"] not in known:
+                    emit("matched_untracked", base | record | {
+                        "content_id": content, "reason": "bytes match the export record but it is a different "
+                                                         "file than the one exported (replaced or copied back)"})
                 elif content in claimed_content:
                     emit("matched_untracked", base | record | {"content_id": content,
                                                                 "reason": "another copy of this content is adopted"})
                 else:
                     claimed_content.add(content)
-                    emit("verified", base | record | {"content_id": content})
+                    emit("verified", base | record | {"content_id": content, "identity_verified": bool(known)})
                 continue
             if content is not None:
                 emit("matched_untracked", base | {"content_id": content,
@@ -299,7 +337,7 @@ def scan(conn, ctx, settings, params) -> Path:
         _journal(out, {"kind": "totals", "totals": totals})
         out.flush()
         os.fsync(out.fileno())
-    for table in ("arc_rec", "arc_files"):
+    for table in ("arc_rec", "arc_rec_ids", "arc_files"):
         conn.execute(f"DROP TABLE IF EXISTS temp.{table}")
     ctx.checkpoint({"result_path": str(path), "root": str(root)})
     ctx.progress(stage="done", message=f"{totals['verified']} verified, {totals['untracked'] + totals['matched_untracked']} untracked")
@@ -366,13 +404,50 @@ def apply(conn, job_id: int, settings, **options) -> tuple[int, dict]:
     return apply_results(conn, result_path(conn, job_id, settings), settings, **options)
 
 
-def apply_results(conn, path: Path, settings, *, name: str | None = None, claim_rel_paths=(), organization=None,
-                  naming=None, scope=None) -> tuple[int, dict]:
-    """Register a scanned folder as an archive (DB only). Returns (archive_id, adoption report)."""
+def _recheck(root: Path, root_identity, item) -> tuple[list[int], int]:
+    """Re-verify one claimed file against the scan, through a handle inside the pinned archive tree: same
+    identity as scanned, plain single-link file at the same final path, full BLAKE3 equal to the scan.
+    Returns (identity, mtime_ns); raises SafetyError / OSError when anything changed."""
+    rel = str(item.get("rel_path") or "")
+    if not rel or "\x00" in rel:
+        raise SafetyError("invalid path")
+    if any(org_reason(part) for part in PurePosixPath(rel).parts):
+        raise SafetyError("reserved or invalid name")
+    identity = item.get("identity")
+    if not isinstance(identity, list) or not item.get("blake3"):
+        raise SafetyError("the scan has no identity for this file")
+    path = root.joinpath(*PurePosixPath(rel).parts)
+    with pinned_tree(root, path, root_identity=root_identity):
+        info = path.lstat()
+        if is_reparse(info) or not stat.S_ISREG(info.st_mode):
+            raise SafetyError("now a link or not a regular file")
+        with open_managed_file(path) as handle:
+            current = check_managed_file(handle, path, identity=identity, blake3_hex=item["blake3"])
+            return list(current), os.fstat(handle.fileno()).st_mtime_ns
+
+
+def org_reason(part):
+    from ..organization import reserved_component
+    return reserved_component(part)
+
+
+def apply_results(conn, path: Path, settings, *, name: str | None = None, claim_rel_paths=(),
+                  claim_all_verified: bool = False, organization=None, naming=None,
+                  scope=None) -> tuple[int, dict]:
+    """Register a scanned folder as an archive (DB only). Returns (archive_id, adoption report).
+
+    Nothing is owned implicitly: a verified / matched-untracked / missing row becomes an entry only when its
+    path is in ``claim_rel_paths``, or (verified and missing rows only) when ``claim_all_verified`` is set.
+    Each claimed file is re-verified first (``_recheck``); anything that changed since the scan is skipped
+    and reported. Boundary validation + registration + entries are one transaction under
+    ``safety.boundary_lock``."""
     header = next((r for r in read_results(path) if r.get("kind") == "header"), None)
     if header is None:
         raise ArchiveConflict("The adoption scan results are incomplete")
-    claims = {rel_key(p): p for p in claim_rel_paths or ()}
+    if not any(r.get("kind") == "totals" for r in read_results(path)):
+        raise ArchiveConflict("The adoption scan results are incomplete")
+    claims = {rel_key(p): p for p in claim_rel_paths or () if isinstance(p, str) and p}
+    claim_all_verified = bool(claim_all_verified)
     export_ids = header.get("export_ids") or []
     export = None
     if export_ids:
@@ -382,84 +457,142 @@ def apply_results(conn, path: Path, settings, *, name: str | None = None, claim_
                         else {"layout": "original"})
     if naming is None and export is not None and export["naming_json"]:
         naming = json.loads(export["naming_json"])
-    archive_id = create_archive(conn, settings, name=name or header.get("name") or Path(header["root"]).name,
-                                root=header["root"], organization=organization, naming=naming, scope=scope,
-                                adopted_from_export_id=export["id"] if export is not None else None,
-                                identity=header.get("root_identity"))
-    report = {"entries": 0, "missing": 0, "untracked": 0, "claimed": 0, "skipped_claims": []}
+    archive_name, layout, naming_json, scope_json = prepare_options(
+        name=name or header.get("name") or Path(header["root"]).name, organization=organization, naming=naming,
+        scope=scope)
+    root = Path(header["root"])
+    root_identity = header.get("root_identity")
+    # Pre-flight (outside the DB transaction: hashing may take long): the folder must still be the scanned one.
+    validate_archive_root(conn, root, settings)
+
+    def selected(record) -> bool:
+        cls, key = record.get("class"), rel_key(record.get("rel_path") or "")
+        if cls == "verified":
+            return claim_all_verified or key in claims
+        if cls == "matched_untracked":
+            return key in claims
+        if cls == "missing":
+            return bool(record.get("adoptable")) and (claim_all_verified or key in claims)
+        return False
+
+    # Pass 1: re-verify every claimed file (bounded memory: results in a TEMP table).
+    conn.execute("DROP TABLE IF EXISTS temp.arc_claimcheck")
+    conn.execute("""CREATE TEMP TABLE arc_claimcheck(rel_key TEXT PRIMARY KEY, identity_json TEXT, mtime_ns INTEGER,
+                    error TEXT) WITHOUT ROWID""")
+    batch = []
+    for record in read_results(path):
+        if record.get("kind") != "item" or record.get("class") not in ("verified", "matched_untracked"):
+            continue
+        if not selected(record):
+            continue
+        try:
+            identity, mtime_ns = _recheck(root, root_identity, record)
+            batch.append((rel_key(record["rel_path"]), json.dumps(identity), mtime_ns, None))
+        except (OSError, SafetyError, ValueError) as exc:
+            batch.append((rel_key(record["rel_path"]), None, None, str(exc) or type(exc).__name__))
+        if len(batch) >= _CHUNK:
+            conn.executemany("INSERT OR REPLACE INTO arc_claimcheck VALUES (?,?,?,?)", batch)
+            batch = []
+    if batch:
+        conn.executemany("INSERT OR REPLACE INTO arc_claimcheck VALUES (?,?,?,?)", batch)
+
+    report = {"entries": 0, "missing": 0, "untracked": 0, "claimed": 0, "unclaimed_verified": 0,
+              "skipped_claims": [], "claim_all_verified": claim_all_verified}
     used_content: set[int] = set()
     used_keys: set[str] = set()
     now = utcnow()
-    try:
-        with transaction(conn):
-            def file_for(content_id, file_id):
-                if file_id and conn.execute("SELECT 1 FROM files WHERE id=? AND content_id=?",
-                                            (file_id, content_id)).fetchone():
-                    return file_id
-                row = conn.execute("""SELECT id FROM files WHERE content_id=? AND status NOT IN ('missing','error')
-                                      ORDER BY id LIMIT 1""", (content_id,)).fetchone()
-                return row[0] if row else None
+    with safety.boundary_lock, transaction(conn):     # B6: boundary check + registration are one step
+        archive_id = insert_archive(conn, settings, name=archive_name, root=root, layout=layout,
+                                    naming_json=naming_json, scope_json=scope_json,
+                                    adopted_from_export_id=export["id"] if export is not None else None,
+                                    identity=root_identity)
 
-            def entry(item, state, origin):
-                conn.execute("""
-                    INSERT INTO archive_entries(archive_id,content_id,file_id,rel_path,rel_key,blake3,size,identity_json,
-                                                state,origin,export_item_id,name_digest,updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?)
-                """, (archive_id, item["content_id"], file_for(item["content_id"], item.get("file_id")),
-                      item["rel_path"], rel_key(item["rel_path"]), item.get("blake3") or item.get("expected_blake3"),
-                      item.get("size") or 0, json.dumps(item["identity"]) if item.get("identity") else None,
-                      state, origin, item.get("export_item_id"), now))
-                used_content.add(item["content_id"])
-                used_keys.add(rel_key(item["rel_path"]))
+        def file_for(content_id, file_id):
+            if file_id and conn.execute("SELECT 1 FROM files WHERE id=? AND content_id=?",
+                                        (file_id, content_id)).fetchone():
+                return file_id
+            row = conn.execute("""SELECT id FROM files WHERE content_id=? AND status NOT IN ('missing','error')
+                                  ORDER BY id LIMIT 1""", (content_id,)).fetchone()
+            return row[0] if row else None
 
-            def untracked(item, matched=None):
-                conn.execute("""INSERT OR IGNORE INTO archive_untracked(archive_id,rel_path,size,mtime,blake3,
-                                matched_content_id,status) VALUES (?,?,?,?,?,?,'untracked')""",
-                             (archive_id, item["rel_path"], item.get("size"), item.get("mtime"), item.get("blake3"),
-                              matched))
-                report["untracked"] += 1
+        def entry(item, state, origin, identity_json=None, mtime_ns=None):
+            conn.execute("""
+                INSERT INTO archive_entries(archive_id,content_id,file_id,rel_path,rel_key,blake3,size,identity_json,
+                                            mtime_ns,state,origin,export_item_id,name_digest,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NULL,?)
+            """, (archive_id, item["content_id"], file_for(item["content_id"], item.get("file_id")),
+                  item["rel_path"], rel_key(item["rel_path"]), item.get("blake3") or item.get("expected_blake3"),
+                  item.get("size") or 0, identity_json, mtime_ns, state, origin, item.get("export_item_id"), now))
+            used_content.add(item["content_id"])
+            used_keys.add(rel_key(item["rel_path"]))
 
-            deferred = []
-            for record in read_results(path):
-                if record.get("kind") != "item":
+        def untracked(item, matched=None):
+            conn.execute("""INSERT OR IGNORE INTO archive_untracked(archive_id,rel_path,size,mtime,blake3,
+                            matched_content_id,status) VALUES (?,?,?,?,?,?,'untracked')""",
+                         (archive_id, item["rel_path"], item.get("size"), item.get("mtime"), item.get("blake3"),
+                          matched))
+            report["untracked"] += 1
+
+        def checked(item):
+            """(identity_json, mtime_ns) when the apply-time re-check passed, else None (reported)."""
+            row = conn.execute("SELECT * FROM arc_claimcheck WHERE rel_key=?", (rel_key(item["rel_path"]),)).fetchone()
+            if row is None or row["error"]:
+                report["skipped_claims"].append({
+                    "rel_path": item["rel_path"],
+                    "reason": f"changed since the scan: {row['error'] if row else 'not re-verified'}"})
+                return None
+            return row["identity_json"], row["mtime_ns"]
+
+        deferred = []
+        for record in read_results(path):
+            if record.get("kind") != "item":
+                continue
+            cls = record["class"]
+            key = rel_key(record.get("rel_path") or "")
+            if cls == "verified":
+                if not selected(record):
+                    report["unclaimed_verified"] += 1
+                    untracked(record, record.get("content_id"))
                     continue
-                cls = record["class"]
-                if cls == "verified":
-                    entry(record, "active", "export")
-                    report["entries"] += 1
-                elif cls == "matched_untracked":
-                    deferred.append(record)          # claims are decided after every verified entry exists
-                elif cls == "missing":
-                    if record.get("adoptable") and record.get("content_id") is not None:
-                        missing_entries = record | {"blake3": record.get("expected_blake3")}
-                        deferred.append(missing_entries | {"class": "missing"})
-                elif cls in ("changed", "untracked", "conflicts"):
-                    untracked(record, record.get("content_id") if cls != "untracked" else None)
-            for record in deferred:
-                if record["class"] == "missing":
-                    if record["content_id"] not in used_content and rel_key(record["rel_path"]) not in used_keys:
-                        entry(record, "missing", "export")
-                        report["missing"] += 1
+                claims.pop(key, None)
+                result = checked(record)
+                if result is None:
+                    untracked(record, record.get("content_id"))
                     continue
-                key = rel_key(record["rel_path"])
-                if key in claims:
-                    claims.pop(key)
-                    if record["content_id"] in used_content:
-                        report["skipped_claims"].append({"rel_path": record["rel_path"],
-                                                         "reason": "another copy of this content is already adopted"})
-                        untracked(record, record["content_id"])
-                    else:
-                        entry(record, "active", "adopted")
-                        report["claimed"] += 1
-                else:
+                entry(record, "active", "export", *result)
+                report["entries"] += 1
+            elif cls == "matched_untracked":
+                deferred.append(record)          # claims are decided after every verified entry exists
+            elif cls == "missing":
+                if selected(record) and record.get("content_id") is not None:
+                    claims.pop(key, None)
+                    deferred.append(record | {"blake3": record.get("expected_blake3")})
+            elif cls in ("changed", "untracked", "conflicts"):
+                untracked(record, record.get("content_id") if cls != "untracked" else None)
+        for record in deferred:
+            key = rel_key(record["rel_path"])
+            if record["class"] == "missing":
+                if record["content_id"] not in used_content and key not in used_keys:
+                    entry(record, "missing", "export")
+                    report["missing"] += 1
+                continue
+            if key in claims:
+                claims.pop(key)
+                if record["content_id"] in used_content:
+                    report["skipped_claims"].append({"rel_path": record["rel_path"],
+                                                     "reason": "another copy of this content is already adopted"})
                     untracked(record, record["content_id"])
-            for original in claims.values():
-                report["skipped_claims"].append({"rel_path": original,
-                                                 "reason": "not a matched untracked file in this scan"})
-    except BaseException:
-        with transaction(conn):            # the registry row alone would be a half-adopted archive
-            conn.execute("DELETE FROM archive_untracked WHERE archive_id=?", (archive_id,))
-            conn.execute("DELETE FROM archive_entries WHERE archive_id=?", (archive_id,))
-            conn.execute("DELETE FROM managed_archives WHERE id=?", (archive_id,))
-        raise
+                    continue
+                result = checked(record)
+                if result is None:
+                    untracked(record, record["content_id"])
+                    continue
+                entry(record, "active", "adopted", *result)
+                report["claimed"] += 1
+            else:
+                untracked(record, record["content_id"])
+        for original in claims.values():
+            report["skipped_claims"].append({"rel_path": original,
+                                             "reason": "not a claimable file in this scan"})
+    conn.execute("DROP TABLE IF EXISTS temp.arc_claimcheck")
     return archive_id, report

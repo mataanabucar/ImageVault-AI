@@ -46,7 +46,8 @@ def test_archive_api_adopt_plan_execute_and_isolation(env):
         assert scan["totals"]["verified"] > 3 and scan["root"] == root
         assert len(_call(client, "GET", f"/archives/adopt/{job['id']}?class=verified&limit=2")["verified"]) == 2
         _call(client, "POST", f"/archives/adopt/{job['id']}/apply", 422, json={"claim_rel_paths": []})
-        archive = _call(client, "POST", f"/archives/adopt/{job['id']}/apply", json={"confirm": True})
+        archive = _call(client, "POST", f"/archives/adopt/{job['id']}/apply",
+                        json={"confirm": True, "claim_all_verified": True})
         aid = archive["id"]
         assert archive["online"] and archive["dirty"] and archive["adoption"]["entries"] == scan["totals"]["verified"]
         listed = _call(client, "GET", "/archives")
@@ -69,9 +70,11 @@ def test_archive_api_adopt_plan_execute_and_isolation(env):
         first = plan["ops"][0]["id"]
         patched = _call(client, "PATCH", f"/archives/{aid}/plans/{pid}/ops", json={"op_ids": [first], "postponed": True})
         assert patched["selected"]["move"] == plan["total"] - 1
+        assert patched["token"] and patched["token"] != plan["token"]          # every edit rotates the token
         _call(client, "PATCH", f"/archives/{aid}/plans/{pid}/ops", 404, json={"op_ids": [999999], "selected": False})
-        body = {"token": plan["token"], "confirm": True}
-        _call(client, "POST", f"/archives/{aid}/plans/{pid}/execute", 422, json={"token": plan["token"]})
+        _call(client, "POST", f"/archives/{aid}/plans/{pid}/execute", 409, json={"token": plan["token"], "confirm": True})
+        body = {"token": patched["token"], "confirm": True}
+        _call(client, "POST", f"/archives/{aid}/plans/{pid}/execute", 422, json={"token": patched["token"]})
         _call(client, "POST", f"/archives/{aid}/plans/{pid}/execute", 409, json={"token": "wrong", "confirm": True})
         _wait(client, _call(client, "POST", f"/archives/{aid}/plans/{pid}/execute", json=body))
         _call(client, "POST", f"/archives/{aid}/plans/{pid}/execute", 409, json=body)      # not previewed anymore

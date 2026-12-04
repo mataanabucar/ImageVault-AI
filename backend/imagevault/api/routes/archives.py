@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import secrets
 from threading import Lock
 from typing import Any, Literal, Optional
 
@@ -69,7 +70,10 @@ class AdoptPreview(BaseModel):
 
 class AdoptApply(BaseModel):
     name: Optional[str] = Field(None, max_length=200)
+    # B3: nothing is claimed implicitly. claim_rel_paths may name verified, matched_untracked and missing
+    # rows; claim_all_verified=true additionally claims every verified (and adoptable missing) row.
     claim_rel_paths: list[str] = Field(default_factory=list, max_length=100_000)
+    claim_all_verified: bool = False
     confirm: bool = False
     organization: Optional[Organization] = None
     naming: Optional[NamingOptions] = None
@@ -88,6 +92,10 @@ class OpsPatch(BaseModel):
 
 class Execute(BaseModel):
     token: str = Field(..., min_length=1, max_length=200)
+    confirm: bool = False
+
+
+class Confirm(BaseModel):
     confirm: bool = False
 
 
@@ -204,8 +212,9 @@ def adopt_apply(job_id: int, body: AdoptApply, conn=Depends(get_conn), settings=
     if not body.confirm:
         raise HTTPException(422, "Confirm the adoption (confirm: true)")
     archive_id, report = _errors(adoption.apply, conn, job_id, settings, name=body.name,
-                                 claim_rel_paths=body.claim_rel_paths, organization=_dump(body.organization),
-                                 naming=body.naming, scope=_dump(body.scope))
+                                 claim_rel_paths=body.claim_rel_paths, claim_all_verified=body.claim_all_verified,
+                                 organization=_dump(body.organization), naming=body.naming,
+                                 scope=_dump(body.scope))
     return managed.view(conn, managed.get_archive(conn, archive_id)) | {"adoption": report}
 
 
@@ -239,30 +248,41 @@ def unregister(archive_id: int, conn=Depends(get_conn)):
     return {"id": archive_id, "unregistered": True, "files_touched": 0}
 
 
-@router.post("/archives/{archive_id:int}/plan", dependencies=[Depends(_guard)])
-def make_plan(archive_id: int, body: Optional[PlanRequest] = Body(None), conn=Depends(get_conn)):
+def _require_no_queued_plan(conn, archive_id):
+    if conn.execute("SELECT 1 FROM archive_sync_plans WHERE archive_id=? AND state IN ('queued','running')",
+                    (archive_id,)).fetchone():
+        raise HTTPException(409, "A sync of this archive is queued or running")
+
+
+def _submit_plan(conn, settings, archive_id, verify):
     with _submit_lock:
         archive = _archive(conn, archive_id)
         _require_online(archive)
         _require_idle(conn, archive_id)
-        return _submit("archive_plan", {"archive_id": archive_id, "verify": bool(body and body.verify)})
+        # S1: reconcile interrupted executor steps first; unresolved intents refuse planning (409).
+        _errors(managed.require_recovered, conn, archive_id, settings)
+        _require_no_queued_plan(conn, archive_id)
+        return _submit("archive_plan", {"archive_id": archive_id, "verify": bool(verify)})
+
+
+@router.post("/archives/{archive_id:int}/plan", dependencies=[Depends(_guard)])
+def make_plan(archive_id: int, body: Optional[PlanRequest] = Body(None), conn=Depends(get_conn),
+              settings=Depends(settings_dep)):
+    return _submit_plan(conn, settings, archive_id, bool(body and body.verify))
 
 
 @router.post("/archives/{archive_id:int}/verify", dependencies=[Depends(_guard)])
-def verify(archive_id: int, conn=Depends(get_conn)):
+def verify(archive_id: int, conn=Depends(get_conn), settings=Depends(settings_dep)):
     """Full BLAKE3 verification of every entry (updates entry states, last_verified_at) + a fresh plan."""
-    with _submit_lock:
-        archive = _archive(conn, archive_id)
-        _require_online(archive)
-        _require_idle(conn, archive_id)
-        return _submit("archive_plan", {"archive_id": archive_id, "verify": True})
+    return _submit_plan(conn, settings, archive_id, True)
 
 
 def _op(row):
     return {"id": row["id"], "seq": row["seq"], "op": row["op"], "content_id": row["content_id"],
             "entry_id": row["entry_id"], "file_id": row["file_id"], "from_rel": row["from_rel"],
             "to_rel": row["to_rel"], "reason": row["reason"], "blake3": row["blake3"], "size": row["size"],
-            "selected": bool(row["selected"]), "status": row["status"], "error": row["error"]}
+            "selected": bool(row["selected"]), "status": row["status"], "error": row["error"],
+            "name_digest": row["name_digest"]}
 
 
 @router.get("/archives/{archive_id:int}/plans/{plan_id:int}")
@@ -296,15 +316,26 @@ def get_plan(archive_id: int, plan_id: int, op: Optional[OpKind] = None, status:
 
 @router.patch("/archives/{archive_id:int}/plans/{plan_id:int}/ops", dependencies=[Depends(_guard)])
 def patch_ops(archive_id: int, plan_id: int, body: OpsPatch, conn=Depends(get_conn)):
+    """Edit the selection of a previewed plan. Every edit rotates the plan token (B4): an execute request
+    must carry the token returned by the latest edit (or the preview), so an approval always covers exactly
+    the selection the user last saw."""
     _archive(conn, archive_id)
-    plan = _plan(conn, archive_id, plan_id)
-    if plan["state"] != "previewed":
-        raise HTTPException(409, f"The plan is {plan['state']}; only a previewed plan can be edited")
+    _plan(conn, archive_id, plan_id)
     if body.selected is None and body.postponed is None:
         raise HTTPException(422, "Provide selected and/or postponed")
     ids = json.dumps(sorted(set(body.op_ids)))
     scope = "plan_id=? AND id IN (SELECT value FROM json_each(?))"
-    with transaction(conn):
+    token = secrets.token_urlsafe(24)
+    with _submit_lock, transaction(conn):      # serialized with execute's freeze + enqueue
+        plan = conn.execute("SELECT state FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()
+        if plan["state"] != "previewed":
+            raise HTTPException(409, {"code": "plan_frozen",
+                                      "message": f"The plan is {plan['state']}; only a previewed plan can be edited"})
+        busy = managed.active_job(conn, archive_id)
+        if busy is not None:
+            raise HTTPException(409, {"code": "plan_frozen",
+                                      "message": f"Archive job #{busy['id']} ({busy['kind']}) is queued or running; "
+                                                 "the approved selection can no longer be edited"})
         found = conn.execute(f"SELECT count(*) FROM archive_sync_ops WHERE {scope}", (plan_id, ids)).fetchone()[0]
         if found != len(set(body.op_ids)):
             raise HTTPException(404, "Some operations are not part of this plan")
@@ -319,35 +350,59 @@ def patch_ops(archive_id: int, plan_id: int, body: OpsPatch, conn=Depends(get_co
             conn.execute(f"""UPDATE archive_sync_ops SET selected=?,updated_at=datetime('now')
                              WHERE {scope} AND status='pending' AND op<>'conflict'""",
                          (int(body.selected), plan_id, ids))
+        conn.execute("UPDATE archive_sync_plans SET token=? WHERE id=? AND state='previewed'", (token, plan_id))
     counts = {r[0]: r[1] for r in conn.execute("""SELECT op,count(*) FROM archive_sync_ops WHERE plan_id=?
                                                   AND selected=1 AND status='pending' GROUP BY op""", (plan_id,))}
-    return {"plan_id": plan_id, "updated": found, "selected": counts}
+    return {"plan_id": plan_id, "updated": found, "selected": counts, "token": token}
 
 
 @router.post("/archives/{archive_id:int}/plans/{plan_id:int}/execute", dependencies=[Depends(_guard)])
-def execute(archive_id: int, plan_id: int, body: Execute, conn=Depends(get_conn)):
+def execute(archive_id: int, plan_id: int, body: Execute, conn=Depends(get_conn), settings=Depends(settings_dep)):
+    """Approve and enqueue a previewed plan (B4). In ONE write transaction: the token must be current, the
+    plan must be the latest previewed plan and not stale (library/archive digest recomputed now), and the
+    selected op ids + state digest are frozen. Under ``_submit_lock`` (shared with PATCH .../ops) the job is
+    enqueued with exactly {plan_id, archive_id, token, op_ids, state_digest}; later edits get 409."""
     if not body.confirm:
         raise HTTPException(422, "Confirm the sync (confirm: true)")
     with _submit_lock:
         archive = _archive(conn, archive_id)
-        plan = _plan(conn, archive_id, plan_id)
-        if not hmac.compare_digest(plan["token"].encode(), body.token.encode()):
-            raise HTTPException(409, {"code": "plan_token", "message": "The plan token does not match"})
-        latest = managed.latest_plan(conn, archive_id)
-        if plan["state"] != "previewed" or latest is None or latest["id"] != plan_id:
-            raise HTTPException(409, {"code": "plan_superseded",
-                                      "message": f"The plan is {plan['state']}; create a new preview"})
+        _plan(conn, archive_id, plan_id)
         _require_online(archive)
         _require_idle(conn, archive_id)
         busy = managed.active_job(conn, None, kinds=("archive_sync", "archive_undo"))
         if busy is not None:
             raise HTTPException(409, f"Archive job #{busy['id']} ({busy['kind']}) is still running")
-        _sync_module()
-        return _submit("archive_sync", {"plan_id": plan_id, "archive_id": archive_id})
+        sync = _sync_module()
+        _errors(managed.require_recovered, conn, archive_id, settings)
+        with transaction(conn):
+            plan = conn.execute("SELECT * FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()
+            if not hmac.compare_digest(plan["token"].encode(), body.token.encode()):
+                raise HTTPException(409, {"code": "plan_token",
+                                          "message": "The plan token does not match (the selection changed); "
+                                                     "reload the plan"})
+            latest = managed.latest_plan(conn, archive_id)
+            if plan["state"] != "previewed" or latest is None or latest["id"] != plan_id:
+                raise HTTPException(409, {"code": "plan_superseded",
+                                          "message": f"The plan is {plan['state']}; create a new preview"})
+            fresh = managed.get_archive(conn, archive_id)
+            if managed.library_digest(conn, fresh) != plan["state_digest"]:
+                raise HTTPException(409, {"code": "plan_stale",
+                                          "message": "The library or the archive settings changed since this "
+                                                     "preview; create a new preview"})
+            frozen = sync.freeze_approval(conn, plan_id)     # same transaction: nothing can change in between
+            if not frozen["op_ids"]:
+                raise HTTPException(422, "No operations are selected")
+        params = {"archive_id": archive_id, **frozen}
+        # The plan stays 'previewed' until the executor marks it 'running' (it refuses any other state); while
+        # the job is queued, PATCH .../ops is refused with 409 (it takes _submit_lock and sees the active job),
+        # and the executor re-checks token + state digest + op ids against the plan before touching anything.
+        return _submit("archive_sync", params)
 
 
 @router.post("/archives/{archive_id:int}/plans/{plan_id:int}/undo", dependencies=[Depends(_guard)])
-def undo(archive_id: int, plan_id: int, conn=Depends(get_conn)):
+def undo(archive_id: int, plan_id: int, body: Confirm, conn=Depends(get_conn)):
+    if not body.confirm:
+        raise HTTPException(422, "Confirm the undo (confirm: true)")
     with _submit_lock:
         archive = _archive(conn, archive_id)
         plan = _plan(conn, archive_id, plan_id)
@@ -384,7 +439,9 @@ def history(archive_id: int, limit: int = Query(100, ge=1, le=1000), conn=Depend
 
 
 @router.post("/archives/{archive_id:int}/quarantine/{entry_id:int}/restore", dependencies=[Depends(_guard)])
-def restore(archive_id: int, entry_id: int, conn=Depends(get_conn), settings=Depends(settings_dep)):
+def restore(archive_id: int, entry_id: int, body: Confirm, conn=Depends(get_conn), settings=Depends(settings_dep)):
+    if not body.confirm:
+        raise HTTPException(422, "Confirm the restore (confirm: true)")
     with _submit_lock:
         archive = _archive(conn, archive_id)
         entry = conn.execute("SELECT * FROM archive_entries WHERE id=? AND archive_id=?", (entry_id, archive_id)).fetchone()

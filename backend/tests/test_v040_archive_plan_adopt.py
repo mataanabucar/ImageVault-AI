@@ -62,11 +62,12 @@ def test_adopt_classifies_a_previous_export(env):
                    for cls in adopt.CLASSES for v in result[cls])
     assert snapshot(root) == before                                         # scan is read-only
 
-    archive_id, report = adopt.apply_results(env.conn, path, env.settings, claim_rel_paths=["extra/u.jpg", "nope.jpg"])
+    archive_id, report = adopt.apply_results(env.conn, path, env.settings, claim_rel_paths=["extra/u.jpg", "nope.jpg"],
+                                             claim_all_verified=True)
     assert snapshot(root) == before                                         # apply is DB only
     assert report["entries"] == len(items) - 2 and report["missing"] == 1 and report["claimed"] == 1
     assert report["untracked"] == 3
-    assert report["skipped_claims"] == [{"rel_path": "nope.jpg", "reason": "not a matched untracked file in this scan"}]
+    assert report["skipped_claims"] == [{"rel_path": "nope.jpg", "reason": "not a claimable file in this scan"}]
     archive = env.archive(archive_id)
     assert archive["name"] == "Round 1" and archive["adopted_from_export_id"] == export_id
     assert json.loads(archive["organization_json"])["layout"] == "category"
@@ -102,7 +103,8 @@ def test_adopt_from_manifest_and_conflicting_records(env):
                                 (export_id,)).fetchone()[0]
     assert totals["export_records"] == 0 and totals["manifest_records"] == verified + 1
     assert totals["verified"] == verified - 1 and totals["conflicts"] == 1
-    archive_id, report = adopt.apply_results(env.conn, path, env.settings, name="From journal")
+    archive_id, report = adopt.apply_results(env.conn, path, env.settings, name="From journal",
+                                             claim_all_verified=True)
     assert json.loads(env.archive(archive_id)["organization_json"])["layout"] == "original"   # no export record
     managed.patch_archive(env.conn, archive_id, organization={"layout": "date"})
     _, summary, _ = env.plan(archive_id)
@@ -122,9 +124,9 @@ def test_adopt_refusals(env):
     assert not env.conn.execute("SELECT 1 FROM managed_archives").fetchone()
     env.root.rmdir()
     moved.rename(env.root)
-    archive_id, _ = adopt.apply_results(env.conn, path, env.settings)
+    archive_id, _ = adopt.apply_results(env.conn, path, env.settings, claim_all_verified=True)
     with pytest.raises(safety.SafetyError):      # already registered
-        adopt.apply_results(env.conn, path, env.settings)
+        adopt.apply_results(env.conn, path, env.settings, claim_all_verified=True)
     with pytest.raises(safety.SafetyError):
         adopt.scan(env.conn, NullJobContext(), env.settings, {"root": str(env.root)})
     assert managed.get_archive(env.conn, archive_id)

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
-import type { AdoptEntry, AdoptResult, Job } from "../api/types";
+import type { AdoptApplyReport, AdoptEntry, AdoptResult, Job } from "../api/types";
 import { Badge, FolderPicker, errMsg, fmtBytes, fmtNum, isActiveJob, useToast } from "./common";
 import { JobProgress } from "./jobs";
 
@@ -31,6 +31,8 @@ export default function AdoptWizard({ onClose, onDone }: { onClose: () => void; 
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState<Tab>("verified");
   const [claim, setClaim] = useState<Set<string>>(new Set());
+  const [claimAll, setClaimAll] = useState(false);
+  const [report, setReport] = useState<AdoptApplyReport | null>(null);
   const exps = useQuery({ queryKey: ["exports"], queryFn: api.exports, retry: false });
   const job = useQuery({
     queryKey: ["archive-adopt-job", jobId], queryFn: () => api.job(jobId!), enabled: jobId != null, retry: false,
@@ -43,23 +45,25 @@ export default function AdoptWizard({ onClose, onDone }: { onClose: () => void; 
     setBusy(true); setErr(null);
     try {
       const j: Job = await api.archiveAdoptPreview({ root: root.trim(), ...(name.trim() ? { name: name.trim() } : {}), ...(exportId ? { export_ids: [Number(exportId)] } : {}) });
-      setJobId(j.id); setClaim(new Set()); setTab("verified");
+      setJobId(j.id); setClaim(new Set()); setClaimAll(false); setReport(null); setTab("verified");
     } catch (e) { setErr(errMsg(e)); } finally { setBusy(false); }
   };
   const apply = async () => {
     if (jobId == null) return;
     setBusy(true); setErr(null);
     try {
-      const r = await api.archiveAdoptApply(jobId, { ...(name.trim() ? { name: name.trim() } : {}), claim_rel_paths: [...claim], confirm: true });
+      const r = await api.archiveAdoptApply(jobId, { ...(name.trim() ? { name: name.trim() } : {}), claim_rel_paths: [...claim], claim_all_verified: claimAll, confirm: true });
       qc.invalidateQueries({ queryKey: ["archives"] });
       const ad = r.adoption;
-      toast("ok", `Archive adopted (${fmtNum(ad.entries)} files tracked, ${fmtNum(ad.missing)} missing, ${fmtNum(ad.claimed)} claimed${ad.skipped_claims ? `, ${fmtNum(ad.skipped_claims)} claims skipped` : ""}). No files were changed.`);
-      onDone();
+      setReport(ad);
+      toast("ok", `Archive adopted (${fmtNum(ad.entries)} files tracked, ${fmtNum(ad.missing)} missing, ${fmtNum(ad.claimed)} claimed${ad.skipped_claims?.length ? `, ${fmtNum(ad.skipped_claims.length)} claims skipped` : ""}). No files were changed.`);
+      if (!ad.skipped_claims?.length) onDone();
     } catch (e) { setErr(errMsg(e)); } finally { setBusy(false); }
   };
 
   const d: Partial<AdoptResult> = res.data ?? {};
   const count = (t: Tab) => d.totals?.[t] ?? (d[t] as AdoptEntry[] | undefined)?.length ?? 0;
+  const nSel = claim.size + (claimAll ? count("verified") : 0);
   const rows = useMemo(() => ((d[tab] as AdoptEntry[] | undefined) ?? []).slice(0, 1000), [d, tab]);
 
   return (
@@ -95,31 +99,42 @@ export default function AdoptWizard({ onClose, onDone }: { onClose: () => void; 
           </div>
           <div className="faint">{TABS.find((t) => t.id === tab)?.hint}</div>
           <div style={{ maxHeight: 340, overflow: "auto" }}>
-            <table className="t"><thead><tr>{tab === "matched_untracked" && <th></th>}<th>Path</th><th className="num">Size</th><th>Note</th></tr></thead>
+            <table className="t"><thead><tr>{(tab === "matched_untracked" || (tab === "verified" && !claimAll)) && <th></th>}<th>Path</th><th className="num">Size</th><th>Note</th></tr></thead>
               <tbody>
                 {rows.length === 0 && <tr><td colSpan={4} className="faint">Nothing here.</td></tr>}
                 {rows.map((e, i) => {
                   const p = entryPath(e);
                   return (
                     <tr key={p + i}>
-                      {tab === "matched_untracked" && <td><input type="checkbox" checked={claim.has(p)} aria-label={`Claim ${p}`}
+                      {(tab === "matched_untracked" || (tab === "verified" && !claimAll)) && <td><input type="checkbox" checked={claim.has(p)} aria-label={`Claim ${p}`}
                         onChange={() => setClaim((s) => { const n = new Set(s); if (n.has(p)) n.delete(p); else n.add(p); return n; })} /></td>}
                       <td className="pathcell">{p}</td><td className="num">{fmtBytes(entrySize(e))}</td><td className="muted">{entryNote(e)}</td></tr>);
                 })}
               </tbody></table>
           </div>
           {count(tab) > rows.length && <div className="faint">Showing the first {fmtNum(rows.length)} of {fmtNum(count(tab))} entries.</div>}
-          {tab === "matched_untracked" && count("matched_untracked") > 0 && (
+          {tab === "verified" && count("verified") > 0 && (
+            <label className="row"><input type="checkbox" checked={claimAll} onChange={(e) => setClaimAll(e.target.checked)} />
+              <span>Claim all verified files ({fmtNum(count("verified"))})</span></label>)}
+          {(tab === "matched_untracked" || tab === "verified") && (d[tab] ?? []).length > 0 && !(tab === "verified" && claimAll) && (
             <div className="row">
-              <span className="muted">{claim.size} claimed</span>
-              <button className="btn sm" onClick={() => setClaim(new Set((d.matched_untracked ?? []).map(entryPath)))}>Select all</button>
+              <span className="muted">{claim.size} selected</span>
+              <button className="btn sm" onClick={() => setClaim((s) => new Set([...s, ...(d[tab] ?? []).map(entryPath)]))}>Select all listed</button>
               <button className="btn sm" onClick={() => setClaim(new Set())}>Select none</button>
             </div>)}
           {count("conflicts") > 0 && <div className="notice warn"><Badge kind="warn">Conflicts</Badge> {fmtNum(count("conflicts"))} paths will be left alone and reported in the first sync preview.</div>}
           <label className="field">Archive name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
           {err && <div className="notice err">{err}</div>}
+          {report && (
+            <div className="notice warn" data-testid="adopt-report">
+              Adopted: {fmtNum(report.entries)} entries, {fmtNum(report.claimed)} claimed, {fmtNum(report.unclaimed_verified ?? 0)} verified files left unclaimed.
+              {report.skipped_claims?.length > 0 && <>
+                <div>{fmtNum(report.skipped_claims.length)} claims skipped (files changed since the scan or not claimable):</div>
+                <ul>{report.skipped_claims.slice(0, 50).map((s) => <li key={s.rel_path}><span className="mono">{s.rel_path}</span> - {s.reason}</li>)}</ul>
+                <button className="btn sm" onClick={onDone}>Done</button></>}
+            </div>)}
           <div className="row">
-            <button className="btn primary" disabled={busy} onClick={apply}>Adopt (no files will be changed)</button>
+            <button className="btn primary" disabled={busy || nSel === 0 || !name.trim()} onClick={apply}>Adopt selected files (no files will be changed)</button>
             <button className="btn" onClick={() => { setJobId(null); setErr(null); }}>Scan again</button>
           </div>
         </>}

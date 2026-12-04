@@ -48,10 +48,10 @@ class Env:
         execute_export(self.conn, export_id, NullJobContext(), self.settings)
         return export_id
 
-    def adopt(self, claims=(), **params):
+    def adopt(self, claims=(), claim_all_verified=True, **params):
         path = adopt.scan(self.conn, NullJobContext(), self.settings, {"root": str(self.root), **params})
         archive_id, report = adopt.apply_results(self.conn, path, self.settings, name="Archive",
-                                                 claim_rel_paths=claims)
+                                                 claim_rel_paths=claims, claim_all_verified=claim_all_verified)
         return archive_id, report, path
 
     def archive(self, archive_id):
@@ -74,7 +74,8 @@ class Env:
     def simulate(self, archive_id, plan_id):
         """Execute the plan with the real sync engine (archive.sync, Agent X)."""
         from imagevault.archive import sync
-        result = sync.execute_plan(self.conn, plan_id, NullJobContext(), self.settings)
+        result = sync.execute_plan(self.conn, plan_id, NullJobContext(), self.settings,
+                                   sync.freeze_approval(self.conn, plan_id))
         failed = self.conn.execute("SELECT op,error FROM archive_sync_ops WHERE plan_id=? AND status='failed'",
                                    (plan_id,)).fetchall()
         assert not failed, [tuple(r) for r in failed]
@@ -327,7 +328,8 @@ def test_external_modification_and_missing(adopted):
     data = env.path(third["rel_path"]).read_bytes()
     env.path(third["rel_path"]).write_bytes(bytes([data[0] ^ 1]) + data[1:])     # same size, in place
     _, summary, ops = env.plan(archive_id)
-    assert counts(summary) == ZERO | {"conflict": 1, "copy": 1}
+    # The same-size in-place edit changes the mtime recorded at adoption: caught without a full verify.
+    assert counts(summary) == ZERO | {"conflict": 2, "copy": 1}
     by_entry = {op["entry_id"]: op for op in ops}
     assert by_entry[first["id"]]["op"] == "conflict" and by_entry[first["id"]]["reason"] == "modified externally"
     assert (by_entry[second["id"]]["op"], by_entry[second["id"]]["reason"]) == ("copy", "restore missing")

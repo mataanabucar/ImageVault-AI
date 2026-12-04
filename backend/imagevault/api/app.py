@@ -64,9 +64,33 @@ class LibraryRequestGate:
                 self.condition.notify_all()
 
 
+def _recover_archives():
+    """v0.4.0: reconcile unfinished managed-archive journals before any job or request can plan or sync.
+    Never raises; unresolved archives are reported as 'conflicts' and refuse planning until resolved."""
+    import logging
+    from ..archive.managed import recover_all
+    from ..db.database import connect
+    settings = get_settings()
+    try:
+        conn = connect(settings.data_dir / "imagevault.db")
+        try:
+            for report in recover_all(conn, settings):
+                if report.get("unresolved") or report.get("error"):
+                    logging.getLogger(__name__).warning("Managed archive recovery: %s", report)
+        finally:
+            conn.close()
+    except Exception:                                                     # noqa: BLE001
+        logging.getLogger(__name__).exception("Managed archive recovery failed at startup")
+
+
+from .. import events as _events
+_events.on_library_switch(_recover_archives)   # the newly active library may have unfinished journals
+
+
 @asynccontextmanager
 async def _lifespan(app):
     await run_in_threadpool(start_libraries, get_settings())
+    await run_in_threadpool(_recover_archives)
     await run_in_threadpool(get_runner)
     try:
         yield

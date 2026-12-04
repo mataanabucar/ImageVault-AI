@@ -108,8 +108,9 @@ class Env:
                   op.get("selected", 1), op.get("status", "pending"))).lastrowid)
         return plan_id, ids
 
-    def run(self, plan_id, ctx=None):
-        return sync.execute_plan(self.conn, plan_id, ctx or NullJobContext(), self.settings)
+    def run(self, plan_id, ctx=None, approval=None):
+        approval = approval or sync.freeze_approval(self.conn, plan_id)
+        return sync.execute_plan(self.conn, plan_id, ctx or NullJobContext(), self.settings, approval)
 
     def undo(self, plan_id):
         return sync.undo_plan(self.conn, plan_id, NullJobContext(), self.settings)
@@ -123,8 +124,12 @@ class Env:
     def plan_state(self, plan_id):
         return self.conn.execute("SELECT state FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()[0]
 
+    def journal_path(self, archive_id):
+        uuid = self.conn.execute("SELECT uuid FROM managed_archives WHERE id=?", (archive_id,)).fetchone()[0]
+        return sync.journal_path(self.settings, uuid)
+
     def journal(self, archive_id):
-        path = self.settings.data_dir / "archives" / str(archive_id) / "journal.jsonl"
+        path = self.journal_path(archive_id)
         events = []
         for line in path.read_bytes().splitlines():
             try:
@@ -668,7 +673,7 @@ def test_torn_journal_line_is_tolerated(env):
     s = env.source("a.jpg", b"x1")
     pid, _ = env.plan(aid, [{"op": "copy", "src": s, "to_rel": "a.jpg"}])
     env.run(pid)
-    path = env.settings.data_dir / "archives" / str(aid) / "journal.jsonl"
+    path = env.journal_path(aid)
     with open(path, "ab") as f:
         f.write(b'{"txn": "torn", "event": "inte')
     report = sync.recover(env.conn, aid, env.settings)

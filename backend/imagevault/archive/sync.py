@@ -3,11 +3,16 @@
 This is the ONLY code allowed to change files inside a managed archive. Every change is:
 
 * limited to the archive root (resolved, containment-checked, no reparse-point components, never inside a
-  nested archive / source / the app data dir);
+  nested archive / source / app storage / another library's folders; boundaries re-checked against the
+  current DB state at the start of every run);
+* performed while the root and every directory on the involved paths are pinned (``safety.pinned_tree``,
+  rename/delete denied, root identity verified against the registration);
 * preceded by a re-verification against reality (identity + full BLAKE3 of the archive file through the open
   handle; BLAKE3 of the source bytes while they are staged);
-* journaled durably in ``<data_dir>/archives/<archive_id>/journal.jsonl``: ``intent`` (fsync) -> filesystem
-  step -> verify -> ``done``/``failed`` -> DB transaction -> ``committed``;
+* journaled durably in ``<data_dir>/archives/<archive uuid>/journal.jsonl`` (records bound to the archive's
+  immutable registration uuid and root identity): ``intent`` (fsync) -> filesystem step -> ``done`` (with the
+  exact DB effect) / ``failed`` -> DB transaction (``PRAGMA synchronous=FULL``) -> ``committed``. An intent is
+  retired (``committed``) only after its outcome is durably in the DB;
 * non-destructive: copies are exclusive-create + publish-without-replace, moves are identity-pinned
   ``safety.move_managed_file`` (ReplaceIfExists=FALSE), "removal" is a move into
   ``<root>/.imagevault-quarantine/<tag>/<rel_path>``. Nothing is ever deleted except this module's own
@@ -19,9 +24,15 @@ Rel-path conventions (shared with archive/planner.py):
 * ``rel_key`` = ``os.path.normcase(rel_path).casefold()`` (``rel_key()`` below).
 * ``restore`` op: entry state ``quarantined`` -> move back; entry state ``missing`` -> copy from source.
   ``copy`` op with ``entry_id`` of a ``missing`` entry re-creates that entry.
+* Every completed op stores its exact outcome in ``archive_sync_ops.result_json`` (entry ids, identities,
+  paths, hashes); undo uses only that record.
+
+Execution is bound to the approval frozen by the route at enqueue: job params
+``{plan_id, token, op_ids, state_digest}`` (see ``freeze_approval``).
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import sqlite3
@@ -33,24 +44,40 @@ from uuid import UUID, uuid4
 
 from ..config import get_settings
 from ..db.database import connect, transaction, utcnow
-from ..export.paths import guarded_directory
 from ..export.service import _journal, _open_manifest, _stage_bytes
 from ..jobs.context import JobCancelled
 from ..jobs.registry import register
 from ..safety import (SafetyError, assert_app_owned, check_managed_file, create_new_file, directory_identity,
-                      ensure_managed_dir, file_final_path, file_identity, is_reparse, is_within,
-                      move_managed_file, norm, open_export_stage, open_managed_file, open_source_readonly,
+                      file_final_path, file_identity, is_reparse, is_within, move_managed_file, norm,
+                      open_export_stage, open_managed_file, open_source_readonly, pinned_tree,
                       publish_export_stage, remove_export_stage)
+from .. import safety as _safety
 
 QUARANTINE_DIR = ".imagevault-quarantine"
 STAGE_PREFIX = ".ivpart-"
+MAX_PATH = 259
+_STAGE_NAME_LEN = len(STAGE_PREFIX) + 32
 _ERRORS_KEPT = 200
 _PURE = PureWindowsPath if os.name == "nt" else PurePosixPath
-_ENTRY_COLUMNS = {"rel_path", "state", "blake3", "size", "identity_json", "content_id", "file_id", "origin"}
+_ENTRY_COLUMNS = {"rel_path", "state", "blake3", "size", "identity_json", "content_id", "file_id", "origin",
+                  "name_digest"}
 
 
 class SyncRefused(ValueError):
-    """The whole run/undo/restore is refused (plan state, offline root, identity mismatch, busy archive)."""
+    """The whole run/undo/restore is refused (plan state, offline root, identity mismatch, busy archive,
+    stale approval, unresolved journal intents)."""
+
+
+class _RootChanged(SyncRefused):
+    """The archive root changed identity / went away during a run: stop without retiring anything."""
+
+
+class _NotDurable(SyncRefused):
+    """A step's outcome could not be recorded in the DB; its intent stays unresolved for recovery."""
+
+
+class _JournalCorrupt(SyncRefused):
+    """An interior journal record is malformed (only a torn last record is tolerated)."""
 
 
 class _Precondition(SafetyError):
@@ -86,6 +113,10 @@ def _rel(value) -> PureWindowsPath | PurePosixPath:
     return rel
 
 
+def _is_quarantine(rel) -> bool:
+    return _rel(rel).parts[0].casefold() == QUARANTINE_DIR
+
+
 def _sep(like: str) -> str:
     """Keep the separator style of the planner's rel paths ('/' stays '/')."""
     return "/" if "/" in like and "\\" not in like else os.sep
@@ -108,7 +139,8 @@ def _identity(entry):
 
 
 def _probe(path, identity=None, blake3_hex=None):
-    """('ok', identity) | ('missing', None) | ('mismatch', None) | ('error', None). Never modifies anything."""
+    """('ok', identity) | ('missing', None) | ('mismatch', None) | ('error', None). Never modifies anything.
+    'error' = the file could not be examined (locked, access denied, device error): outcome unknown."""
     try:
         with open_managed_file(path) as handle:
             return "ok", list(check_managed_file(handle, path, identity=identity, blake3_hex=blake3_hex))
@@ -137,20 +169,53 @@ def _fill(effect, identity):
     return json.loads(text)
 
 
-def _apply(conn, effect) -> bool:
-    """Apply a DB effect atomically. Guards make it idempotent (recovery may replay it)."""
+def _present(conn, effect) -> bool:
+    """True if the DB already reflects ``effect`` (a replayed step whose update did commit)."""
+    op = effect.get("op")
+    checked = False
+    if op:
+        row = conn.execute("SELECT status FROM archive_sync_ops WHERE id=?", (op[0],)).fetchone()
+        if row is None or row["status"] != op[1]:
+            return False
+        checked = True
+    for update in effect.get("entries", []):
+        fields = update["set"]
+        row = conn.execute("SELECT state,rel_path FROM archive_entries WHERE id=?", (update["id"],)).fetchone()
+        if row is None:
+            return False
+        if "state" in fields and row["state"] != fields["state"]:
+            return False
+        if "rel_path" in fields and rel_key(row["rel_path"]) != rel_key(fields["rel_path"]):
+            return False
+        checked = True
+    for item in effect.get("insert", []):
+        if not conn.execute("SELECT 1 FROM archive_entries WHERE archive_id=? AND rel_key=? AND blake3=? AND state=?",
+                            (item["archive_id"], rel_key(item["rel_path"]), item["blake3"],
+                             item.get("state", "active"))).fetchone():
+            return False
+        checked = True
+    return checked
+
+
+def _apply(conn, effect) -> str:
+    """Apply a DB effect atomically. Returns 'applied', 'present' (guards failed but the DB already reflects the
+    effect: replay) or 'stale' (guards failed, effect not present: nothing written). Every guarded UPDATE must
+    hit exactly one row or the whole transaction is rolled back (SafetyError)."""
     if not effect:
-        return True
+        return "applied"
     with transaction(conn):
+        stale = False
         for entry_id, state, rel in effect.get("guard_entries", []):
             row = conn.execute("SELECT state,rel_path FROM archive_entries WHERE id=?", (entry_id,)).fetchone()
             if row is None or row["state"] != state or rel_key(row["rel_path"]) != rel_key(rel):
-                return False
+                stale = True
         guard = effect.get("guard_op")
         if guard:
             row = conn.execute("SELECT status FROM archive_sync_ops WHERE id=?", (guard[0],)).fetchone()
             if row is None or row["status"] != guard[1]:
-                return False
+                stale = True
+        if stale:
+            return "present" if _present(conn, effect) else "stale"
         now = utcnow()
         for update in effect.get("entries", []):
             fields = dict(update["set"])
@@ -162,22 +227,60 @@ def _apply(conn, effect) -> bool:
             if "rel_path" in fields:
                 fields["rel_key"] = rel_key(fields["rel_path"])
             fields["updated_at"] = now
-            conn.execute(f"UPDATE archive_entries SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
-                         (*fields.values(), update["id"]))
+            cur = conn.execute(f"UPDATE archive_entries SET {','.join(f'{k}=?' for k in fields)} WHERE id=?",
+                               (*fields.values(), update["id"]))
+            if cur.rowcount != 1:
+                raise SafetyError(f"Archive entry {update['id']} update hit {cur.rowcount} rows")
+        new_ids = []
         for item in effect.get("insert", []):
             ident = item.get("identity")
-            conn.execute("""
+            new_ids.append(conn.execute("""
                 INSERT INTO archive_entries(archive_id,content_id,file_id,rel_path,rel_key,blake3,size,identity_json,
-                                            state,origin,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                                            state,origin,name_digest,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
             """, (item["archive_id"], item.get("content_id"), item.get("file_id"), item["rel_path"],
                   rel_key(item["rel_path"]), item["blake3"], item["size"], json.dumps(ident) if ident else None,
-                  item.get("state", "active"), item.get("origin", "sync"), now))
+                  item.get("state", "active"), item.get("origin", "sync"), item.get("name_digest"), now)).lastrowid)
         op = effect.get("op")
         if op:
-            conn.execute("UPDATE archive_sync_ops SET status=?,error=?,updated_at=? WHERE id=?",
-                         (op[1], op[2], now, op[0]))
-    return True
+            result = effect.get("result")
+            if result is not None:
+                text = json.dumps(result)
+                if new_ids:
+                    text = text.replace('"@new_id"', str(new_ids[0]))
+                cur = conn.execute("UPDATE archive_sync_ops SET status=?,error=?,result_json=?,updated_at=? WHERE id=?",
+                                   (op[1], op[2], text, now, op[0]))
+            else:
+                cur = conn.execute("UPDATE archive_sync_ops SET status=?,error=?,updated_at=? WHERE id=?",
+                                   (op[1], op[2], now, op[0]))
+            if cur.rowcount != 1:
+                raise SafetyError(f"Sync op {op[0]} update hit {cur.rowcount} rows")
+    return "applied"
+
+
+def _stale_effect(effect, message):
+    """Unguarded record of a step whose verified file change no longer matches the DB rows it expected."""
+    out = {}
+    if effect.get("op"):
+        out["op"] = [effect["op"][0], "failed", message]
+    ids = [g[0] for g in effect.get("guard_entries", [])]
+    if ids:
+        out["entries"] = [{"id": i, "set": {"state": "conflict"}} for i in ids]
+    return out
+
+
+@contextmanager
+def _durable(conn):
+    """FULL synchronous commits for the whole run (WAL fsync at every commit)."""
+    previous = conn.execute("PRAGMA synchronous").fetchone()[0]
+    conn.execute("PRAGMA synchronous=FULL")
+    try:
+        yield
+    finally:
+        try:
+            conn.execute(f"PRAGMA synchronous={int(previous)}")
+        except sqlite3.Error:
+            pass
 
 
 # ----------------------------------------------------------------------------------------------- locking
@@ -198,6 +301,13 @@ def _archive_lock(archive_id):
             _busy.discard(archive_id)
 
 
+def _root_identity(row):
+    value = json.loads(row["root_identity_json"] or "null")
+    if not isinstance(value, list) or len(value) != 2:
+        raise SafetyError("Archive has no recorded root identity")
+    return value
+
+
 def _check_root(row) -> Path:
     stored = Path(row["root"])
     if not stored.is_absolute():
@@ -206,74 +316,159 @@ def _check_root(row) -> Path:
     if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
         raise SafetyError("Archive root is a link or not a directory")
     root = Path(os.path.realpath(stored))
-    expected = json.loads(row["root_identity_json"] or "null")
-    if not isinstance(expected, list) or list(directory_identity(root)) != expected:
+    if list(directory_identity(root)) != _root_identity(row):
         raise SafetyError("Archive root identity differs from the registered archive (different drive or folder)")
     return root
 
 
-def _archive(conn, archive_id):
+def _archive_uuid(conn, row) -> str:
+    """The archive's immutable registration uuid (journal key); generated once if a legacy row has none."""
+    value = row["uuid"]
+    if not value:
+        with transaction(conn):
+            conn.execute("UPDATE managed_archives SET uuid=? WHERE id=? AND uuid IS NULL", (str(uuid4()), row["id"]))
+        value = conn.execute("SELECT uuid FROM managed_archives WHERE id=?", (row["id"],)).fetchone()[0]
+    try:
+        return str(UUID(str(value)))
+    except ValueError:
+        raise SyncRefused(f"Archive registration id is invalid: {value!r}") from None
+
+
+def _boundaries(conn, settings, archive_id, root) -> list[str]:
+    """Re-check (current DB state) that the archive root does not lie inside app storage, a source, another
+    managed archive or a folder reserved by another library; return those boundaries that lie strictly inside
+    the root (paths there are off limits)."""
+    data_dir = settings.data_dir
+    containers = list(_safety._app_roots(data_dir))
+    other_reserved, other_sources = _safety._other_library_boundaries(data_dir)
+    containers += list(other_reserved) + list(other_sources)
+    containers += [os.path.realpath(r[0]) for r in conn.execute("SELECT path FROM sources")]
+    containers += [os.path.realpath(r[0]) for r in conn.execute(
+        "SELECT root FROM managed_archives WHERE id<>?", (archive_id,))]
+    containers.append(os.path.realpath(data_dir))
+    for path in containers:
+        if is_within(root, path):
+            raise SyncRefused(f"Archive root lies inside a protected folder ({path}); refusing to change it")
+    nested = list(containers)
+    try:
+        nested += [os.path.realpath(p) for p in _safety.reserved_export_roots(conn)]
+    except sqlite3.Error:
+        pass
+    return [p for p in nested if is_within(p, root) and norm(p) != norm(root)]
+
+
+class _Ctx:
+    """Everything a run needs to know about the archive (after root + boundary checks)."""
+
+    def __init__(self, row, root, uuid, root_identity, forbidden):
+        self.row, self.root, self.uuid, self.root_identity, self.forbidden = row, root, uuid, root_identity, forbidden
+
+
+def _archive(conn, archive_id, settings) -> _Ctx:
     row = conn.execute("SELECT * FROM managed_archives WHERE id=?", (archive_id,)).fetchone()
     if row is None:
         raise KeyError(archive_id)
+    uuid = _archive_uuid(conn, row)
     try:
-        return row, _check_root(row)
+        root = _check_root(row)
     except (OSError, SafetyError, ValueError) as exc:
         with transaction(conn):
             conn.execute("UPDATE managed_archives SET status='offline' WHERE id=?", (archive_id,))
         raise SyncRefused(f"Archive is offline or its root changed: {exc}") from exc
+    forbidden = _boundaries(conn, settings, archive_id, root)
+    return _Ctx(row, root, uuid, _root_identity(row), forbidden)
+
+
+# ----------------------------------------------------------------------------------------------- journal
+def _parse_record(line: bytes):
+    try:
+        event = json.loads(line.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return None
+    return event if isinstance(event, dict) else None
 
 
 class _Journal:
-    def __init__(self, handle, archive_id):
-        self.handle, self.archive_id = handle, archive_id
+    def __init__(self, handle, archive_id, uuid, root_identity):
+        self.handle, self.archive_id, self.uuid, self.root_identity = handle, archive_id, uuid, root_identity
 
     def write(self, event):
-        _journal(self.handle, {"archive_id": self.archive_id, "at": utcnow()} | event)
+        _journal(self.handle, {"archive_id": self.archive_id, "archive_uuid": self.uuid,
+                               "root_identity": self.root_identity, "at": utcnow()} | event)
+
+    def bound(self, event) -> bool:
+        return event.get("archive_uuid") == self.uuid and event.get("root_identity") == self.root_identity
 
     def records(self):
+        """Yield every record. A malformed record is tolerated only as the torn LAST line (crash mid-write);
+        it is then terminated and marked with a ``torn_repaired`` record so later reads accept it. Any other
+        malformed record raises _JournalCorrupt."""
         handle = self.handle
         handle.seek(0)
         buffer = b""
+        bad = None
+        number = 0
         while chunk := handle.read(1 << 20):
             buffer += chunk
             *lines, buffer = buffer.split(b"\n")
             for line in lines:
-                try:
-                    event = json.loads(line)
-                except (ValueError, UnicodeError):
+                number += 1
+                event = _parse_record(line)
+                if bad is not None:
+                    if event is None or event.get("event") != "torn_repaired":
+                        raise _JournalCorrupt(f"Archive journal record {bad} is malformed; refusing to continue")
+                    bad = None
                     continue
-                if isinstance(event, dict):
-                    yield event
+                if event is None:
+                    bad = number
+                    continue
+                if event.get("event") == "torn_repaired":
+                    continue
+                yield event
+        if bad is not None:
+            raise _JournalCorrupt(f"Archive journal record {bad} is malformed; refusing to continue")
         handle.seek(0, os.SEEK_END)
-        if buffer:   # torn final record (crash mid-write): ignore it, keep later records parseable
-            handle.write(b"\n")
+        if buffer:   # torn final record: terminate it and mark it, keeping later records parseable
+            marker = json.dumps({"archive_id": self.archive_id, "archive_uuid": self.uuid,
+                                 "root_identity": self.root_identity, "at": utcnow(), "event": "torn_repaired",
+                                 "bytes": len(buffer)}).encode("utf-8")
+            record = b"\n" + marker + b"\n"
+            if handle.write(record) != len(record):
+                raise OSError("Incomplete write to archive journal")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+
+def journal_path(settings, uuid) -> Path:
+    return Path(settings.data_dir) / "archives" / str(UUID(str(uuid))) / "journal.jsonl"
 
 
 @contextmanager
-def _open_journal(settings, archive_id):
+def _open_journal(settings, ctx_or_id, uuid=None, root_identity=None):
+    if isinstance(ctx_or_id, _Ctx):
+        archive_id, uuid, root_identity = ctx_or_id.row["id"], ctx_or_id.uuid, ctx_or_id.root_identity
+    else:
+        archive_id = ctx_or_id
     data = Path(settings.data_dir)
-    directory = data / "archives" / str(int(archive_id))
-    assert_app_owned(directory, data)
-    with guarded_directory(directory, create=True):
-        with _open_manifest(directory / "journal.jsonl", directory, allow_append=True) as handle:
-            yield _Journal(handle, archive_id)
+    path = journal_path(settings, uuid)
+    assert_app_owned(path.parent, data)
+    from ..export.paths import guarded_directory
+    with guarded_directory(path.parent, create=True):
+        with _open_manifest(path, path.parent, allow_append=True) as handle:
+            yield _Journal(handle, archive_id, uuid, root_identity)
 
 
 # ------------------------------------------------------------------------------------------- run state
 class _Run:
-    def __init__(self, conn, ctx, settings, archive, root, journal, plan_id=None):
+    def __init__(self, conn, ctx, settings, actx: _Ctx, journal, plan_id=None):
         self.conn, self.ctx, self.settings = conn, ctx, settings
-        self.archive, self.archive_id, self.root, self.journal = archive, archive["id"], root, journal
+        self.archive, self.archive_id, self.root, self.journal = actx.row, actx.row["id"], actx.root, journal
+        self.root_identity = actx.root_identity
+        self.forbidden = actx.forbidden
         self.plan_id = plan_id
         self.chunk = max(64 * 1024, min(8 * 1024 * 1024, settings.prefs.hash_chunk_bytes))
         self.errors: list[dict] = []
         self.bytes = 0
-        forbidden = [settings.data_dir]
-        forbidden += [os.path.realpath(r[0]) for r in conn.execute(
-            "SELECT root FROM managed_archives WHERE id<>?", (self.archive_id,))]
-        forbidden += [os.path.realpath(r[0]) for r in conn.execute("SELECT path FROM sources")]
-        self.forbidden = [p for p in forbidden if is_within(p, root) and norm(p) != norm(root)]
 
     def log(self, event):
         self.journal.write(({"plan_id": self.plan_id} if self.plan_id else {}) | event)
@@ -284,14 +479,44 @@ class _Run:
         if self.ctx is not None:
             self.ctx.error(path, "archive_sync", message)
 
+    # -- root
+    def root_intact(self) -> bool:
+        try:
+            info = self.root.lstat()
+            return (not is_reparse(info) and stat.S_ISDIR(info.st_mode)
+                    and list(directory_identity(self.root)) == list(self.root_identity))
+        except OSError:
+            return False
+
+    def require_root(self):
+        if not self.root_intact():
+            raise _RootChanged("The archive root changed or went offline during the run; stopped")
+
+    def pinned(self, *paths, create=False):
+        return pinned_tree(self.root, *paths, root_identity=self.root_identity, create=create)
+
+    def move(self, src, dst, identity, blake3_hex):
+        return list(move_managed_file(self.root, src, dst, identity=identity, blake3_hex=blake3_hex,
+                                      root_identity=self.root_identity))
+
+    # -- paths
     def path(self, rel, *, quarantine=False) -> Path:
         relative = _rel(rel)
-        reserved = relative.parts[0].casefold() == QUARANTINE_DIR
-        if reserved != quarantine or relative.name.casefold().startswith(STAGE_PREFIX):
-            raise SafetyError(f"Reserved archive path not allowed here: {rel!r}")
+        for index, part in enumerate(relative.parts):
+            folded = part.casefold()
+            if folded.startswith(STAGE_PREFIX) or (folded == QUARANTINE_DIR and not (quarantine and index == 0)):
+                raise SafetyError(f"Reserved archive path not allowed here: {rel!r}")
+        if quarantine and relative.parts[0].casefold() != QUARANTINE_DIR:
+            raise SafetyError(f"Not a quarantine path: {rel!r}")
         path = Path(os.path.abspath(self.root / relative))
+        if len(str(path)) > MAX_PATH:
+            raise SafetyError(f"Path would exceed the Windows MAX_PATH limit ({MAX_PATH} characters): {path}")
         self.inside(path)
         return path
+
+    def stage_room(self, target: Path):
+        if len(str(target.parent)) + 1 + _STAGE_NAME_LEN > MAX_PATH:
+            raise SafetyError(f"The staging file for {target} would exceed the Windows MAX_PATH limit ({MAX_PATH})")
 
     def inside(self, path) -> None:
         if norm(path) == norm(self.root) or not is_within(path, self.root):
@@ -318,21 +543,25 @@ class _Run:
             raise SafetyError(f"Archive entry {entry_id} does not belong to this archive")
         return row
 
-    def pin_entry(self, entry, path):
+    def pin_entry(self, entry, path, identity=None):
         """Cheap pre-check (identity, plain single-link file, final path); full BLAKE3 happens in the move."""
+        expected = identity if identity is not None else _identity(entry)
         try:
             _check_components(self.root, path)
             with open_managed_file(path) as handle:
-                return list(check_managed_file(handle, path, identity=_identity(entry)))
+                return list(check_managed_file(handle, path, identity=expected))
         except FileNotFoundError:
+            self.require_root()
             raise _Precondition(f"Archive file is missing: {path}", entry["id"], "missing") from None
         except SafetyError as exc:
             if "Unsafe directory" in str(exc):
                 raise
             raise _Precondition(f"Archive file changed outside the app: {exc}", entry["id"], "modified") from None
 
-    def classify(self, entry, path, identity):
-        status, _ = _probe(path, identity, entry["blake3"])
+    def classify(self, entry, path, identity, blake3_hex=None):
+        if not self.root_intact():
+            return None
+        status, _ = _probe(path, identity, blake3_hex or entry["blake3"])
         return {"missing": "missing", "mismatch": "modified"}.get(status)
 
     def source(self, op):
@@ -353,43 +582,62 @@ class _Run:
         raise _Precondition("No indexed source file with the planned content is available")
 
     # ---------------------------------------------------------------------------------------- steps
+    def commit(self, txn, effect, *, stale_message):
+        """Record ``effect`` durably, then retire the intent. A DB failure leaves the intent unresolved."""
+        try:
+            outcome = _apply(self.conn, effect)
+            if outcome == "stale":
+                outcome = _apply(self.conn, _stale_effect(effect, stale_message))
+        except (sqlite3.Error, SafetyError) as exc:
+            try:
+                self.log({"txn": txn, "event": "db_error", "error": str(exc)})
+            except OSError:
+                pass
+            raise _NotDurable(f"The database update for a verified file change failed ({exc}); the journal keeps "
+                              f"the step for recovery") from exc
+        self.log({"txn": txn, "event": "committed", "outcome": outcome})
+        return outcome
+
     def step(self, kind, intent, action, done, abort, on_error):
         txn = uuid4().hex
         self.log({"txn": txn, "event": "intent", "kind": kind, **intent, "done_effect": done, "abort_effect": abort})
         try:
             identity = action(txn)
         except JobCancelled:
-            self.log({"txn": txn, "event": "failed", "error": "cancelled"})
-            self.log({"txn": txn, "event": "committed"})
+            self.log({"txn": txn, "event": "failed", "error": "cancelled", "effect": None})
+            self.log({"txn": txn, "event": "committed", "outcome": "cancelled"})
             raise
         except (OSError, SafetyError, ValueError) as exc:
-            self.log({"txn": txn, "event": "failed", "error": str(exc)})
+            if not self.root_intact():   # outcome unknown while the root is away: keep the intent for recovery
+                self.log({"txn": txn, "event": "suspended", "error": str(exc)})
+                raise _RootChanged(f"The archive root changed or went offline during a step: {exc}") from exc
             effect = exc.effect if isinstance(exc, _StepFailure) else on_error(exc)
-            _apply(self.conn, effect)
-            self.log({"txn": txn, "event": "committed"})
+            self.log({"txn": txn, "event": "failed", "error": str(exc), "effect": effect})
+            self.commit(txn, effect, stale_message=f"Step failed: {exc}")
             return False, str(exc)
-        self.log({"txn": txn, "event": "done", "identity": identity})
-        try:
-            _apply(self.conn, _fill(done, identity))
-        except sqlite3.Error as exc:
-            message = f"File change verified but the database update failed ({exc}); run verify"
-            if abort and abort.get("op"):
-                _apply(self.conn, {"op": [abort["op"][0], "failed", message]})
-            self.log({"txn": txn, "event": "db_error", "error": str(exc)})
-            self.log({"txn": txn, "event": "committed"})
-            return False, message
-        self.log({"txn": txn, "event": "committed"})
-        return True, None
+        filled = _fill(done, identity)
+        self.log({"txn": txn, "event": "done", "identity": identity, "effect": filled})
+        outcome = self.commit(txn, filled, stale_message="File change verified but the database rows changed "
+                                                         "meanwhile; run verify")
+        if outcome == "applied" or outcome == "present":
+            return True, None
+        return False, "File change verified but the database rows changed meanwhile; run verify"
 
     def move_entry(self, entry, src, dst, new_rel, new_state, *, op_id=None, op_from=None, op_to=None,
-                   fail_status="failed", fail_prefix=""):
+                   fail_status="failed", fail_prefix="", identity=None, blake3_hex=None, extra_set=None,
+                   result=None):
         """Journaled identity-pinned, hash-verified, no-replace move of one owned entry file."""
-        identity = self.pin_entry(entry, src)
+        self.require_root()
+        identity = self.pin_entry(entry, src, identity)
+        digest = blake3_hex or entry["blake3"]
         self.fs_free(dst)
         guard_op = [op_id, op_from] if op_id else None
         done = {"guard_entries": [[entry["id"], entry["state"], entry["rel_path"]]], "guard_op": guard_op,
-                "entries": [{"id": entry["id"], "set": {"rel_path": new_rel, "state": new_state, "identity": identity}}],
+                "entries": [{"id": entry["id"], "set": {"rel_path": new_rel, "state": new_state, "identity": identity,
+                                                        **(extra_set or {})}}],
                 "op": [op_id, op_to, None] if op_id else None}
+        if result is not None and op_id:
+            done["result"] = result
         abort = {"guard_op": guard_op,
                  "op": [op_id, fail_status, fail_prefix + "Interrupted before the change; file untouched"]
                  if op_id else None}
@@ -398,26 +646,27 @@ class _Run:
             message = (f"Destination already exists and was not overwritten: {dst}"
                        if isinstance(exc, FileExistsError) else str(exc))
             effect = {"guard_op": guard_op, "op": [op_id, fail_status, fail_prefix + message] if op_id else None}
-            state = self.classify(entry, src, identity) if not isinstance(exc, FileExistsError) else None
+            state = self.classify(entry, src, identity, digest) if not isinstance(exc, FileExistsError) else None
             if state:
                 effect["entries"] = [{"id": entry["id"], "set": {"state": state}}]
             return effect
 
         def action(_txn):
-            return list(move_managed_file(self.root, src, dst, identity=identity, blake3_hex=entry["blake3"]))
+            return self.move(src, dst, identity, digest)
 
         intent = {"op_id": op_id, "entry_id": entry["id"], "src": str(src), "dst": str(dst),
-                  "identity": identity, "blake3": entry["blake3"]}
+                  "identity": identity, "blake3": digest}
         return self.step("move", intent, action, done, abort, on_error)
 
     @contextmanager
-    def staged_copy(self, txn, source, source_root, target_dir, blake3_hex, size):
-        """Exclusive staged copy of a verified source into ``target_dir`` (BLAKE3 checked while copying and
-        re-read from the stage). Yields the open stage; removes it on failure unless published or kept."""
-        ensure_managed_dir(self.root, target_dir)
+    def staged_copy(self, txn, source, source_root, target, blake3_hex, size, *also_pinned):
+        """Exclusive staged copy of a verified source next to ``target`` (BLAKE3 checked while copying and
+        re-read from the stage), with the root and every directory to the target (and ``also_pinned``) pinned
+        for the whole step. Yields the open stage; removes it on failure unless published or kept."""
+        target_dir = target.parent
         self.inside(target_dir / "x")
-        with guarded_directory(target_dir):
-            stage = target_dir / f"{STAGE_PREFIX}{uuid4().hex}"
+        stage = target_dir / f"{STAGE_PREFIX}{uuid4().hex}"
+        with self.pinned(stage, target, *also_pinned, create=True):
             with open_source_readonly(source) as src:
                 actual = file_final_path(src)
                 info = os.fstat(src.fileno())
@@ -455,16 +704,16 @@ class _Run:
     def remove_stage(self, stage, identity):
         """Remove an orphaned app staging file left by a crash, only if its identity matches the journal."""
         stage = Path(stage)
+        if not stage.name.startswith(STAGE_PREFIX):
+            return False
         try:
             UUID(hex=stage.name.removeprefix(STAGE_PREFIX))
         except ValueError:
             return False
-        if not stage.name.startswith(STAGE_PREFIX):
-            return False
         self.inside(stage)
         try:
             _check_components(self.root, stage)
-            with guarded_directory(stage.parent), open_export_stage(stage) as handle:
+            with self.pinned(stage), open_export_stage(stage) as handle:
                 if list(file_identity(handle)) != list(identity or []):
                     return False
                 remove_export_stage(handle, stage)
@@ -492,28 +741,37 @@ class _Stage:
             run.report(None, str(self.path), f"Could not remove staging file: {exc}")
 
 
+def _name_set(op):
+    digest = op["name_digest"] if "name_digest" in op.keys() else None
+    return {"name_digest": digest} if digest is not None else {}
+
+
 # ----------------------------------------------------------------------------------------- op handlers
 def _do_copy(run: _Run, op, entry, target_rel):
     target = run.path(target_rel)
+    run.stage_room(target)
     run.db_free(target_rel, entry["id"] if entry else None)
     run.fs_free(target)
     source, source_root = run.source(op)
     guard_op = [op["id"], "pending"]
+    names = _name_set(op)
     if entry is not None:
         done = {"guard_op": guard_op, "guard_entries": [[entry["id"], entry["state"], entry["rel_path"]]],
                 "entries": [{"id": entry["id"], "set": {
                     "rel_path": target_rel, "state": "active", "blake3": op["blake3"], "size": op["size"],
-                    "identity": "@identity", "content_id": op["content_id"], "file_id": op["file_id"]}}]}
+                    "identity": "@identity", "content_id": op["content_id"], "file_id": op["file_id"], **names}}]}
     else:
         done = {"guard_op": guard_op, "insert": [{
             "archive_id": run.archive_id, "content_id": op["content_id"], "file_id": op["file_id"],
             "rel_path": target_rel, "blake3": op["blake3"], "size": op["size"], "identity": "@identity",
-            "state": "active", "origin": "sync"}]}
+            "state": "active", "origin": "sync", "name_digest": names.get("name_digest")}]}
     done["op"] = [op["id"], "done", None]
+    done["result"] = {"kind": "copy", "entry_id": entry["id"] if entry is not None else "@new_id",
+                      "to_rel": target_rel, "identity": "@identity", "blake3": op["blake3"]}
     abort = {"guard_op": guard_op, "op": [op["id"], "failed", "Interrupted before the copy was published"]}
 
     def action(txn):
-        with run.staged_copy(txn, source, source_root, target.parent, op["blake3"], op["size"]) as holder:
+        with run.staged_copy(txn, source, source_root, target, op["blake3"], op["size"]) as holder:
             run.publish(holder, target)
             run.bytes += op["size"]
             return holder.identity
@@ -534,6 +792,7 @@ def _do_replace(run: _Run, op, entry):
     old_rel = entry["rel_path"]
     target_rel = op["to_rel"] or old_rel
     old, target = run.path(old_rel), run.path(target_rel)
+    run.stage_room(target)
     qrel = quarantine_rel(run.plan_id, old_rel)
     qpath = run.path(qrel, quarantine=True)
     if rel_key(target_rel) != rel_key(old_rel):
@@ -548,19 +807,24 @@ def _do_replace(run: _Run, op, entry):
             "entries": [old_quarantined],
             "insert": [{"archive_id": run.archive_id, "content_id": op["content_id"], "file_id": op["file_id"],
                         "rel_path": target_rel, "blake3": op["blake3"], "size": op["size"], "identity": "@identity",
-                        "state": "active", "origin": "sync"}],
-            "op": [op["id"], "done", None]}
+                        "state": "active", "origin": "sync", "name_digest": _name_set(op).get("name_digest")}],
+            "op": [op["id"], "done", None],
+            "result": {"kind": "replace",
+                       "old": {"entry_id": entry["id"], "from_rel": old_rel, "to_rel": qrel, "identity": identity,
+                               "blake3": entry["blake3"]},
+                       "new": {"entry_id": "@new_id", "to_rel": target_rel, "identity": "@identity",
+                               "blake3": op["blake3"]}}}
     abort = {"guard_op": guard_op, "op": [op["id"], "failed", "Interrupted before the replacement; old file kept"]}
 
     def action(txn):
-        with run.staged_copy(txn, source, source_root, target.parent, op["blake3"], op["size"]) as holder:
-            move_managed_file(run.root, old, qpath, identity=identity, blake3_hex=entry["blake3"])
+        with run.staged_copy(txn, source, source_root, target, op["blake3"], op["size"], old, qpath) as holder:
+            run.move(old, qpath, identity, entry["blake3"])
             run.log({"txn": txn, "event": "quarantined", "qpath": str(qpath)})
             try:
                 run.publish(holder, target)
             except (OSError, SafetyError) as exc:
                 try:
-                    move_managed_file(run.root, qpath, old, identity=identity, blake3_hex=entry["blake3"])
+                    run.move(qpath, old, identity, entry["blake3"])
                 except (OSError, SafetyError) as exc2:
                     holder.keep = not holder.published
                     message = (f"Replace failed ({exc}) and the old file could not be moved back ({exc2}); "
@@ -590,7 +854,13 @@ def _do_replace(run: _Run, op, entry):
     return run.step("replace", intent, action, done, abort, on_error)
 
 
+def _move_result(entry, new_rel):
+    return {"kind": "move", "entry_id": entry["id"], "from_rel": entry["rel_path"], "to_rel": new_rel,
+            "identity": "@identity", "blake3": entry["blake3"]}
+
+
 def _execute_op(run: _Run, op):
+    run.require_root()
     kind = op["op"]
     entry = run.entry(op["entry_id"]) if op["entry_id"] else None
     if kind in ("conflict", "noop"):
@@ -606,18 +876,20 @@ def _execute_op(run: _Run, op):
         raise _Precondition(f"{kind} op without an archive entry")
     if op["from_rel"] and kind != "restore" and rel_key(op["from_rel"]) != rel_key(entry["rel_path"]):
         raise _Precondition("Entry path changed since planning")
+    common = dict(op_id=op["id"], op_from="pending", op_to="done")
     if kind in ("move", "rename"):
         if entry["state"] != "active":
             raise _Precondition(f"Entry is {entry['state']}, not active")
         src, dst = run.path(entry["rel_path"]), run.path(op["to_rel"])
         run.db_free(op["to_rel"], entry["id"])
-        return run.move_entry(entry, src, dst, op["to_rel"], "active", op_id=op["id"], op_from="pending", op_to="done")
+        return run.move_entry(entry, src, dst, op["to_rel"], "active", extra_set=_name_set(op),
+                              result=_move_result(entry, op["to_rel"]), **common)
     if kind == "quarantine":
         if entry["state"] not in ("active",):
             raise _Precondition(f"Entry is {entry['state']}, not active")
         qrel = quarantine_rel(run.plan_id, entry["rel_path"])
         src, dst = run.path(entry["rel_path"]), run.path(qrel, quarantine=True)
-        return run.move_entry(entry, src, dst, qrel, "quarantined", op_id=op["id"], op_from="pending", op_to="done")
+        return run.move_entry(entry, src, dst, qrel, "quarantined", result=_move_result(entry, qrel), **common)
     if kind == "restore":
         if entry["state"] == "missing":
             return _do_copy(run, op, entry, op["to_rel"] or entry["rel_path"])
@@ -626,7 +898,8 @@ def _execute_op(run: _Run, op):
         target_rel = op["to_rel"] or original_rel(entry["rel_path"])
         src, dst = run.path(entry["rel_path"], quarantine=True), run.path(target_rel)
         run.db_free(target_rel, entry["id"])
-        return run.move_entry(entry, src, dst, target_rel, "active", op_id=op["id"], op_from="pending", op_to="done")
+        return run.move_entry(entry, src, dst, target_rel, "active", extra_set=_name_set(op),
+                              result=_move_result(entry, target_rel), **common)
     if kind == "replace":
         return _do_replace(run, op, entry)
     raise _Precondition(f"Unknown op kind {kind!r}")
@@ -638,9 +911,47 @@ def _fail_op(run: _Run, op, message, entry_id=None, entry_state=None, status="fa
         effect["entries"] = [{"id": entry_id, "set": {"state": entry_state}}]
     try:
         _apply(run.conn, effect)
-    except sqlite3.Error:
+    except (sqlite3.Error, SafetyError):
         _apply(run.conn, {"op": [op["id"], status, message]})
     run.report(op["id"], op["to_rel"] or op["from_rel"], message)
+
+
+# ------------------------------------------------------------------------------------------- approval
+def freeze_approval(conn, plan_id) -> dict:
+    """Job params for executing ``plan_id`` exactly as currently previewed: token, state digest and the ids
+    of the selected pending ops. The worker executes only these ids and refuses if anything changed."""
+    plan = conn.execute("SELECT * FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()
+    if plan is None:
+        raise KeyError(plan_id)
+    ids = [r[0] for r in conn.execute("SELECT id FROM archive_sync_ops WHERE plan_id=? AND selected=1 "
+                                      "AND status='pending' ORDER BY seq,id", (plan_id,))]
+    return {"plan_id": plan_id, "token": plan["token"], "state_digest": plan["state_digest"], "op_ids": ids}
+
+
+def _check_approval(conn, plan, approval) -> list[int]:
+    if not isinstance(approval, dict):
+        raise SyncRefused("The sync job carries no frozen approval (token, op ids, state digest)")
+    token, digest, op_ids = approval.get("token"), approval.get("state_digest"), approval.get("op_ids")
+    if not isinstance(token, str) or not hmac.compare_digest(token.encode(), str(plan["token"]).encode()):
+        raise SyncRefused("The plan token no longer matches the approved one")
+    if not isinstance(digest, str) or digest != plan["state_digest"]:
+        raise SyncRefused("The plan's state digest no longer matches the approved one")
+    if not isinstance(op_ids, list) or not all(isinstance(i, int) and not isinstance(i, bool) for i in op_ids):
+        raise SyncRefused("The approved op list is missing or invalid")
+    frozen = set(op_ids)
+    rows = {r["id"]: r for r in conn.execute(
+        "SELECT id,selected,status FROM archive_sync_ops WHERE plan_id=? AND id IN (SELECT value FROM json_each(?))",
+        (plan["id"], json.dumps(sorted(frozen))))}
+    if set(rows) != frozen:
+        raise SyncRefused("The approved ops do not all belong to this plan")
+    live = {r[0] for r in conn.execute(
+        "SELECT id FROM archive_sync_ops WHERE plan_id=? AND selected=1 AND status='pending'", (plan["id"],))}
+    frozen_pending = {i for i, r in rows.items() if r["status"] == "pending"}
+    if any(r["status"] == "postponed" or not r["selected"] for r in rows.values()) or live != frozen_pending:
+        raise SyncRefused("The plan's op selection changed after it was approved; review and approve again")
+    if plan["state"] == "previewed" and frozen_pending != frozen:
+        raise SyncRefused("Approved ops are no longer pending; review and approve again")
+    return sorted(frozen_pending)
 
 
 # --------------------------------------------------------------------------------------------- execute
@@ -680,17 +991,24 @@ def _finish(run: _Run, plan_id, state):
     return state
 
 
-def execute_plan(conn, plan_id, ctx, settings) -> dict:
-    """Execute exactly the plan's selected pending ops in seq order (job kind ``archive_sync``)."""
+def _require_resolved(report):
+    if report["unresolved"]:
+        raise SyncRefused(f"{report['unresolved']} journaled archive step(s) could not be resolved yet "
+                          f"({report.get('error') or 'files locked or unreadable'}); nothing was changed")
+
+
+def execute_plan(conn, plan_id, ctx, settings, approval=None) -> dict:
+    """Execute exactly the approved (frozen) pending ops of the plan in seq order (job kind ``archive_sync``).
+    ``approval`` = ``{token, state_digest, op_ids}`` as frozen at enqueue (``freeze_approval``)."""
     plan = conn.execute("SELECT * FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()
     if plan is None:
         raise KeyError(plan_id)
     archive_id = plan["archive_id"]
     job_id = getattr(ctx, "job_id", 0) or None
-    with _archive_lock(archive_id):
-        archive, root = _archive(conn, archive_id)
-        with _open_journal(settings, archive_id) as journal:
-            _recover_locked(conn, archive, root, journal, settings)
+    with _archive_lock(archive_id), _durable(conn):
+        actx = _archive(conn, archive_id, settings)
+        with _open_journal(settings, actx) as journal:
+            _require_resolved(_recover_locked(conn, actx, journal, settings))
             with transaction(conn):
                 plan = conn.execute("SELECT * FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()
                 resumable = job_id and plan["job_id"] == job_id and plan["state"] in ("running", "interrupted")
@@ -699,21 +1017,22 @@ def execute_plan(conn, plan_id, ctx, settings) -> dict:
                 if conn.execute("SELECT 1 FROM archive_sync_plans WHERE archive_id=? AND id<>? AND state='running'",
                                 (archive_id, plan_id)).fetchone():
                     raise SyncRefused("Another plan is running for this archive")
+                op_ids = _check_approval(conn, plan, approval)
                 conn.execute("UPDATE archive_sync_plans SET state='running',job_id=?,executed_at=? WHERE id=?",
                              (job_id, utcnow(), plan_id))
                 conn.execute("UPDATE managed_archives SET status='processing' WHERE id=?", (archive_id,))
-            run = _Run(conn, ctx, settings, archive, root, journal, plan_id)
+            run = _Run(conn, ctx, settings, actx, journal, plan_id)
+            frozen = json.dumps(op_ids)
             try:
-                run.log({"event": "run", "kind": "sync", "root": str(root), "job_id": job_id})
-                total = conn.execute("SELECT count(*) FROM archive_sync_ops WHERE plan_id=? AND selected=1 "
-                                     "AND status='pending'", (plan_id,)).fetchone()[0]
-                ctx.progress(done=0, total=total, stage="sync")
+                run.log({"event": "run", "kind": "sync", "root": str(run.root), "job_id": job_id, "ops": len(op_ids)})
+                ctx.progress(done=0, total=len(op_ids), stage="sync")
                 last = (-(1 << 62), 0)
                 while True:
                     rows = conn.execute("""
-                        SELECT * FROM archive_sync_ops WHERE plan_id=? AND selected=1 AND status='pending'
+                        SELECT * FROM archive_sync_ops WHERE plan_id=? AND status='pending'
+                        AND id IN (SELECT value FROM json_each(?))
                         AND (seq>? OR (seq=? AND id>?)) ORDER BY seq,id LIMIT 64
-                    """, (plan_id, last[0], last[0], last[1])).fetchall()
+                    """, (plan_id, frozen, last[0], last[0], last[1])).fetchall()
                     if not rows:
                         break
                     for op in rows:
@@ -723,14 +1042,17 @@ def execute_plan(conn, plan_id, ctx, settings) -> dict:
                             result = _execute_op(run, op)
                             if result and not result[0]:
                                 run.report(op["id"], op["to_rel"] or op["from_rel"], result[1])
+                        except SyncRefused:
+                            raise
                         except _Precondition as exc:
                             _fail_op(run, op, str(exc), exc.entry_id, exc.entry_state)
                         except (OSError, SafetyError, ValueError) as exc:
+                            run.require_root()
                             _fail_op(run, op, str(exc))
                         last = (op["seq"], op["id"])
                         ctx.progress(add_done=1, add_bytes=run.bytes - before, stage="sync")
                     ctx.checkpoint({"plan_id": plan_id, "seq": last[0], "op_id": last[1]})
-            except JobCancelled:
+            except (JobCancelled, SyncRefused):
                 _finish(run, plan_id, "interrupted")
                 raise
             except Exception:
@@ -746,60 +1068,104 @@ def _undo_tag(plan_id):
     return f"{plan_id}-undo"
 
 
+def _expect(entry, rel, state, identity, blake3_hex):
+    if (entry["state"] != state or rel_key(entry["rel_path"]) != rel_key(rel) or entry["blake3"] != blake3_hex
+            or (identity is not None and _identity(entry) is not None and _identity(entry) != list(identity))):
+        raise _Precondition(f"Entry {entry['id']} is no longer exactly where/what this op left it")
+
+
+def _result(op):
+    try:
+        value = json.loads(op["result_json"]) if op["result_json"] else None
+    except ValueError:
+        value = None
+    if not isinstance(value, dict) or "kind" not in value:
+        raise _Precondition("No exact record of this op's outcome; it is not undone automatically")
+    return value
+
+
 def _undo_op(run: _Run, op):
-    """Reverse one completed op. Returns (ok, reason)."""
-    kind = op["op"]
+    """Reverse one completed op using only its recorded exact outcome. Returns (ok, reason)."""
+    run.require_root()
+    result = _result(op)
     guard = dict(op_id=op["id"], op_from="done", op_to="rolled_back", fail_status="done", fail_prefix="Undo skipped: ")
-    if kind in ("move", "rename"):
-        entry = run.entry(op["entry_id"])
-        if entry["state"] != "active" or rel_key(entry["rel_path"]) != rel_key(op["to_rel"]):
-            raise _Precondition("Entry is no longer where this op put it")
-        src, dst = run.path(entry["rel_path"]), run.path(op["from_rel"])
-        run.db_free(op["from_rel"], entry["id"])
-        return run.move_entry(entry, src, dst, op["from_rel"], "active", **guard)
-    if kind == "quarantine":
-        entry = run.entry(op["entry_id"])
-        if entry["state"] != "quarantined":
-            raise _Precondition("Entry is no longer quarantined")
-        back = op["from_rel"] or original_rel(entry["rel_path"])
-        src, dst = run.path(entry["rel_path"], quarantine=True), run.path(back)
-        run.db_free(back, entry["id"])
-        return run.move_entry(entry, src, dst, back, "active", **guard)
-    if kind in ("copy", "restore"):
-        entry = run.entry(op["entry_id"]) if op["entry_id"] else _created_entry(run, op)
-        if entry is None or entry["state"] != "active":
-            raise _Precondition("The entry this op created/restored is no longer active")
-        qrel = quarantine_rel(_undo_tag(run.plan_id), entry["rel_path"])
-        src, dst = run.path(entry["rel_path"]), run.path(qrel, quarantine=True)
-        return run.move_entry(entry, src, dst, qrel, "quarantined", **guard)
+    kind = result["kind"]
+    if kind == "move":
+        entry = run.entry(result["entry_id"])
+        to_q, from_q = _is_quarantine(result["to_rel"]), _is_quarantine(result["from_rel"])
+        _expect(entry, result["to_rel"], "quarantined" if to_q else "active", result["identity"], result["blake3"])
+        src, dst = run.path(result["to_rel"], quarantine=to_q), run.path(result["from_rel"], quarantine=from_q)
+        if not from_q:
+            run.db_free(result["from_rel"], entry["id"])
+        return run.move_entry(entry, src, dst, result["from_rel"], "quarantined" if from_q else "active",
+                              identity=result["identity"], blake3_hex=result["blake3"], **guard)
+    if kind == "copy":
+        entry = run.entry(result["entry_id"])
+        _expect(entry, result["to_rel"], "active", result["identity"], result["blake3"])
+        qrel = quarantine_rel(_undo_tag(run.plan_id), result["to_rel"])
+        src, dst = run.path(result["to_rel"]), run.path(qrel, quarantine=True)
+        return run.move_entry(entry, src, dst, qrel, "quarantined", identity=result["identity"],
+                              blake3_hex=result["blake3"], **guard)
     if kind == "replace":
-        old = run.entry(op["entry_id"])
-        new = _created_entry(run, op)
-        if old["state"] != "quarantined" or new is None or new["state"] != "active":
-            raise _Precondition("Replaced files are no longer in the state this op left them")
-        back = op["from_rel"] or original_rel(old["rel_path"])
-        if rel_key(back) != rel_key(new["rel_path"]):
-            run.db_free(back, old["id"])
-            run.fs_free(run.path(back))
-        new_rel = new["rel_path"]
-        qrel = quarantine_rel(_undo_tag(run.plan_id), new_rel)
-        ok, reason = run.move_entry(new, run.path(new_rel), run.path(qrel, quarantine=True), qrel, "quarantined")
-        if not ok:
-            return ok, reason
-        ok, reason = run.move_entry(old, run.path(old["rel_path"], quarantine=True), run.path(back), back,
-                                    "active", **guard)
-        if not ok:   # put the new representative back so the archive is as before the undo attempt
-            moved = run.entry(new["id"])
-            run.move_entry(moved, run.path(qrel, quarantine=True), run.path(new_rel), new_rel, "active")
-        return ok, reason
-    raise _Precondition(f"{kind} ops are not reversible")
+        return _undo_replace(run, op, result)
+    raise _Precondition(f"{op['op']} ops are not reversible")
 
 
-def _created_entry(run: _Run, op):
-    return run.conn.execute("""
-        SELECT * FROM archive_entries WHERE archive_id=? AND rel_key=? AND blake3=? AND state='active'
-        ORDER BY id DESC LIMIT 1
-    """, (run.archive_id, rel_key(op["to_rel"] or ""), op["blake3"])).fetchone()
+def _undo_replace(run: _Run, op, result):
+    """One journaled, recoverable step: new representative -> undo quarantine, old file -> back. The old file
+    is verified intact in quarantine (identity + BLAKE3) before the new one is touched."""
+    old_r, new_r = result["old"], result["new"]
+    old, new = run.entry(old_r["entry_id"]), run.entry(new_r["entry_id"])
+    _expect(old, old_r["to_rel"], "quarantined", old_r["identity"], old_r["blake3"])
+    _expect(new, new_r["to_rel"], "active", new_r["identity"], new_r["blake3"])
+    back = old_r["from_rel"]
+    old_q, new_path, back_path = (run.path(old_r["to_rel"], quarantine=True), run.path(new_r["to_rel"]),
+                                  run.path(back))
+    undo_qrel = quarantine_rel(_undo_tag(run.plan_id), new_r["to_rel"])
+    undo_q = run.path(undo_qrel, quarantine=True)
+    if rel_key(back) != rel_key(new_r["to_rel"]):
+        run.db_free(back, old["id"])
+        run.fs_free(back_path)
+    run.fs_free(undo_q)
+    status, _ = _probe(old_q, old_r["identity"], old_r["blake3"])
+    if status != "ok":
+        raise _Precondition(f"The replaced file is no longer intact in quarantine ({status}); nothing changed")
+    new_ident = run.pin_entry(new, new_path, new_r["identity"])
+    guard_op = [op["id"], "done"]
+    done = {"guard_op": guard_op,
+            "guard_entries": [[new["id"], "active", new["rel_path"]], [old["id"], "quarantined", old["rel_path"]]],
+            "entries": [{"id": new["id"], "set": {"rel_path": undo_qrel, "state": "quarantined"}},
+                        {"id": old["id"], "set": {"rel_path": back, "state": "active"}}],
+            "op": [op["id"], "rolled_back", None]}
+    abort = {"guard_op": guard_op, "op": [op["id"], "done", "Undo skipped: interrupted; nothing changed"]}
+
+    def action(txn):
+        run.move(new_path, undo_q, new_ident, new_r["blake3"])
+        run.log({"txn": txn, "event": "new_moved"})
+        try:
+            run.move(old_q, back_path, old_r["identity"], old_r["blake3"])
+        except (OSError, SafetyError) as exc:
+            try:
+                run.move(undo_q, new_path, new_ident, new_r["blake3"])
+            except (OSError, SafetyError) as exc2:
+                message = (f"Undo skipped: the old file could not be moved back ({exc}) and the new one could not be "
+                           f"put back ({exc2}); both kept in quarantine: {old_q}, {undo_q}")
+                raise _StepFailure(message, {
+                    "guard_op": guard_op,
+                    "entries": [{"id": new["id"], "set": {"rel_path": undo_qrel, "state": "quarantined"}}],
+                    "op": [op["id"], "done", message]}) from exc
+            raise _StepFailure(f"Undo skipped: the old file could not be moved back ({exc}); nothing changed",
+                               {"guard_op": guard_op, "op": [op["id"], "done", f"Undo skipped: {exc}"]}) from exc
+        return None
+
+    def on_error(exc):
+        return {"guard_op": guard_op, "op": [op["id"], "done", f"Undo skipped: {exc}"]}
+
+    intent = {"op_id": op["id"], "new_id": new["id"], "old_id": old["id"], "new_path": str(new_path),
+              "undo_q": str(undo_q), "undo_qrel": undo_qrel, "old_q": str(old_q), "old_qrel": old["rel_path"],
+              "back": str(back_path), "back_rel": back, "new_identity": new_ident, "new_blake3": new_r["blake3"],
+              "old_identity": old_r["identity"], "old_blake3": old_r["blake3"]}
+    return run.step("replace_undo", intent, action, done, abort, on_error)
 
 
 def undo_plan(conn, plan_id, ctx, settings) -> dict:
@@ -808,17 +1174,17 @@ def undo_plan(conn, plan_id, ctx, settings) -> dict:
     if plan is None:
         raise KeyError(plan_id)
     archive_id = plan["archive_id"]
-    with _archive_lock(archive_id):
-        archive, root = _archive(conn, archive_id)
-        with _open_journal(settings, archive_id) as journal:
-            _recover_locked(conn, archive, root, journal, settings)
+    with _archive_lock(archive_id), _durable(conn):
+        actx = _archive(conn, archive_id, settings)
+        with _open_journal(settings, actx) as journal:
+            _require_resolved(_recover_locked(conn, actx, journal, settings))
             plan = conn.execute("SELECT * FROM archive_sync_plans WHERE id=?", (plan_id,)).fetchone()
             if plan["state"] not in ("completed", "failed", "interrupted"):
                 raise SyncRefused(f"Plan {plan_id} is {plan['state']}; only an executed plan can be undone")
             if conn.execute("SELECT 1 FROM archive_sync_plans WHERE archive_id=? AND state='running'",
                             (archive_id,)).fetchone():
                 raise SyncRefused("Another plan is running for this archive")
-            run = _Run(conn, ctx, settings, archive, root, journal, plan_id)
+            run = _Run(conn, ctx, settings, actx, journal, plan_id)
             run.log({"event": "run", "kind": "undo"})
             with transaction(conn):
                 conn.execute("UPDATE managed_archives SET status='processing' WHERE id=?", (archive_id,))
@@ -840,11 +1206,14 @@ def undo_plan(conn, plan_id, ctx, settings) -> dict:
                         cursor = (op["seq"], op["id"])
                         try:
                             ok, reason = _undo_op(run, op)
+                        except SyncRefused:
+                            raise
                         except _Precondition as exc:
                             ok, reason = False, str(exc)
                             if exc.entry_id and exc.entry_state:
                                 _apply(conn, {"entries": [{"id": exc.entry_id, "set": {"state": exc.entry_state}}]})
-                        except (OSError, SafetyError, ValueError) as exc:
+                        except (OSError, SafetyError, ValueError, KeyError, TypeError) as exc:
+                            run.require_root()
                             ok, reason = False, str(exc)
                         if ok:
                             rolled += 1
@@ -876,11 +1245,11 @@ def restore_entry(conn, entry_id, settings) -> dict:
     if row is None:
         raise KeyError(entry_id)
     archive_id = row["archive_id"]
-    with _archive_lock(archive_id):
-        archive, root = _archive(conn, archive_id)
-        with _open_journal(settings, archive_id) as journal:
-            _recover_locked(conn, archive, root, journal, settings)
-            run = _Run(conn, None, settings, archive, root, journal)
+    with _archive_lock(archive_id), _durable(conn):
+        actx = _archive(conn, archive_id, settings)
+        with _open_journal(settings, actx) as journal:
+            _require_resolved(_recover_locked(conn, actx, journal, settings))
+            run = _Run(conn, None, settings, actx, journal)
             entry = run.entry(entry_id)
             if entry["state"] != "quarantined":
                 return {"status": "refused", "entry_id": entry_id, "error": f"Entry is {entry['state']}, not quarantined"}
@@ -908,23 +1277,55 @@ def restore_entry(conn, entry_id, settings) -> dict:
 
 
 # -------------------------------------------------------------------------------------------- recovery
+def _empty_report(archive_id):
+    return {"archive_id": archive_id, "offline": False, "interrupted_plans": [], "reconciled": [], "conflicts": [],
+            "stages_removed": [], "uncertain": [], "unresolved": 0, "pending": [], "ignored": 0, "error": None}
+
+
 def recover(conn, archive_id, settings) -> dict:
     """Reconcile unfinished journal steps of one archive with reality (identity + BLAKE3); mark stale running
-    plans interrupted. Safe at startup and before every execute/undo/restore (they call it themselves)."""
+    plans interrupted. Safe at startup and before every execute/undo/restore (they call it themselves).
+
+    ``result["unresolved"]`` > 0 means journaled steps could not be resolved (archive offline, files locked or
+    unreadable, journal unreadable or corrupt): nothing may be planned or executed for the archive until a
+    later ``recover`` resolves them."""
     row = conn.execute("SELECT * FROM managed_archives WHERE id=?", (archive_id,)).fetchone()
     if row is None:
         raise KeyError(archive_id)
-    with _archive_lock(archive_id):
+    with _archive_lock(archive_id), _durable(conn):
         stale = _mark_interrupted(conn, archive_id)
         try:
-            archive, root = _archive(conn, archive_id)
+            actx = _archive(conn, archive_id, settings)
         except SyncRefused as exc:
-            return {"archive_id": archive_id, "offline": True, "error": str(exc), "interrupted_plans": stale,
-                    "reconciled": [], "conflicts": [], "stages_removed": [], "uncertain": []}
-        with _open_journal(settings, archive_id) as journal:
-            report = _recover_locked(conn, archive, root, journal, settings)
+            report = _empty_report(archive_id)
+            report.update(offline=True, error=str(exc), interrupted_plans=stale)
+            _count_offline(conn, row, settings, report)
+            return report
+        try:
+            with _open_journal(settings, actx) as journal:
+                report = _recover_locked(conn, actx, journal, settings)
+        except (OSError, SafetyError, SyncRefused) as exc:
+            report = _empty_report(archive_id)
+            report.update(unresolved=max(1, report["unresolved"]), error=f"Archive journal unreadable: {exc}")
         report["interrupted_plans"] = stale + report["interrupted_plans"]
         return report
+
+
+def _count_offline(conn, row, settings, report):
+    """Archive offline: count unresolved intents without touching anything (journal read-only)."""
+    try:
+        uuid = _archive_uuid(conn, row)
+        path = journal_path(settings, uuid)
+        if not path.exists():
+            return
+        with _open_journal(settings, row["id"], uuid, _root_identity(row)) as journal:
+            pending = _scan(journal, report)
+        report["unresolved"] = len(pending)
+        report["pending"] = [{"txn": t, "kind": r["intent"].get("kind"), "op_id": r["intent"].get("op_id")}
+                             for t, r in pending.items()]
+    except (OSError, SafetyError, SyncRefused, ValueError) as exc:
+        report["unresolved"] = max(1, report["unresolved"])
+        report["error"] = f"{report['error']}; journal unreadable: {exc}"
 
 
 def _mark_interrupted(conn, archive_id):
@@ -939,11 +1340,13 @@ def _mark_interrupted(conn, archive_id):
     return ids
 
 
-def _recover_locked(conn, archive, root, journal, settings):
-    report = {"archive_id": archive["id"], "offline": False, "interrupted_plans": _mark_interrupted(conn, archive["id"]),
-              "reconciled": [], "conflicts": [], "stages_removed": [], "uncertain": []}
+def _scan(journal, report) -> dict[str, dict]:
+    """Uncommitted steps bound to this registration (uuid + root identity); foreign records are counted."""
     pending: dict[str, dict] = {}
     for event in journal.records():
+        if not journal.bound(event):
+            report["ignored"] += 1
+            continue
         txn = event.get("txn")
         if not isinstance(txn, str):
             continue
@@ -954,61 +1357,117 @@ def _recover_locked(conn, archive, root, journal, settings):
                 del pending[txn]
             else:
                 pending[txn][event.get("event")] = event
+    return pending
+
+
+class _Unresolved(Exception):
+    """The step's outcome cannot be determined now (file locked / unreadable); keep the intent."""
+
+
+def _recover_locked(conn, actx: _Ctx, journal, settings):
+    report = _empty_report(actx.row["id"])
+    report["interrupted_plans"] = _mark_interrupted(conn, actx.row["id"])
+    try:
+        pending = _scan(journal, report)
+    except _JournalCorrupt as exc:
+        report.update(unresolved=1, error=str(exc))
+        return report
+    except OSError as exc:
+        report.update(unresolved=1, error=f"Archive journal unreadable: {exc}")
+        return report
     if not pending:
         return report
-    run = _Run(conn, None, settings, archive, root, journal)
+    run = _Run(conn, None, settings, actx, journal)
     for txn, records in pending.items():
         intent = records["intent"]
         run.plan_id = intent.get("plan_id")
         try:
             outcome, effect = _reconcile(run, intent, records, report)
-        except (OSError, SafetyError, ValueError) as exc:
+        except _Unresolved as exc:
+            report["unresolved"] += 1
+            report["pending"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
+                                      "reason": str(exc)})
+            continue
+        except OSError as exc:
+            report["unresolved"] += 1
+            report["pending"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
+                                      "reason": str(exc)})
+            continue
+        except (SafetyError, ValueError, KeyError, TypeError) as exc:
             outcome, effect = "conflict", _conflict(intent, f"Recovery could not verify the step: {exc}")
+        try:
+            applied = _apply(conn, effect)
+            if applied == "stale":
+                _apply(conn, _stale_effect(effect or {}, f"Recovered step ({outcome}) no longer matches the database"))
+                outcome = "conflict"
+        except (sqlite3.Error, SafetyError) as exc:
+            report["unresolved"] += 1
+            report["pending"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
+                                      "reason": f"database: {exc}"})
+            continue
         if outcome == "conflict":
             report["conflicts"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
                                         "entry_id": intent.get("entry_id"),
-                                        "error": (effect.get("op") or [None, None, "conflict"])[2]})
+                                        "error": ((effect or {}).get("op") or [None, None, "conflict"])[2]})
         else:
             report["reconciled"].append({"txn": txn, "kind": intent.get("kind"), "op_id": intent.get("op_id"),
                                          "outcome": outcome})
-        try:
-            _apply(conn, effect)
-        except sqlite3.Error as exc:
-            report["conflicts"].append({"txn": txn, "kind": intent.get("kind"), "error": f"database: {exc}"})
         journal.write({"txn": txn, "event": "recovered", "outcome": outcome})
-        journal.write({"txn": txn, "event": "committed"})
+        journal.write({"txn": txn, "event": "committed", "outcome": outcome})
     if report["conflicts"]:
         with transaction(conn):
-            conn.execute("UPDATE managed_archives SET status='conflicts' WHERE id=?", (archive["id"],))
+            conn.execute("UPDATE managed_archives SET status='conflicts' WHERE id=?", (actx.row["id"],))
     return report
 
 
 def _conflict(intent, message):
     abort = intent.get("abort_effect") or {}
     effect = {"guard_op": abort.get("guard_op"), "op": [abort["op"][0], abort["op"][1], message] if abort.get("op") else None}
-    if intent.get("entry_id"):
-        effect["entries"] = [{"id": intent["entry_id"], "set": {"state": "conflict"}}]
+    ids = [intent[k] for k in ("entry_id", "new_id", "old_id") if intent.get(k)]
+    if ids:
+        effect["entries"] = [{"id": i, "set": {"state": "conflict"}} for i in ids]
     return effect
+
+
+def _probes(*checks):
+    """Probe several (path, identity, digest); any unreadable location makes the step unresolved."""
+    out = []
+    for path, identity, digest in checks:
+        status = _probe(path, identity, digest)[0]
+        if status == "error":
+            raise _Unresolved(f"Cannot examine {path} (locked, access denied or device error)")
+        out.append(status == "ok")
+    return out
 
 
 def _reconcile(run: _Run, intent, records, report):
     kind = intent.get("kind")
     done, abort = intent.get("done_effect"), intent.get("abort_effect")
+    if not run.root_intact():
+        raise _Unresolved("Archive root unavailable")
+    if "done" in records:              # the file change completed and was verified: record it
+        effect = records["done"].get("effect")
+        if effect is None and "effect" not in records["done"]:
+            effect = _fill(done, records["done"].get("identity"))
+        return "completed", effect
+    if "failed" in records and "effect" in records["failed"]:
+        return "failed", records["failed"]["effect"]
     if kind == "move":
         src, dst = Path(intent["src"]), Path(intent["dst"])
         for path in (src, dst):
             run.inside(path)
         identity, digest = intent.get("identity"), intent.get("blake3")
-        if _probe(dst, identity, digest)[0] == "ok":
+        at_dst, at_src = _probes((dst, identity, digest), (src, identity, digest))
+        if at_dst:
             return "completed", _fill(done, identity)
-        if _probe(src, identity, digest)[0] == "ok":
+        if at_src:
             return "rolled_back", abort
         return "conflict", _conflict(intent, f"Recovery found the file neither at {src} nor at {dst}")
     if kind == "copy":
         target = Path(intent["target"])
         run.inside(target)
         staged = records.get("staged")
-        if staged and _probe(target, staged.get("identity"), intent.get("blake3"))[0] == "ok":
+        if staged and _probes((target, staged.get("identity"), intent.get("blake3")))[0]:
             return "completed", _fill(done, staged["identity"])
         _drop_stage(run, records, report)
         return "rolled_back", abort
@@ -1018,15 +1477,15 @@ def _reconcile(run: _Run, intent, records, report):
             run.inside(path)
         identity, digest = intent.get("identity"), intent.get("blake3")
         staged = records.get("staged")
-        new_ok = bool(staged) and _probe(target, staged.get("identity"), intent.get("new_blake3"))[0] == "ok"
-        in_q = _probe(qpath, identity, digest)[0] == "ok"
+        new_ok = bool(staged) and _probes((target, staged.get("identity"), intent.get("new_blake3")))[0]
+        in_q, at_old = _probes((qpath, identity, digest), (old, identity, digest))
         if new_ok and in_q:
             return "completed", _fill(done, staged["identity"])
-        if _probe(old, identity, digest)[0] == "ok":
+        if at_old:
             _drop_stage(run, records, report)
             return "rolled_back", abort
         if in_q and not os.path.lexists(old):
-            move_managed_file(run.root, qpath, old, identity=identity, blake3_hex=digest)
+            run.move(qpath, old, identity, digest)
             _drop_stage(run, records, report)
             return "rolled_back", abort
         if in_q:
@@ -1035,6 +1494,29 @@ def _reconcile(run: _Run, intent, records, report):
             effect["entries"] = [{"id": intent["entry_id"], "set": {"rel_path": intent["qrel"], "state": "conflict"}}]
             return "conflict", effect
         return "conflict", _conflict(intent, "Recovery could not locate the replaced file")
+    if kind == "replace_undo":
+        new_path, undo_q, old_q, back = (Path(intent[k]) for k in ("new_path", "undo_q", "old_q", "back"))
+        for path in (new_path, undo_q, old_q, back):
+            run.inside(path)
+        n_id, n_b3 = intent.get("new_identity"), intent.get("new_blake3")
+        o_id, o_b3 = intent.get("old_identity"), intent.get("old_blake3")
+        new_home, new_q, old_home, old_in_q = _probes((new_path, n_id, n_b3), (undo_q, n_id, n_b3),
+                                                      (back, o_id, o_b3), (old_q, o_id, o_b3))
+        if new_q and old_home:
+            return "completed", done
+        if new_home and old_in_q:
+            return "rolled_back", abort
+        if new_q and old_in_q and not os.path.lexists(new_path):
+            run.move(undo_q, new_path, n_id, n_b3)
+            return "rolled_back", abort
+        effect = {"guard_op": (abort or {}).get("guard_op"),
+                  "op": [intent["op_id"], "done", "Undo interrupted; files left where recovery found them, "
+                                                  "run verify"] if intent.get("op_id") else None,
+                  "entries": [{"id": intent["new_id"], "set": {"state": "conflict"}},
+                              {"id": intent["old_id"], "set": {"state": "conflict"}}]}
+        if new_q:
+            effect["entries"][0]["set"]["rel_path"] = intent["undo_qrel"]
+        return "conflict", effect
     return "conflict", _conflict(intent, f"Unknown journal step {kind!r}")
 
 
@@ -1052,8 +1534,13 @@ def _drop_stage(run, records, report):
 # ------------------------------------------------------------------------------------------------- jobs
 @register("archive_sync")
 def _job_sync(ctx):
+    params = ctx.params
+    approval = {k: params.get(k) for k in ("token", "op_ids", "state_digest")}
     with closing(connect(ctx.db_path)) as conn:
-        result = execute_plan(conn, int(ctx.params["plan_id"]), ctx, get_settings())
+        plan = conn.execute("SELECT archive_id FROM archive_sync_plans WHERE id=?", (int(params["plan_id"]),)).fetchone()
+        if plan is not None and params.get("archive_id") is not None and plan[0] != int(params["archive_id"]):
+            raise SyncRefused("The plan does not belong to the approved archive")
+        result = execute_plan(conn, int(params["plan_id"]), ctx, get_settings(), approval)
     ctx.log("info", "Archive sync finished", plan_id=result["plan_id"], state=result["state"],
             done=result["done"], failed=result["failed"])
 

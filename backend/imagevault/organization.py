@@ -7,7 +7,7 @@ category, subcategories, destination mappings) but keeps ``resolve_destinations`
 from __future__ import annotations
 
 import json
-from pathlib import PurePosixPath
+from pathlib import PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from typing import Iterable, NamedTuple
 
@@ -17,7 +17,37 @@ from .export.selection import categories, person
 LAYOUTS = ("category", "date", "person", "original", "custom")
 DEFAULT = {"layout": "date", "template": None}
 QUARANTINE_DIR = ".imagevault-quarantine"
+STAGE_PREFIX = ".ivpart-"
 _CHUNK = 500
+
+
+def reserved_component(part: str) -> str | None:
+    """Why ``part`` can never be an archive path component (None = acceptable): the executor's own staging
+    names, the quarantine folder (any component starting with its name), Windows device names, or names
+    Windows cannot represent (trailing dot/space, forbidden characters)."""
+    folded = part.casefold()
+    if not part or part in (".", ".."):
+        return "empty path component"
+    if folded.startswith(STAGE_PREFIX):
+        return f"reserved name {part!r} (staging files)"
+    if folded.startswith(QUARANTINE_DIR):
+        return f"reserved name {part!r} (quarantine folder)"
+    if part != part.rstrip(" ."):
+        return f"invalid Windows name {part!r} (trailing space or dot)"
+    if any(c in part for c in '<>:"|?*/\\') or any(ord(c) < 32 for c in part):
+        return f"invalid Windows name {part!r} (forbidden character)"
+    if PureWindowsPath(part).is_reserved():
+        return f"reserved Windows device name {part!r}"
+    return None
+
+
+def safe_component(part: str) -> str:
+    """Deterministically turn a reserved staging / quarantine / device name into an acceptable one."""
+    if reserved_component(part) is not None and part not in ("", ".", ".."):
+        candidate = "_" + part
+        if reserved_component(candidate) is None:
+            return candidate
+    return part
 
 
 class Destination(NamedTuple):
@@ -52,9 +82,8 @@ def _request(archive):
 
 def _safe_dir(parts: Iterable[str]) -> str:
     parts = [p for p in parts if p not in ("", ".")]
-    if parts and parts[0].casefold() == QUARANTINE_DIR:      # never organize into the quarantine folder
-        parts[0] = "_" + parts[0]
-    return "/".join(parts)
+    # Never organize into the quarantine folder, a staging name or a device name (any level).
+    return "/".join(safe_component(p) for p in parts)
 
 
 def resolve_destinations(conn, archive, content_ids, *, file_ids: dict[int, int] | None = None) -> dict[int, Destination]:
@@ -84,5 +113,5 @@ def resolve_destinations(conn, archive, content_ids, *, file_ids: dict[int, int]
             labels = categories(conn, key) if req.layout in ("category", "custom") else []
             who = person(conn, key) if req.layout in ("person", "custom") else "Unknown person"
             rel = PurePosixPath(*relative_destination(req, row, labels[0] if labels else "Uncategorized", who).parts)
-            out[key] = Destination(_safe_dir(rel.parent.parts), _component(rel.name))
+            out[key] = Destination(_safe_dir(rel.parent.parts), safe_component(_component(rel.name)))
     return out

@@ -29,6 +29,7 @@ export default function PlanView({ archive, planId, onClose }: { archive: Manage
   const [off, setOff] = useState(0);
   const [confirm, setConfirm] = useState(false);
   const [execJob, setExecJob] = useState<number | null>(null);
+  const [latestToken, setLatestToken] = useState<string | null>(null);
   const inval = () => { qc.invalidateQueries({ queryKey: ["archive-plan", archive.id, planId] }); qc.invalidateQueries({ queryKey: ["archive-plan-all", archive.id, planId] }); };
 
   const page = useQuery({ queryKey: ["archive-plan", archive.id, planId, op, off], queryFn: () => api.archivePlanGet(archive.id, planId, op || undefined, off, PAGE), retry: false, placeholderData: (p) => p });
@@ -41,14 +42,24 @@ export default function PlanView({ archive, planId, onClose }: { archive: Manage
 
   const set = useMutation({
     mutationFn: (b: { op_ids: number[]; selected?: boolean; postponed?: boolean }) => b.op_ids.length ? api.archivePlanOps(archive.id, planId, b) : Promise.resolve(null),
-    onSuccess: inval, onError: (e) => toast("err", errMsg(e)),
+    onSuccess: (r) => { if (r?.token) setLatestToken(r.token); inval(); },
+    onError: (e) => {
+      if (e instanceof ApiError && e.code === "plan_frozen") toast("err", "This plan is being applied; changes are locked");
+      else toast("err", errMsg(e));
+    },
   });
   const exec = useMutation({
-    mutationFn: () => api.archiveExecute(archive.id, planId, page.data?.token ?? ""),
+    mutationFn: () => api.archiveExecute(archive.id, planId, latestToken ?? page.data?.token ?? ""),
     onSuccess: (j) => { setConfirm(false); setExecJob(j.id); toast("info", "Applying selected changes..."); },
     onError: (e) => {
       setConfirm(false);
-      toast("err", errMsg(e));
+      const msg: Record<string, string> = {
+        plan_token: "Plan changed - reload", plan_superseded: "A newer plan exists",
+        plan_stale: "Library changed since this preview - check again",
+      };
+      const code = e instanceof ApiError ? e.code : undefined;
+      if (code && msg[code]) { toast("err", msg[code]); setLatestToken(null); inval(); }
+      else toast("err", errMsg(e));
     },
   });
 
@@ -58,7 +69,7 @@ export default function PlanView({ archive, planId, onClose }: { archive: Manage
   const sum = page.data?.summary;
   const selectable = (o: ArchiveOp) => o.op !== "conflict" && !["done", "failed", "skipped", "rolled_back"].includes(o.status);
   const bulk = (k: string, selected: boolean) => set.mutate({ op_ids: ops.filter((o) => o.op === k && selectable(o)).map((o) => o.id), selected });
-  const hasToken = !!page.data?.token;
+  const hasToken = !!(latestToken ?? page.data?.token);
 
   if (page.isError && page.error instanceof ApiError && page.error.missing) {
     return <div className="panel"><div className="pb col"><div className="notice warn">Sync preview is not available yet on this backend.</div><div><button className="btn" onClick={onClose}>Back</button></div></div></div>;
