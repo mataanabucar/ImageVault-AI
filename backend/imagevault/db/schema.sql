@@ -446,6 +446,7 @@ CREATE TABLE IF NOT EXISTS managed_archives (
   id            INTEGER PRIMARY KEY,
   name          TEXT NOT NULL,
   root          TEXT NOT NULL UNIQUE,
+  uuid          TEXT,                           -- immutable registration id (journal key; never reused)
   root_identity_json TEXT NOT NULL,             -- [volume, file id] of the root directory
   organization_json TEXT NOT NULL DEFAULT '{}', -- layout / destination rules (M3 organization model)
   naming_json   TEXT,                           -- NamingOptions JSON (NULL = original names)
@@ -468,6 +469,7 @@ CREATE TABLE IF NOT EXISTS archive_entries (
   blake3        TEXT NOT NULL,
   size          INTEGER NOT NULL,
   identity_json TEXT,                           -- [volume, file id] when last verified
+  mtime_ns      INTEGER,                        -- st_mtime_ns when last verified (cheap change detection)
   state         TEXT NOT NULL,                  -- active|quarantined|missing|modified|conflict
   origin        TEXT NOT NULL,                  -- export|adopted|sync
   export_item_id INTEGER REFERENCES export_items(id),
@@ -516,6 +518,8 @@ CREATE TABLE IF NOT EXISTS archive_sync_ops (
   selected      INTEGER NOT NULL DEFAULT 1,
   status        TEXT NOT NULL DEFAULT 'pending', -- pending|done|skipped|failed|postponed|rolled_back
   error         TEXT,
+  name_digest   TEXT,                           -- naming inputs digest the planned name came from
+  result_json   TEXT,                           -- exact outcome: entry ids + identities + paths (for undo)
   updated_at    TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_archive_sync_ops_plan ON archive_sync_ops(plan_id, op, status);

@@ -155,7 +155,7 @@ def list_sources(conn=Depends(get_conn)):
 
 @router.post("/sources", response_model=Source)
 def add_source(body: SourceIn, confirm_drive: bool = False, conn=Depends(get_conn), settings=Depends(settings_dep)):
-    with transaction(conn):
+    with safety.boundary_lock, transaction(conn):   # serialized with managed-archive registration
         row, _ = _register_source(conn, body.path, body.label, confirm_drive, *_source_boundaries(conn, settings))
     return _source(row)
 
@@ -163,7 +163,7 @@ def add_source(body: SourceIn, confirm_drive: bool = False, conn=Depends(get_con
 @router.post("/sources/batch", response_model=SourceBatchOut)
 def add_sources(body: SourceBatchIn, conn=Depends(get_conn), settings=Depends(settings_dep)):
     added, rejected, absorbed = {}, [], []
-    with transaction(conn):
+    with safety.boundary_lock, transaction(conn):
         boundaries = _source_boundaries(conn, settings)
         for path in body.paths:
             try:

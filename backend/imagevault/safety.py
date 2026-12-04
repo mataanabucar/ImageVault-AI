@@ -46,6 +46,8 @@ if os.name == "nt":
     _WRITE = 0x40000000
     _DELETE = 0x00010000
     _READ_ATTRIBUTES = 0x80
+    _LIST_DIRECTORY = 0x01
+    _SHARE_READ_WRITE = 3
     _APPEND_DATA = 0x04
     _SHARE_READ = 1
     _SHARE_ALL = 7
@@ -144,7 +146,9 @@ def pin_directory(path):
     """Hold a Windows directory in place and deny changes to its reparse data."""
     handle = None
     if os.name == "nt":
-        handle = _open_windows(path, _READ_ATTRIBUTES, _SHARE_READ, _OPEN_EXISTING,
+        # FILE_LIST_DIRECTORY so the share mode is enforced (attribute-only opens bypass sharing checks);
+        # no FILE_SHARE_DELETE: the directory cannot be renamed, deleted or replaced while pinned.
+        handle = _open_windows(path, _LIST_DIRECTORY | _READ_ATTRIBUTES, _SHARE_READ_WRITE, _OPEN_EXISTING,
                                _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT)
     try:
         info = Path(path).lstat()
@@ -419,32 +423,95 @@ def check_managed_file(handle: BinaryIO, path: str | os.PathLike, *, identity=No
     return current
 
 
+if os.name == "nt":
+    class _FileBasicInfo(ct.Structure):
+        _fields_ = [("creation", ct.c_int64), ("access", ct.c_int64), ("write", ct.c_int64),
+                    ("change", ct.c_int64), ("attributes", win.DWORD)]
+
+
+_ATTR_DIRECTORY = 0x10
+_ATTR_REPARSE = 0x400
+
+# Serializes boundary validation + registration of sources and managed archives (one process).
+boundary_lock = __import__("threading").RLock()
+
+
+def _pin_dir_handle(path):
+    """Open ``path`` itself (never a reparse target), denying rename/delete by others, and prove through the
+    handle that the opened object is a plain directory."""
+    # FILE_LIST_DIRECTORY matters: opens with attribute-only access skip sharing checks entirely.
+    handle = _open_windows(path, _LIST_DIRECTORY | _READ_ATTRIBUTES, _SHARE_READ_WRITE, _OPEN_EXISTING,
+                           _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT)
+    info = _FileBasicInfo()
+    if not _get_info(handle, 0, ct.byref(info), ct.sizeof(info)):     # FileBasicInfo
+        error = ct.get_last_error()
+        _close(handle)
+        raise ct.WinError(error)
+    if info.attributes & _ATTR_REPARSE or not info.attributes & _ATTR_DIRECTORY:
+        _close(handle)
+        raise SafetyError(f"Unsafe directory (reparse point or not a directory): {path}")
+    return handle
+
+
+@contextmanager
+def pinned_tree(root: str | os.PathLike, *paths: str | os.PathLike, root_identity=None, create: bool = False):
+    """Hold the managed archive ``root`` and every directory between it and each path's parent open for the
+    duration of a change, so none of them can be renamed, deleted or swapped for a junction meanwhile.
+
+    Components are opened top-down with FILE_FLAG_OPEN_REPARSE_POINT and checked through their own handle;
+    the root handle's identity must equal ``root_identity`` when given (a different drive mounted at the same
+    letter, or a replaced root, is refused). ``create`` makes missing directories under an already pinned
+    parent. Windows only: managed archives refuse to run elsewhere."""
+    if os.name != "nt":
+        raise SafetyError("Managed archives require Windows handle-level protections")
+    root_p = Path(os.path.abspath(root))
+    handles = []
+    try:
+        root_handle = _pin_dir_handle(root_p)
+        handles.append(root_handle)
+        if root_identity is not None and list(_windows_identity(root_handle)) != list(root_identity):
+            raise SafetyError(f"Managed archive root identity changed (different drive or folder?): {root_p}")
+        pinned = {norm(root_p)}
+        for path in paths:
+            target = Path(os.path.abspath(path))
+            if not is_within(target, root_p) or norm(target) == norm(root_p):
+                raise SafetyError(f"Refusing managed-archive path outside {root_p}: {target}")
+            current = root_p
+            for part in target.parent.relative_to(root_p).parts:
+                current = current / part
+                if norm(current) in pinned:
+                    continue
+                if create:
+                    try:
+                        os.mkdir(current)
+                    except FileExistsError:
+                        pass
+                handles.append(_pin_dir_handle(current))
+                pinned.add(norm(current))
+        yield root_p
+    finally:
+        for handle in reversed(handles):
+            _close(handle)
+
+
 def move_managed_file(root: str | os.PathLike, src: str | os.PathLike, dst: str | os.PathLike, *,
-                      identity=None, blake3_hex: str | None = None) -> tuple[int, int]:
+                      identity=None, blake3_hex: str | None = None, root_identity=None) -> tuple[int, int]:
     """Move/rename one owned file inside a managed archive ``root`` (also used for quarantine and restore).
 
-    The file is opened once (deny write/delete to others), verified through that handle (plain file, single
-    link, final path, identity, full BLAKE3), then renamed by handle with ReplaceIfExists=FALSE, so an existing
-    destination raises FileExistsError and is never overwritten. Both paths must be inside ``root``.
-    Returns the (unchanged) file identity. Never deletes anything."""
+    The root and every directory on both paths are pinned (``pinned_tree``) for the whole operation. The file
+    is opened once (deny write/delete to others), verified through that handle (plain file, single link, final
+    path, identity, full BLAKE3), then renamed by handle with ReplaceIfExists=FALSE, so an existing destination
+    raises FileExistsError and is never overwritten. Returns the (unchanged) file identity. Never deletes."""
     src_p, dst_p = Path(os.path.abspath(src)), Path(os.path.abspath(dst))
-    for p in (src_p, dst_p):
-        if not is_within(p, root) or norm(p) == norm(root):
-            raise SafetyError(f"Refusing managed-archive change outside {root!r}: {p}")
-    ensure_managed_dir(root, dst_p.parent)
-    with open_managed_file(src_p) as handle:
-        ident = check_managed_file(handle, src_p, identity=identity, blake3_hex=blake3_hex)
-        if os.name == "nt":
-            with pin_directory(dst_p.parent):
+    with pinned_tree(root, src_p, root_identity=root_identity):
+        with open_managed_file(src_p) as handle:
+            ident = check_managed_file(handle, src_p, identity=identity, blake3_hex=blake3_hex)
+            # Destination folders are created only after the source is verified, each under a pinned parent.
+            with pinned_tree(root, dst_p, root_identity=root_identity, create=True):
                 _rename_by_handle(handle, dst_p)
-        else:
-            if dst_p.exists() or dst_p.is_symlink():
-                raise FileExistsError(dst_p)
-            os.link(src_p, dst_p, follow_symlinks=False)
-            os.unlink(src_p)
-        if norm(file_final_path(handle)) != norm(dst_p) or list(file_identity(handle)) != list(ident):
-            raise SafetyError(f"Managed file did not arrive at {dst_p}")
-        return ident
+            if norm(file_final_path(handle)) != norm(dst_p) or list(file_identity(handle)) != list(ident):
+                raise SafetyError(f"Managed file did not arrive at {dst_p}")
+            return ident
 
 
 def managed_archive_roots(conn) -> list[str]:
@@ -453,3 +520,30 @@ def managed_archive_roots(conn) -> list[str]:
         return [row[0] for row in conn.execute("SELECT root FROM managed_archives")]
     except Exception:   # table absent before schema 5
         return []
+
+
+def all_managed_archive_roots(conn, data_dir) -> list[str]:
+    """Managed archive roots of this library (``conn``) and of every other registered library."""
+    from .config import get_settings
+    from .libraries import inactive_connection, library_path, registry
+    roots = list(managed_archive_roots(conn))
+    settings = get_settings()
+    if norm(settings.data_dir) == norm(data_dir):
+        for entry in registry(settings)["libraries"]:
+            if library_path(settings, entry["id"]) == settings.data_dir:
+                continue
+            try:
+                with inactive_connection(settings, entry["id"]) as db:
+                    roots.extend(managed_archive_roots(db))
+            except FileNotFoundError:
+                continue
+    return list(dict.fromkeys(roots))
+
+
+def refuse_managed_archive_overlap(path, conn, data_dir, *, allow_root: str | None = None) -> None:
+    """Ordinary exports (and new archives) may not overlap any library's managed archive in either direction."""
+    for root in all_managed_archive_roots(conn, data_dir):
+        if allow_root is not None and norm(root) == norm(allow_root):
+            continue
+        if is_within(path, root) or is_within(root, path):
+            raise SafetyError(f"{path!r} overlaps the managed archive {root!r} (this or another library)")

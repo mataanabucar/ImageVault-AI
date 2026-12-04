@@ -54,6 +54,9 @@ def validate_root(conn, root: Path, settings) -> Path:
             if is_within(destination, source):
                 raise SafetyError(f"Export destination {destination} is inside source {source}")
     check_alias_overlap(canonical, [settings.data_dir.resolve(), *(p.resolve() for p in sources)])
+    from ..safety import refuse_managed_archive_overlap   # v0.4.0: exports never write into managed archives
+    for candidate in (root, canonical):
+        refuse_managed_archive_overlap(candidate, conn, settings.data_dir)
     # Long-form canonical path (8.3 short names expanded; reparse points in the chain were
     # rejected by check_parents) so handle final-path checks compare like with like.
     return canonical

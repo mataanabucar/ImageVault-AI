@@ -83,3 +83,49 @@ def test_move_refuses_junction_in_destination(tmp_path):
     with pytest.raises(safety.SafetyError):
         safety.move_managed_file(root, src, root / "J" / "x.jpg", blake3_hex=digest)
     assert src.exists() and not any(outside.iterdir())
+
+
+def test_pinned_tree_blocks_swapping_a_folder_for_a_junction(tmp_path):
+    root = tmp_path / "archive"
+    _file(root / "A" / "B" / "x.jpg")
+    with safety.pinned_tree(root, root / "A" / "B" / "x.jpg"):
+        with pytest.raises(OSError):
+            os.rename(root / "A", tmp_path / "A-moved")       # cannot rename a pinned component
+        with pytest.raises(OSError):
+            os.rename(root / "A" / "B", root / "A" / "B2")
+    os.rename(root / "A", tmp_path / "A-moved")               # released afterwards
+
+
+@pytest.mark.skipif(os.name != "nt", reason="junctions are Windows-only")
+def test_pinned_tree_refuses_existing_junction_component(tmp_path):
+    root = tmp_path / "archive"
+    root.mkdir()
+    outside = tmp_path / "source"
+    _file(outside / "photo.jpg")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "J"), str(outside)], check=True, capture_output=True)
+    with pytest.raises(safety.SafetyError):
+        with safety.pinned_tree(root, root / "J" / "photo.jpg"):
+            pass
+    with pytest.raises(safety.SafetyError):
+        safety.move_managed_file(root, root / "J" / "photo.jpg", root / "moved.jpg")
+    assert (outside / "photo.jpg").read_bytes() == b"image-bytes"
+
+
+def test_root_identity_mismatch_refused(tmp_path):
+    root = tmp_path / "archive"
+    src = root / "x.jpg"
+    digest = _file(src)
+    real = safety.directory_identity(root)
+    with pytest.raises(safety.SafetyError):
+        safety.move_managed_file(root, src, root / "y.jpg", blake3_hex=digest, root_identity=(real[0], real[1] + 1))
+    assert src.exists()
+    assert list(safety.move_managed_file(root, src, root / "y.jpg", blake3_hex=digest, root_identity=real))
+
+
+def test_refused_move_creates_no_folders(tmp_path):
+    root = tmp_path / "archive"
+    src = root / "x.jpg"
+    _file(src)
+    with pytest.raises(safety.SafetyError):
+        safety.move_managed_file(root, src, root / "new" / "deep" / "y.jpg", blake3_hex="0" * 64)
+    assert not (root / "new").exists()

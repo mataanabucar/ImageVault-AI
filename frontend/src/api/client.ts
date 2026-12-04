@@ -32,6 +32,7 @@ async function req<R>(method: string, path: string, body?: unknown, form?: FormD
       const j = await res.json();
       detail = j?.detail;
       if (typeof j?.detail === "string") msg = j.detail;
+      else if (typeof j?.detail?.message === "string") msg = j.detail.message;
       else if (j?.detail) msg = JSON.stringify(j.detail);
     } catch { /* ignore */ }
     throw new ApiError(res.status, msg, detail);
@@ -192,6 +193,23 @@ export const api = {
   runWorkflow: (source_ids?: number[]) => post<T.Job>("/workflow/run", source_ids ? { source_ids } : {}),
   reviewQueue: () => get<T.ReviewQueue>("/workflow/review-queue"),
 
+  archives: () => get<T.ManagedArchive[]>("/archives"),
+  archive: (id: number) => get<T.ManagedArchive>(`/archives/${id}`),
+  createArchive: (b: T.ArchiveCreate) => post<T.ManagedArchive>("/archives", b),
+  patchArchive: (id: number, b: T.ArchivePatch) => patch<T.ManagedArchive>(`/archives/${id}`, b),
+  deleteArchive: (id: number) => del<{ id: number; unregistered: boolean; files_touched: number }>(`/archives/${id}`),
+  archiveAdoptPreview: (b: T.AdoptPreviewRequest) => post<T.Job>("/archives/adopt/preview", b),
+  archiveAdoptResult: (jobId: number, cls?: string, limit?: number, offset?: number) => get<T.AdoptResult>(`/archives/adopt/${jobId}` + qs({ class: cls, limit, offset })),
+  archiveAdoptApply: (jobId: number, b: { name?: string; claim_rel_paths: string[]; confirm: true }) => post<T.ManagedArchive & { adoption: T.AdoptApplyReport }>(`/archives/adopt/${jobId}/apply`, b),
+  archivePlan: (id: number) => post<T.Job>(`/archives/${id}/plan`, { verify: false }),
+  archivePlanGet: (id: number, planId: number, op?: string, offset?: number, limit?: number, status?: string) =>
+    get<T.ArchivePlan>(`/archives/${id}/plans/${planId}` + qs({ op, status, offset, limit })),
+  archivePlanOps: (id: number, planId: number, b: { op_ids: number[]; selected?: boolean; postponed?: boolean }) => patch<{ plan_id: number; updated: number; selected: Record<string, number> }>(`/archives/${id}/plans/${planId}/ops`, b),
+  archiveExecute: (id: number, planId: number, token: string) => post<T.Job>(`/archives/${id}/plans/${planId}/execute`, { token, confirm: true }),
+  archiveHistory: (id: number) => get<T.ArchiveHistory>(`/archives/${id}/history`),
+  archiveRestore: (id: number, entryId: number) => post<{ entry_id: number; state: string | null; rel_path: string | null; result: unknown }>(`/archives/${id}/quarantine/${entryId}/restore`),
+  archiveUndo: (id: number, planId: number) => post<T.Job>(`/archives/${id}/plans/${planId}/undo`),
+  archiveVerifyEntries: (id: number) => post<T.Job>(`/archives/${id}/verify`),
   verifyArchive: (b: T.VerifyStart) => post<T.Job>("/archive/verify", b),
   verifications: () => get<T.Verification[]>("/archive/verifications"),
   verification: (id: number) => get<T.Verification>(`/archive/verifications/${id}`),

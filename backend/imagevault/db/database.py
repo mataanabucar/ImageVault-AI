@@ -125,6 +125,9 @@ _ADDED_COLUMNS = {
     "faces": (("ignored", "INTEGER NOT NULL DEFAULT 0"),   # v3 user: not a face / not a person to group
               ("det_scale", "REAL")),                       # detection pass scale (1.0 = base pass)
     "contents": (("detector_version", "INTEGER"),),        # v4: NULL = person-only boxes >= 0.6
+    "archive_entries": (("mtime_ns", "INTEGER"),),          # v5 (added during v0.4.0 dev)
+    "managed_archives": (("uuid", "TEXT"),),
+    "archive_sync_ops": (("name_digest", "TEXT"), ("result_json", "TEXT")),
 }
 
 

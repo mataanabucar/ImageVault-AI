@@ -1,0 +1,316 @@
+"""Managed archive registry: create / patch / unregister, online + status, lazy dirty digest (v0.4.0 M2).
+
+A managed archive is a registered destination root linked to the active library. It is never a source and
+never indexed; ``safety.reserved_export_roots`` includes its root, so the scanner prunes it. Registry
+operations only touch the database: unregistering never touches files.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from pathlib import Path
+
+from ..db.database import transaction, utcnow
+from ..export.paths import check_alias_overlap, validate_root
+from ..safety import SafetyError, directory_identity, is_reparse, is_within, norm
+from .. import organization as org
+
+ARCHIVE_JOB_KINDS = ("archive_adopt_scan", "archive_plan", "archive_sync", "archive_undo")
+ACTIVE_JOB_STATES = ("queued", "running", "paused", "cancelling")
+STATUSES = ("up_to_date", "out_of_sync", "awaiting_review", "processing", "conflicts", "offline")
+_UNSET = object()
+
+
+class ArchiveError(ValueError):
+    """Invalid request (HTTP 422)."""
+
+
+class ArchiveConflict(RuntimeError):
+    """The archive state does not allow the operation (HTTP 409)."""
+
+
+# ----------------------------------------------------------------------------- validation
+def _other_library_roots(settings) -> list[str]:
+    """Export + managed-archive roots reserved by the other libraries (cross-library isolation)."""
+    from ..safety import _other_library_boundaries
+    try:
+        roots, _ = _other_library_boundaries(settings.data_dir)
+    except (OSError, ValueError):
+        roots = []
+    return list(roots)
+
+
+def validate_archive_root(conn, root, settings, *, ignore_id: int | None = None) -> tuple[Path, list[int]]:
+    """Validate an archive root like an export destination (D-5: no overlap with any source of any library or
+    with app storage, no links in the chain) and additionally refuse overlap with another managed archive of
+    this library or any root reserved by another library. The folder must exist (its identity is recorded).
+    Returns (canonical root, [volume, file id])."""
+    if not isinstance(root, (str, os.PathLike)) or not str(root).strip():
+        raise ArchiveError("An archive folder is required")
+    path = Path(str(root).strip())
+    canonical = validate_root(conn, path, settings)          # absolute, namespace, links, D-5, app storage
+    try:
+        info = canonical.lstat()
+    except FileNotFoundError:
+        raise ArchiveError(f"Archive folder does not exist: {canonical}") from None
+    if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+        raise SafetyError(f"Archive folder is a link or is not a directory: {canonical}")
+    if canonical == Path(canonical.anchor):
+        raise SafetyError("A drive root cannot be a managed archive")
+    others = []
+    for row in conn.execute("SELECT id,root FROM managed_archives"):
+        if row["id"] == ignore_id:
+            continue
+        if is_within(canonical, row["root"]) or is_within(row["root"], canonical):
+            raise SafetyError(f"Archive folder overlaps managed archive #{row['id']} ({row['root']})")
+        others.append(row["root"])
+    for other in _other_library_roots(settings):
+        if is_within(canonical, other) or is_within(other, canonical):
+            raise SafetyError(f"Archive folder overlaps a folder reserved by another library: {other}")
+        others.append(other)
+    check_alias_overlap(canonical, [Path(p) for p in others if Path(p).exists()])
+    return canonical, list(directory_identity(canonical))
+
+
+def _naming_json(naming) -> str | None:
+    if naming is None:
+        return None
+    from ..api.schemas import NamingOptions
+    options = naming if isinstance(naming, NamingOptions) else NamingOptions.model_validate(naming)
+    if options.enabled:
+        from ..naming.service import check_options
+        check_options(options)
+    return options.model_dump_json()
+
+
+def _scope_json(scope) -> str:
+    if scope is None:
+        return "{}"
+    from ..api.routes.images import Scope
+    model = scope if isinstance(scope, Scope) else Scope.model_validate(scope)
+    return json.dumps(model.model_dump(mode="json", exclude_none=True), sort_keys=True)
+
+
+# ----------------------------------------------------------------------------- registry
+def create_archive(conn, settings, *, name: str, root, organization=None, naming=None, scope=None,
+                   adopted_from_export_id: int | None = None, identity: list[int] | None = None) -> int:
+    name = (name or "").strip()
+    if not name or len(name) > 200:
+        raise ArchiveError("Archive name must be 1-200 characters")
+    try:
+        layout = org.check(organization)
+        naming_json = _naming_json(naming)
+        scope_json = _scope_json(scope)
+    except ValueError as exc:
+        raise ArchiveError(str(exc)) from exc
+    canonical, current = validate_archive_root(conn, root, settings)
+    if identity is not None and list(identity) != current:
+        raise SafetyError("Archive folder identity changed since the adoption scan")
+    with transaction(conn):
+        if conn.execute("SELECT 1 FROM managed_archives WHERE root=? COLLATE NOCASE", (str(canonical),)).fetchone():
+            raise ArchiveConflict("This folder is already a managed archive")
+        return conn.execute("""
+            INSERT INTO managed_archives(name,root,root_identity_json,organization_json,naming_json,scope_json,
+                                         status,dirty,adopted_from_export_id,created_at)
+            VALUES (?,?,?,?,?,?,'out_of_sync',1,?,?)
+        """, (name, str(canonical), json.dumps(current), json.dumps(layout, sort_keys=True), naming_json,
+              scope_json, adopted_from_export_id, utcnow())).lastrowid
+
+
+def get_archive(conn, archive_id: int):
+    row = conn.execute("SELECT * FROM managed_archives WHERE id=?", (archive_id,)).fetchone()
+    if row is None:
+        raise KeyError(archive_id)
+    return row
+
+
+def patch_archive(conn, archive_id: int, *, name=_UNSET, organization=_UNSET, naming=_UNSET, scope=_UNSET):
+    get_archive(conn, archive_id)
+    updates: dict[str, object] = {}
+    try:
+        if name is not _UNSET:
+            name = (name or "").strip()
+            if not name or len(name) > 200:
+                raise ArchiveError("Archive name must be 1-200 characters")
+            updates["name"] = name
+        if organization is not _UNSET:
+            updates["organization_json"] = json.dumps(org.check(organization), sort_keys=True)
+        if naming is not _UNSET:
+            updates["naming_json"] = _naming_json(naming)
+        if scope is not _UNSET:
+            updates["scope_json"] = _scope_json(scope)
+    except ArchiveError:
+        raise
+    except ValueError as exc:
+        raise ArchiveError(str(exc)) from exc
+    if not updates:
+        return
+    if active_job(conn, archive_id, kinds=("archive_sync", "archive_undo")):
+        raise ArchiveConflict("Wait for the running archive job to finish")
+    sets = ",".join(f"{column}=?" for column in updates)
+    with transaction(conn):
+        conn.execute(f"UPDATE managed_archives SET {sets},dirty=1,status=CASE WHEN status='offline' "
+                     f"THEN status ELSE 'out_of_sync' END WHERE id=?", (*updates.values(), archive_id))
+
+
+def unregister(conn, archive_id: int) -> None:
+    """Forget the archive (DB only). Files in the folder, including the quarantine, are never touched."""
+    get_archive(conn, archive_id)
+    if active_job(conn, archive_id):
+        raise ArchiveConflict("Wait for the running archive job to finish")
+    with transaction(conn):
+        plans = "SELECT id FROM archive_sync_plans WHERE archive_id=?"
+        conn.execute(f"DELETE FROM archive_sync_ops WHERE plan_id IN ({plans})", (archive_id,))
+        conn.execute("DELETE FROM archive_sync_plans WHERE archive_id=?", (archive_id,))
+        conn.execute("DELETE FROM archive_untracked WHERE archive_id=?", (archive_id,))
+        conn.execute("DELETE FROM archive_entries WHERE archive_id=?", (archive_id,))
+        conn.execute("DELETE FROM managed_archives WHERE id=?", (archive_id,))
+
+
+# ----------------------------------------------------------------------------- state
+def is_online(archive) -> bool:
+    """Root reachable, a plain directory, and the same directory (identity) that was registered."""
+    try:
+        root = Path(archive["root"])
+        info = root.lstat()
+        if is_reparse(info) or not stat.S_ISDIR(info.st_mode):
+            return False
+        return list(directory_identity(root)) == list(json.loads(archive["root_identity_json"]))
+    except (OSError, ValueError, SafetyError):
+        return False
+
+
+def require_online(archive) -> None:
+    if not is_online(archive):
+        raise ArchiveConflict("The archive folder is offline or is no longer the registered folder")
+
+
+def active_job(conn, archive_id: int | None = None, kinds=ARCHIVE_JOB_KINDS):
+    marks = ",".join("?" * len(kinds))
+    sql = (f"SELECT * FROM jobs WHERE kind IN ({marks}) AND state IN ({','.join('?' * len(ACTIVE_JOB_STATES))})")
+    args: list = [*kinds, *ACTIVE_JOB_STATES]
+    if archive_id is not None:
+        sql += " AND json_extract(params_json,'$.archive_id')=?"
+        args.append(archive_id)
+    return conn.execute(sql + " ORDER BY id LIMIT 1", args).fetchone()
+
+
+def library_digest(conn, archive) -> str:
+    """Cheap digest of everything that can change an archive's desired state: category assignments and
+    categories, duplicate groups/decisions, exclusions and file availability, generated/manual name inputs,
+    people names, and the archive's own organization/naming/scope. Aggregates only (no per-row loads)."""
+    h = hashlib.sha256()
+    queries = (
+        """SELECT count(*),total((content_id*2654435761+category_id*40503)%1000000007),
+                  total(length(state)*content_id+length(source)*category_id),max(updated_at)
+           FROM content_categories""",
+        "SELECT id,name,enabled,kind FROM categories ORDER BY id",
+        """SELECT count(*),total(id*length(status)),total(coalesce(recommended_content_id,0)*(id%9973+1)),
+                  total(coalesce(recommended_file_id,0)),total(length(coalesce(user_keep_json,''))*(id%9973+1)),
+                  max(coalesce(reviewed_at,'')),group_concat(DISTINCT status)
+           FROM dup_groups""",
+        "SELECT count(*),total((group_id*1000003+content_id)%1000000007),total(length(role)*content_id) FROM dup_members",
+        """SELECT count(*),total(id*excluded),total(coalesce(content_id,0)*(id%9973+1)),
+                  total((status IN ('missing','error'))*id),total(mtime_ns%1000003),total((origin='system')*id),
+                  total(length(rel_path)*(id%9973+1))
+           FROM files""",
+        "SELECT count(*),total(id),max(coalesce(capture_time,'')),total(decode_status='ok') FROM contents",
+        "SELECT count(*),max(created_at),total(length(coalesce(description,''))) FROM content_descriptions",
+        "SELECT id,name FROM face_clusters WHERE length(trim(coalesce(name,'')))>0 ORDER BY id",
+        "SELECT count(*),total(coalesce(cluster_id,0)*(id%9973+1)),total(user_assigned),total(ignored) FROM faces",
+    )
+    for sql in queries:
+        h.update(repr([tuple(r) for r in conn.execute(sql)]).encode())
+        h.update(b"\x00")
+    for column in ("organization_json", "naming_json", "scope_json"):
+        h.update(str(archive[column]).encode())
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def counts(conn, archive_id: int) -> dict:
+    row = conn.execute("""
+        SELECT count(*),coalesce(sum(state='active'),0),coalesce(sum(state='quarantined'),0),
+               coalesce(sum(state IN ('conflict','modified')),0),coalesce(sum(state='missing'),0)
+        FROM archive_entries WHERE archive_id=?
+    """, (archive_id,)).fetchone()
+    untracked = conn.execute("SELECT count(*) FROM archive_untracked WHERE archive_id=? AND status='untracked'",
+                             (archive_id,)).fetchone()[0]
+    return {"entries": row[0], "active": row[1], "quarantined": row[2], "conflicts": row[3], "missing": row[4],
+            "untracked": untracked}
+
+
+def latest_plan(conn, archive_id: int):
+    return conn.execute("""SELECT * FROM archive_sync_plans WHERE archive_id=? AND state<>'superseded'
+                           ORDER BY id DESC LIMIT 1""", (archive_id,)).fetchone()
+
+
+def pending_actions(conn, plan_id: int) -> int:
+    return conn.execute("""SELECT count(*) FROM archive_sync_ops WHERE plan_id=? AND op<>'conflict'
+                           AND status IN ('pending','postponed','failed')""", (plan_id,)).fetchone()[0]
+
+
+def evaluate(conn, archive, *, write: bool = True) -> dict:
+    """Online flag, lazy dirty flag and status. Persists ``status``/``dirty`` when they changed."""
+    online = is_online(archive)
+    plan = latest_plan(conn, archive["id"])
+    digest = library_digest(conn, archive)
+    dirty = plan is None or plan["state_digest"] != digest
+    c = counts(conn, archive["id"])
+    if not online:
+        status = "offline"
+    elif active_job(conn, archive["id"]) or (plan is not None and plan["state"] == "running"):
+        status = "processing"
+    elif c["conflicts"]:
+        status = "conflicts"
+    elif plan is None or dirty or plan["state"] in ("failed", "interrupted"):
+        status = "out_of_sync"
+    elif pending_actions(conn, plan["id"]):
+        status = "awaiting_review" if plan["state"] == "previewed" else "out_of_sync"
+    elif json.loads(plan["summary_json"] or "{}").get("conflict"):
+        status = "conflicts"
+    else:
+        status = "up_to_date"
+    if write and (archive["status"] != status or bool(archive["dirty"]) != dirty):
+        try:
+            with transaction(conn):
+                conn.execute("UPDATE managed_archives SET status=?,dirty=? WHERE id=?",
+                             (status, int(dirty), archive["id"]))
+        except Exception:   # a busy database must not fail a read
+            pass
+    return {"online": online, "dirty": dirty, "status": status, "counts": c, "digest": digest,
+            "latest_plan": ({"id": plan["id"], "state": plan["state"]} if plan is not None else None)}
+
+
+def view(conn, archive, *, write: bool = True) -> dict:
+    state = evaluate(conn, archive, write=write)
+    return {
+        "id": archive["id"], "name": archive["name"], "root": archive["root"], "status": state["status"],
+        "dirty": state["dirty"], "online": state["online"], "counts": state["counts"],
+        "latest_plan_id": state["latest_plan"]["id"] if state["latest_plan"] else None,
+        "latest_plan_state": state["latest_plan"]["state"] if state["latest_plan"] else None,
+        "organization": json.loads(archive["organization_json"] or "{}"),
+        "naming": json.loads(archive["naming_json"]) if archive["naming_json"] else None,
+        "scope": json.loads(archive["scope_json"] or "{}") or None,
+        "adopted_from_export_id": archive["adopted_from_export_id"], "created_at": archive["created_at"],
+        "last_sync_at": archive["last_sync_at"], "last_verified_at": archive["last_verified_at"],
+    }
+
+
+def listing(conn) -> list[dict]:
+    return [view(conn, row) for row in conn.execute("SELECT * FROM managed_archives ORDER BY id").fetchall()]
+
+
+def rel_key(rel_path: str) -> str:
+    """Case-insensitive key of a root-relative path (same rule as archive.sync)."""
+    return os.path.normcase(rel_path).casefold()
+
+
+def to_rel(root, path) -> str:
+    """POSIX path of ``path`` relative to ``root`` (raises ValueError when outside)."""
+    if not is_within(path, root) or norm(path) == norm(root):
+        raise ValueError(f"{path} is not inside {root}")
+    base = os.path.abspath(root).rstrip("\\/")
+    return os.path.abspath(path)[len(base):].lstrip("\\/").replace("\\", "/")

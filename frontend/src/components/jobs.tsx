@@ -6,7 +6,7 @@ import { Badge, Bar, JOB_STATE_KIND, fmtBytes, fmtDur, fmtNum, isActiveJob, useT
 
 /** Last seen state per job id (shared by every useJobs observer) so a job finishing is detected exactly once. */
 const seenJobs = new Map<number, string>();
-const DATA_KEYS = ["categories", "images", "content", "explain", "reviewqueue", "search", "stats", "aistatus", "ai-actions", "category-conflicts", "category-preview", "dupsummary", "dupgroups"];
+const DATA_KEYS = ["categories", "images", "content", "explain", "reviewqueue", "search", "stats", "aistatus", "ai-actions", "category-conflicts", "category-preview", "dupsummary", "dupgroups", "archives", "archive-plan", "archive-plan-all", "archive-history"];
 
 export function useJobs(limit = 30) {
   const qc = useQueryClient();

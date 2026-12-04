@@ -298,3 +298,50 @@ export interface CategoryConflict { content_id: number; state?: string; source?:
 
 export interface AiAction { id: string; label: string; description: string; uses_cache: boolean; affected: number }
 export interface AiActionRun { content_ids?: number[]; category_ids?: number[] }
+
+// ---- v0.4.0 managed archives (M2) ----
+export type ArchiveStatus = "up_to_date" | "out_of_sync" | "awaiting_review" | "processing" | "conflicts" | "offline";
+export interface ArchiveOrganization { layout: ExportLayout; template?: string | null; [k: string]: unknown }
+export interface ArchiveCounts { entries: number; active: number; quarantined: number; conflicts: number; missing: number; untracked: number }
+export interface ManagedArchive {
+  id: number; name: string; root: string; status: ArchiveStatus; dirty: boolean; online: boolean; counts: ArchiveCounts;
+  latest_plan_id: number | null; latest_plan_state: string | null;
+  organization: ArchiveOrganization | null; naming: NamingOptions | null; scope: Scope | null;
+  adopted_from_export_id: number | null; created_at: string; last_sync_at: string | null; last_verified_at: string | null;
+}
+export interface ArchiveCreate { name: string; root: string; organization: ArchiveOrganization; naming: NamingOptions; scope: Scope | null }
+export interface ArchivePatch { name?: string; organization?: ArchiveOrganization; naming?: NamingOptions; scope?: Scope | null }
+export interface AdoptPreviewRequest { root: string; name?: string; export_ids?: number[]; manifest_paths?: string[] }
+export interface AdoptEntry {
+  rel_path: string; size?: number | null; reason?: string | null; detail?: string | null; blake3?: string | null;
+  expected_blake3?: string | null; content_id?: number | null; export_id?: number | null;
+}
+export interface AdoptResult {
+  job_id?: number; root: string | null; name: string | null; export_ids: number[];
+  verified?: AdoptEntry[]; missing?: AdoptEntry[]; changed?: AdoptEntry[]; untracked?: AdoptEntry[];
+  matched_untracked?: AdoptEntry[]; conflicts?: AdoptEntry[]; totals: Record<string, number>;
+}
+export interface AdoptApplyReport { entries: number; missing: number; untracked: number; claimed: number; skipped_claims: number }
+export type ArchiveOpKind = "copy" | "move" | "rename" | "replace" | "quarantine" | "restore" | "conflict";
+export interface ArchivePlanSummary {
+  copy?: number; move?: number; rename?: number; replace?: number; quarantine?: number; restore?: number; conflict?: number;
+  unchanged?: number; missing?: number; eligible?: number; bytes_to_copy?: number; bytes_to_quarantine?: number;
+  hashed?: number; entries_checked?: number; verify?: boolean;
+}
+export interface ArchiveOp {
+  id: number; seq: number; op: ArchiveOpKind; content_id: number | null; entry_id: number | null; file_id: number | null;
+  from_rel: string | null; to_rel: string | null; reason: string | null; blake3: string | null; size: number | null;
+  selected: boolean; status: string; error: string | null;
+}
+export interface ArchivePlan {
+  id: number; plan_id: number; archive_id: number; state: string; token: string | null; state_digest: string; stale: boolean; latest: boolean;
+  created_at: string; executed_at: string | null; job_id: number | null;
+  summary: ArchivePlanSummary; selected: Record<string, number>; status_counts: Record<string, number>;
+  ops: ArchiveOp[]; total: number; limit: number; offset: number;
+}
+export interface ArchiveHistoryPlan {
+  id: number; state: string; created_at: string | null; executed_at: string | null; job_id: number | null;
+  summary: ArchivePlanSummary; status_counts: Record<string, number>; undoable: boolean;
+}
+export interface ArchiveQuarantineEntry { id: number; entry_id: number; content_id: number | null; rel_path: string; size: number | null; plan_id: number | null; quarantined_at: string | null }
+export interface ArchiveHistory { plans: ArchiveHistoryPlan[]; quarantine: ArchiveQuarantineEntry[] }
