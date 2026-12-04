@@ -401,3 +401,39 @@ CREATE TABLE IF NOT EXISTS archive_verification_items (
   detail          TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_avi_ver ON archive_verification_items(verification_id, status);
+
+-- ============================================================== v4 (v0.3.1) classification & reliability
+-- Columns added to older tables live in database._ADDED_COLUMNS:
+--   categories.rules_json (structured rules, NULL = legacy prompt scoring), categories.description,
+--   categories.parent_id, categories.priority, categories.rules_digest (digest of everything that affects
+--   classification: prompts, negatives, rules, threshold, scoring version);
+--   contents.detector_version (NULL = v0.2/0.3 person-only boxes >= 0.6; 2 = all COCO labels >= 0.3 stored).
+
+-- Per (content, category) classification outcome. Stale when rules_digest or model differ from the
+-- category's current digest / the active embedding model; stale rows are never used for decisions.
+CREATE TABLE IF NOT EXISTS category_evidence (
+  content_id   INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  category_id  INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+  model        TEXT NOT NULL,
+  rules_digest TEXT NOT NULL,
+  decision     TEXT NOT NULL,                  -- 'strong'|'possible'|'review'|'rejected'
+  score        REAL,                           -- final uncalibrated score (NULL when hard-rejected early)
+  hard_reasons_json TEXT NOT NULL DEFAULT '[]',-- [{"rule": "people.max", "detail": "..."}] hard exclusions hit
+  signals_json TEXT NOT NULL DEFAULT '[]',     -- [{"kind","label","delta"|"value"}] explanation
+  updated_at   TEXT NOT NULL,
+  PRIMARY KEY (content_id, category_id)
+);
+CREATE INDEX IF NOT EXISTS ix_category_evidence_cat ON category_evidence(category_id, decision);
+
+-- Server-held previews that must be applied exactly as shown (auto-decide, consolidation scopes).
+CREATE TABLE IF NOT EXISTS decision_plans (
+  id           INTEGER PRIMARY KEY,
+  kind         TEXT NOT NULL,                  -- 'auto_decide'
+  scope_json   TEXT NOT NULL DEFAULT '{}',
+  params_json  TEXT NOT NULL DEFAULT '{}',
+  plan_json    TEXT NOT NULL,                  -- the exact decisions displayed to the user
+  state_digest TEXT NOT NULL,                  -- digest of the inputs; apply refuses if it changed
+  state        TEXT NOT NULL DEFAULT 'previewed', -- 'previewed'|'applied'|'stale'|'superseded'
+  created_at   TEXT NOT NULL,
+  applied_at   TEXT
+);

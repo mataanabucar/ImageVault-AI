@@ -15,8 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 3   # 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
-                     #    archive verification, category negative prompts, face ignore/scale)
+SCHEMA_VERSION = 4   # 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
+                     #    archive verification, category negative prompts, face ignore/scale);
+                     # 4: v0.3.1 (structured category rules, category_evidence, decision_plans)
 _SCHEMA_FILE = Path(__file__).with_name("schema.sql")
 _init_lock = threading.Lock()
 
@@ -118,10 +119,12 @@ _ADDED_COLUMNS = {
                      ("name_mode", "TEXT NOT NULL DEFAULT 'auto'"), ("name_override", "TEXT"),
                      ("name_source", "TEXT")),
     "exports": (("naming_json", "TEXT"), ("naming_stats_json", "TEXT")),
-    # v3
-    "categories": (("negative_prompts_json", "TEXT NOT NULL DEFAULT '[]'"),),
-    "faces": (("ignored", "INTEGER NOT NULL DEFAULT 0"),   # user: not a face / not a person to group
+    "categories": (("negative_prompts_json", "TEXT NOT NULL DEFAULT '[]'"),             # v3
+                   ("rules_json", "TEXT"), ("description", "TEXT"), ("parent_id", "INTEGER"),  # v4
+                   ("priority", "INTEGER NOT NULL DEFAULT 0"), ("rules_digest", "TEXT")),
+    "faces": (("ignored", "INTEGER NOT NULL DEFAULT 0"),   # v3 user: not a face / not a person to group
               ("det_scale", "REAL")),                       # detection pass scale (1.0 = base pass)
+    "contents": (("detector_version", "INTEGER"),),        # v4: NULL = person-only boxes >= 0.6
 }
 
 
