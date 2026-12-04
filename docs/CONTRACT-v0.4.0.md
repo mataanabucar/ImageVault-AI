@@ -196,3 +196,38 @@ Spec: user brief of 2026-12-04 (v0.3.1 stabilization, v0.4.0 managed archives & 
 - Category editor: parent (subcategory), priority, "Use as folder" (organizational), destination template, reference examples (add from gallery/preview: "Use as positive/negative example").
 - Image details: primary category + subcategory pickers, tags chips, current/planned archive destination(s).
 - Organization page section: mappings table with live destination preview counts.
+
+## M4 contract — workflow & UX (v0.4.0c)
+
+### Navigation (UI)
+Workspace (Overview, Organization projects, Processing activity) · Explore (Library, Search, Categories & people) ·
+Review (Review center; deep links to Duplicates / Category corrections / Exclusions / Failed) · Archive (Create, Managed archives,
+Synchronization, Verification, Storage) · Manage (Sources & libraries, AI models, Settings). Every existing page stays reachable;
+old routes keep working (redirects where moved).
+
+### Schema 7 (lead, done): `organization_projects`, `review_dismissals`.
+
+### Projects (`api/routes/projects.py`, `workflow_projects.py`)
+- `GET /projects`, `POST /projects {name, preset?}`, `GET /projects/{id}`, `PATCH /projects/{id} {name?, step?, state?, status?}`, `DELETE /projects/{id}` (DB only).
+- Steps: `sources` (source_ids) → `criteria` (inclusion/exclusion rules: formats, min size, folders; reuse scanner rules/exclusions) → `processing`
+  (preset: fast|balanced|advanced + toggles: dedup, classify, faces, ocr, captions) → `run` (`POST /projects/{id}/run` → chained jobs via existing
+  workflow runner for the project's sources; job ids stored in state) → `review` (review-center summary scoped to project sources) → `organize`
+  (layout/naming/mappings) → `preview` (create/attach managed archive + plan) → `archive` (execute approved plan) → `verify` (archive verify) → `done`.
+- `GET /projects/{id}/status` → `{step, steps:[{id, state: todo|active|done|blocked, summary}], jobs:[…], review_counts, archive:{id,status}}`. Resumable after restart.
+- Presets: `GET /projects/presets` → `[{id, name, description, criteria, processing}]` (Quick tidy, Full organize, Product catalog).
+
+### Review center (`api/routes/review.py`, `review.py`)
+- `GET /review/summary?source_ids=` → `{kinds: [{kind, label, count, link}]}` for: `uncertain_duplicates`, `bulk_duplicates` (high-confidence eligible),
+  `category_conflicts`, `ambiguous_categories`, `uncertain_origin` (dup groups with uncertain best original), `unnamed_people`, `failed_files`,
+  `archive_changes` (previewed plans' pending ops), `archive_conflicts`.
+- `GET /review/items?kind=&sort=&source_ids=&limit=&offset=` → `{items: [{kind, key, content_id?, content_ids?, group_id?, category_id?, archive_id?,
+  title, detail, score?, created_at?}], total}`; stable sort options per kind (confidence, size, date, name).
+- `POST /review/dismiss {kind, key, state: dismissed|snoozed, until?}`; `DELETE /review/dismiss/{kind}/{key}`.
+- Actions reuse existing endpoints (category feedback/bulk, organization, tags, duplicates decide/bulk, exclusions, archives plan ops).
+
+### Ownership
+| Owner | Paths |
+|---|---|
+| Backend agent | `workflow_projects.py`, `review.py`, `api/routes/{projects,review}.py` (+ router registration in `api/app.py`), `backend/tests/test_v040_m4_*.py` |
+| UI agent A | navigation shell (`App.tsx`, nav/layout components), Overview, Organization projects wizard |
+| UI agent B | Review center page + in-place image actions panel (no `App.tsx` edits; A registers the route `/review`) |

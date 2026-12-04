@@ -557,3 +557,25 @@ CREATE TABLE IF NOT EXISTS destination_mappings (
   updated_at  TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_destination_mappings ON destination_mappings(COALESCE(archive_id, 0), category_id);
+
+-- ============================================================== v7 (v0.4.0) guided organization projects
+CREATE TABLE IF NOT EXISTS organization_projects (
+  id          INTEGER PRIMARY KEY,
+  name        TEXT NOT NULL,
+  step        TEXT NOT NULL DEFAULT 'sources',  -- sources|criteria|processing|run|review|organize|preview|archive|verify|done
+  state_json  TEXT NOT NULL DEFAULT '{}',       -- step inputs: source_ids, criteria, processing options, preset, job ids
+  archive_id  INTEGER REFERENCES managed_archives(id) ON DELETE SET NULL,
+  status      TEXT NOT NULL DEFAULT 'active',   -- active|paused|completed|archived
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+-- Review items the user explicitly deferred or dismissed in the review center (kind + key).
+CREATE TABLE IF NOT EXISTS review_dismissals (
+  kind        TEXT NOT NULL,
+  item_key    TEXT NOT NULL,
+  state       TEXT NOT NULL,                     -- 'dismissed'|'snoozed'
+  until       TEXT,
+  created_at  TEXT NOT NULL,
+  PRIMARY KEY (kind, item_key)
+);
