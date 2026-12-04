@@ -210,7 +210,8 @@ def test_unregister_refused_while_intents_unresolved(env, monkeypatch):
         with pytest.raises(managed.ArchiveConflict, match="not resolved"):
             managed.unregister(env.conn, aid, env.settings)
     assert env.conn.execute("SELECT 1 FROM managed_archives WHERE id=?", (aid,)).fetchone()
-    managed.unregister(env.conn, aid)                                  # resolved now (settings derived from conn)
+    assert sync.recover(env.conn, aid, env.settings)["unresolved"] == 0
+    managed.unregister(env.conn, aid)
     assert env.conn.execute("SELECT 1 FROM managed_archives WHERE id=?", (aid,)).fetchone() is None
     assert (root / "a.jpg").read_bytes() == b"payload"
 
@@ -289,3 +290,195 @@ def test_failed_stage_cleanup_during_run_keeps_intent_open(env, monkeypatch):
     report = sync.recover(env.conn, aid, env.settings)                # identity known: removed via its handle
     assert report["unresolved"] == 0 and report["stages_removed"] == [str(stage)] and not stages(root)
     assert env.op(op)["status"] == "failed"
+
+
+def test_unexpected_replace_publication_keeps_intent_and_both_files(env, monkeypatch):
+    aid, root = env.archive()
+    old = env.source("old.jpg", b"old content")
+    new = env.source("new.jpg", b"new content")
+    entry = env.entry(aid, "approved.jpg", src=old)
+    plan, _ = env.plan(aid, [{"op": "replace", "entry_id": entry, "src": new, "to_rel": "approved.jpg"}])
+    native = sync.publish_export_stage
+
+    def wrong_path(handle, stage, target):
+        native(handle, stage, target.with_name("unexpected.jpg"))
+
+    monkeypatch.setattr(sync, "publish_export_stage", wrong_path)
+    with pytest.raises(sync.SyncRefused, match="outcome could not be determined"):
+        env.run(plan)
+    report = sync.recover(env.conn, aid, env.settings)
+    assert report["unresolved"] == 1
+    assert (root / "unexpected.jpg").read_bytes() == new.data
+    assert (root / QDIR / str(plan) / "approved.jpg").read_bytes() == old.data
+    with pytest.raises(managed.ArchiveConflict):
+        managed.unregister(env.conn, aid, env.settings)
+
+
+def test_replace_undo_checks_old_location_before_rollback(env, monkeypatch):
+    aid, root = env.archive()
+    old = env.source("old.jpg", b"old content")
+    new = env.source("new.jpg", b"new content")
+    old_id = env.entry(aid, "photo.jpg", src=old)
+    plan, (op,) = env.plan(aid, [{"op": "replace", "entry_id": old_id, "src": new, "to_rel": "photo.jpg"}])
+    env.run(plan)
+    new_id = json.loads(env.op(op)["result_json"])["new"]["entry_id"]
+    move = sync._Run.move
+
+    def fail_after_return(self, src, dst, identity, digest):
+        result = move(self, src, dst, identity, digest)
+        if dst == root / "photo.jpg":
+            raise safety.SafetyError("verification failed after restoring original archive entry")
+        return result
+
+    monkeypatch.setattr(sync._Run, "move", fail_after_return)
+    env.undo(plan)
+    assert env.ent(old_id)["rel_path"] == "photo.jpg"
+    assert env.ent(old_id)["state"] == "active"
+    assert env.ent(new_id)["state"] == "quarantined"
+    assert (root / "photo.jpg").read_bytes() == old.data
+    assert (root / env.ent(new_id)["rel_path"]).read_bytes() == new.data
+
+
+def test_recent_committed_move_lost_on_archive_disk_keeps_ownership(env):
+    aid, root = env.archive()
+    entry = env.entry(aid, "before.jpg", data=b"payload")
+    plan, _ = env.plan(aid, [{"op": "move", "entry_id": entry, "to_rel": "after.jpg"}])
+    env.run(plan)
+    (root / "after.jpg").rename(root / "before.jpg")  # simulated disk rollback, DB and journal survive
+    report = managed.recover_all(env.conn, env.settings)[0]
+    assert report["conflicts"][0]["entry_id"] == entry
+    assert env.ent(entry)["state"] == "active"
+    assert env.ent(entry)["rel_path"] == "before.jpg"
+    view = managed.view(env.conn, managed.get_archive(env.conn, aid))
+    assert view["dirty"] and view["status"] == "out_of_sync"
+    assert (root / "before.jpg").read_bytes() == b"payload"
+    assert not (root / "after.jpg").exists()
+
+
+@pytest.mark.parametrize("kind", ["ocr", "caption"])
+def test_same_length_text_change_invalidates_approved_plan(env, kind):
+    aid, root = env.archive()
+    source = env.source("input.jpg", b"photo")
+    env.conn.execute("UPDATE managed_archives SET naming_json=? WHERE id=?",
+                     (json.dumps({"mode": "detailed"}), aid))
+    env.conn.execute("INSERT INTO content_text VALUES (?,?,?,?,?)",
+                     (source.content_id, kind, "model", "ABCD", utcnow()))
+    plan, _ = env.plan(aid, [{"op": "copy", "src": source, "to_rel": "input.jpg"}])
+    approved = sync.freeze_approval(env.conn, plan)
+    env.conn.execute("UPDATE content_text SET text='WXYZ'")
+    with pytest.raises(sync.SyncRefused, match="changed"):
+        env.run(plan, approval=approved)
+    assert not list(root.iterdir())
+
+
+def test_unregister_holds_archive_exclusion_through_recovery(env, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from imagevault.db.database import connect
+
+    aid, root = env.archive()
+    qrel = sync.quarantine_rel(999, "copy.jpg")
+    entry = env.entry(aid, qrel, data=b"held", state="quarantined")
+    entered, release = Event(), Event()
+    recover = sync.pending_journal_changes
+
+    def paused(*args):
+        entered.set()
+        assert release.wait(10)
+        return recover(*args)
+
+    def unregister():
+        conn = connect(env.settings.db_path)
+        try:
+            managed.unregister(conn, aid, env.settings)
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(sync, "pending_journal_changes", paused)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        submitted = pool.submit(unregister)
+        try:
+            assert entered.wait(10)
+            with pytest.raises(sync.SyncRefused, match="Another"):
+                sync.restore_entry(env.conn, entry, env.settings)
+        finally:
+            release.set()
+        submitted.result(timeout=10)
+    assert (root / qrel).read_bytes() == b"held"
+    assert not (root / "copy.jpg").exists()
+
+
+def test_archive_and_export_overlap_detected_across_directory_id_aliases(env, monkeypatch):
+    from imagevault.export import paths
+
+    active_root = env.tmp / "share-a"
+    alias_root = env.tmp / "share-b"
+    active_root.mkdir()
+    alias_root.mkdir()
+    identify = paths.directory_identity
+    monkeypatch.setattr(paths, "directory_identity",
+                        lambda path: identify(active_root if path == alias_root else path))
+    export = env.conn.execute(
+        """INSERT INTO exports(dest_root,layout,dry_run,state,created_at)
+           VALUES (?,'flat',0,'running',?)""", (str(active_root), utcnow()),
+    ).lastrowid
+    with pytest.raises(safety.SafetyError, match="filesystem alias"):
+        managed.create_archive(env.conn, env.settings, name="Alias", root=alias_root)
+    env.conn.execute("DELETE FROM exports WHERE id=?", (export,))
+    managed.create_archive(env.conn, env.settings, name="Owner", root=active_root)
+    with pytest.raises(safety.SafetyError, match="managed archive"):
+        paths.validate_root(env.conn, alias_root, env.settings)
+
+
+def test_same_length_source_name_change_invalidates_approved_plan(env):
+    aid, root = env.archive()
+    source = env.source("cat.jpg", b"photo")
+    plan, _ = env.plan(aid, [{"op": "copy", "src": source, "to_rel": "cat.jpg"}])
+    approved = sync.freeze_approval(env.conn, plan)
+    env.conn.execute("UPDATE files SET rel_path='dog.jpg',name='dog.jpg' WHERE id=?", (source.file_id,))
+    with pytest.raises(sync.SyncRefused, match="changed"):
+        env.run(plan, approval=approved)
+    assert not list(root.iterdir())
+
+
+def test_reappearing_missing_entry_refuses_copy_to_new_path(env):
+    aid, root = env.archive()
+    source = env.source("src.jpg", b"photo")
+    entry = env.entry(aid, "old.jpg", src=source, state="missing", write=False)
+    plan, (op,) = env.plan(aid, [{"op": "restore", "entry_id": entry, "src": source, "to_rel": "new.jpg"}])
+    (root / "old.jpg").write_bytes(b"previous copy reappeared")
+    env.run(plan)
+    assert env.op(op)["status"] == "failed"
+    assert env.ent(entry)["rel_path"] == "old.jpg"
+    assert (root / "old.jpg").read_bytes() == b"previous copy reappeared"
+    assert not (root / "new.jpg").exists()
+
+
+def test_unreadable_quarantine_does_not_lose_restore_eligibility(env):
+    aid, root = env.archive()
+    entry = env.entry(aid, "photo.jpg", data=b"photo")
+    plan, _ = env.plan(aid, [{"op": "quarantine", "entry_id": entry, "from_rel": "photo.jpg"}])
+    env.run(plan)
+    quarantine = root / env.ent(entry)["rel_path"]
+    with safety.open_export_stage(quarantine):
+        report = managed.recover_all(env.conn, env.settings)[0]
+        assert report["conflicts"][0]["entry_id"] == entry
+        assert managed.counts(env.conn, aid)["conflicts"] == 1
+    assert env.ent(entry)["state"] == "quarantined"
+    assert not managed.recover_all(env.conn, env.settings)[0]["conflicts"]
+    sync.restore_entry(env.conn, entry, env.settings)
+    assert (root / "photo.jpg").read_bytes() == b"photo"
+
+
+def test_lost_undo_quarantine_rename_preserves_copy_ownership(env):
+    aid, root = env.archive()
+    source = env.source("original.jpg", b"photo")
+    plan, (op,) = env.plan(aid, [{"op": "copy", "src": source, "to_rel": "photo.jpg"}])
+    env.run(plan)
+    entry = json.loads(env.op(op)["result_json"])["entry_id"]
+    env.undo(plan)
+    (root / env.ent(entry)["rel_path"]).rename(root / "photo.jpg")
+    managed.recover_all(env.conn, env.settings)
+    assert env.ent(entry)["rel_path"] == "photo.jpg"
+    assert env.ent(entry)["state"] == "active"
+    assert (root / "photo.jpg").read_bytes() == source.data

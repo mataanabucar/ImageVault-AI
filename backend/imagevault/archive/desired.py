@@ -25,7 +25,7 @@ from ..api.schemas import ImageQuery, NamingOptions
 from ..export.paths import _component, numbered
 from ..export.selection import apply_groups, matching_files, restrict_selection, selection_rows
 from .. import organization as org
-from .managed import rel_key
+from .managed import filename_overrides, rel_key
 
 _CHUNK = 500
 QUARANTINE_DIR = org.QUARANTINE_DIR
@@ -262,6 +262,10 @@ def build_desired(conn, archive, *, check_disk: bool = True, verified: bool = Fa
         ids = [row["content_id"] for row in rows]
         dirs = org.resolve_destinations(conn, archive, ids, file_ids={r["content_id"]: r["file_id"] for r in rows})
         names = namer.names(rows, dirs)
+        overrides = filename_overrides(conn, archive_id, ids)
+        for key, name in overrides.items():
+            filename = name + PurePosixPath(dirs[key].base_name).suffix
+            names[key] = (filename, "manual:" + _digest(filename))
         out = []
         for row in rows:
             key = row["content_id"]
@@ -274,7 +278,8 @@ def build_desired(conn, archive, *, check_disk: bool = True, verified: bool = Fa
             sticky_rel, sticky_digest = (row["entry_rel"], row["entry_digest"]) if row["entry_id"] else (q_rel, q_digest)
             folder = dirs[key].dir
             name, target_digest = fit_name(root, folder, computed), digest
-            if sticky_rel is not None and sticky_digest in (None, digest, KEPT + digest):
+            if sticky_rel is not None and (sticky_digest in (digest, KEPT + digest)
+                                           or sticky_digest is None and key not in overrides):
                 # Sticky: unchanged naming inputs keep the existing name. Its digest is recorded only when the
                 # name really was produced from these inputs; otherwise it is marked as merely kept (S5).
                 name = PurePosixPath(sticky_rel.replace("\\", "/")).name

@@ -407,3 +407,44 @@ def test_windows_names_and_quarantine_folder_are_never_targets(env):
         assert parts[0].casefold() != desired.QUARANTINE_DIR
         assert all(p == p.strip() and not any(c in p for c in '<>:"|?*') for p in parts)
     assert len({managed.rel_key(op["to_rel"]) for op in ops}) == len(ops)
+
+
+def test_manual_filename_override_is_archive_scoped_and_requires_new_approval(adopted):
+    env, archive_id = adopted
+    _, baseline, _ = env.plan(archive_id)
+    assert baseline["unchanged"] > 1
+    entry = env.conn.execute(
+        "SELECT content_id,rel_path FROM archive_entries WHERE archive_id=? AND state='active' ORDER BY id LIMIT 1",
+        (archive_id,),
+    ).fetchone()
+    archive = managed.get_archive(env.conn, archive_id)
+    before = managed.library_digest(env.conn, archive)
+    managed.save_filename_override(env.conn, archive_id, entry["content_id"], "Corrected filename")
+    assert managed.library_digest(env.conn, archive) != before
+    _, summary, ops = env.plan(archive_id)
+    assert summary["rename"] == 1 and summary["copy"] == 0
+    assert ops[0]["from_rel"] == entry["rel_path"]
+    assert str(ops[0]["to_rel"]).split("/")[-1].startswith("Corrected filename.")
+    assert env.path(entry["rel_path"]).is_file()
+    assert not env.path(ops[0]["to_rel"]).exists()
+    with pytest.raises(managed.ArchiveError):
+        managed.save_filename_override(env.conn, archive_id, entry["content_id"], "../Original")
+
+
+def test_archive_planner_refuses_changed_snapshot(adopted, monkeypatch):
+    from contextlib import closing
+    from imagevault.db.database import connect
+
+    env, archive_id = adopted
+    build = planner.build_desired
+
+    def edit_after_snapshot(conn, archive, **kwargs):
+        with closing(connect(env.settings.db_path)) as writer:
+            writer.execute("UPDATE managed_archives SET organization_json=? WHERE id=?",
+                           (json.dumps({"layout": "date"}), archive_id))
+        return build(conn, archive, **kwargs)
+
+    monkeypatch.setattr(planner, "build_desired", edit_after_snapshot)
+    with pytest.raises(managed.ArchiveConflict, match="inputs changed"):
+        env.plan(archive_id)
+    assert not env.conn.execute("SELECT 1 FROM archive_sync_plans WHERE archive_id=?", (archive_id,)).fetchone()

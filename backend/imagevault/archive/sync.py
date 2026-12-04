@@ -44,6 +44,7 @@ from uuid import UUID, uuid4
 
 from ..config import get_settings
 from ..db.database import connect, transaction, utcnow
+from ..export.paths import check_alias_overlap
 from ..export.service import _journal, _open_manifest, _stage_bytes
 from ..jobs.context import JobCancelled
 from ..jobs.registry import register
@@ -86,14 +87,6 @@ class _Precondition(SafetyError):
     def __init__(self, message, entry_id=None, entry_state=None):
         super().__init__(message)
         self.entry_id, self.entry_state = entry_id, entry_state
-
-
-class _StepFailure(SafetyError):
-    """A journaled step failed after starting; ``effect`` describes the resulting DB state."""
-
-    def __init__(self, message, effect):
-        super().__init__(message)
-        self.effect = effect
 
 
 # ----------------------------------------------------------------------------------------------- helpers
@@ -360,6 +353,10 @@ def _boundaries(conn, settings, archive_id, root) -> list[str]:
     for path in containers:
         if is_within(root, path):
             raise SyncRefused(f"Archive root lies inside a protected folder ({path}); refusing to change it")
+    try:
+        check_alias_overlap(root, [Path(path) for path in containers if not is_within(path, root)])
+    except (OSError, SafetyError) as exc:
+        raise SyncRefused(f"Cannot establish archive separation from protected folders: {exc}") from exc
     nested = list(containers)
     try:
         nested += [os.path.realpath(p) for p in _safety.reserved_export_roots(conn)]
@@ -382,6 +379,7 @@ def _archive(conn, archive_id, settings) -> _Ctx:
     uuid = _archive_uuid(conn, row)
     try:
         root = _check_root(row)
+        _safety.require_local_archive_volume(root)
     except (OSError, SafetyError, ValueError) as exc:
         with transaction(conn):
             conn.execute("UPDATE managed_archives SET status='offline' WHERE id=?", (archive_id,))
@@ -410,7 +408,7 @@ class _Journal:
     def bound(self, event) -> bool:
         return event.get("archive_uuid") == self.uuid and event.get("root_identity") == self.root_identity
 
-    def records(self):
+    def records(self, *, repair=True):
         """Yield every record. A malformed record is tolerated only as the torn LAST line (crash mid-write);
         it is then terminated and marked with a ``torn_repaired`` record so later reads accept it. Any other
         malformed record raises _JournalCorrupt."""
@@ -440,6 +438,8 @@ class _Journal:
             raise _JournalCorrupt(f"Archive journal record {bad} is malformed; refusing to continue")
         handle.seek(0, os.SEEK_END)
         if buffer:   # torn final record: terminate it and mark it, keeping later records parseable
+            if not repair:
+                raise _JournalCorrupt("Archive journal has a torn record; recover the archive first")
             marker = json.dumps({"archive_id": self.archive_id, "archive_uuid": self.uuid,
                                  "root_identity": self.root_identity, "at": utcnow(), "event": "torn_repaired",
                                  "bytes": len(buffer)}).encode("utf-8")
@@ -487,7 +487,7 @@ class _Run:
     def log(self, event):
         self.journal.write(({"plan_id": self.plan_id} if self.plan_id else {}) | event)
         txn = event.get("txn")
-        if txn and event.get("event") in ("stage", "staged"):
+        if txn and event.get("event") in ("stage", "staged", "publishing", "publish_refused"):
             self.txn_records.setdefault(txn, {})[event["event"]] = event
 
     def durable_log(self, event):
@@ -649,10 +649,6 @@ class _Run:
         """S1: an action raised. The rename/publish may nevertheless have happened (e.g. a failed arrival
         post-check), so determine the outcome exactly like recovery does: locate the file(s) by identity + hash
         at their from/to/stage paths. Returns (outcome, effect); raises _NotDurable if undeterminable."""
-        first = record.get({"move": "dst", "copy": "target", "replace": "qpath", "replace_undo": "undo_q"}
-                           .get(record.get("kind"), ""))
-        if first and not _exists(first):    # the step's first change (no-replace rename/publish) never happened
-            return "rolled_back", exc.effect if isinstance(exc, _StepFailure) else on_error(exc)
         records = {"intent": record, **self.txn_records.get(txn, {})}
         scratch = _empty_report(self.archive_id)
         try:
@@ -669,13 +665,10 @@ class _Run:
         if outcome == "completed":
             return outcome, effect
 
-        def relocates(eff):
-            return any("rel_path" in u.get("set", {}) for u in (eff or {}).get("entries", []))
-        if isinstance(exc, _StepFailure) and (relocates(exc.effect) or not relocates(effect)):
-            return outcome, exc.effect
-        if relocates(effect):               # the file was found elsewhere (e.g. still in quarantine): record that
-            if effect.get("op"):
-                effect["op"] = [effect["op"][0], effect["op"][1], f"{exc}; {effect['op'][2]}"]
+        if outcome == "conflict" and record["kind"] != "move":
+            return outcome, effect
+        if outcome == "rolled_back" and record["kind"] == "replace":
+            effect["op"][2] = f"{exc}; old file restored"
             return outcome, effect
         return outcome, on_error(exc)       # nothing moved: the file is where it was (or gone / modified)
 
@@ -791,7 +784,13 @@ class _Run:
     def publish(self, holder, target):
         if os.path.lexists(target):
             raise FileExistsError(target)
-        publish_export_stage(holder.handle, holder.path, target)
+        self.log({"txn": holder.txn, "event": "publishing", "target": str(target)})
+        try:
+            publish_export_stage(holder.handle, holder.path, target)
+        except (OSError, SafetyError):
+            if norm(file_final_path(holder.handle)) == norm(holder.path):
+                self.log({"txn": holder.txn, "event": "publish_refused"})
+            raise
         holder.published = True
         if norm(file_final_path(holder.handle)) != norm(target) or list(file_identity(holder.handle)) != holder.identity:
             raise SafetyError(f"Published copy did not arrive at {target}")
@@ -867,8 +866,12 @@ def _do_copy(run: _Run, op, entry, target_rel):
                       "to_rel": target_rel, "identity": "@identity", "blake3": op["blake3"]}
     abort = {"guard_op": guard_op, "op": [op["id"], "failed", "Interrupted before the copy was published"]}
 
+    prior = run.path(entry["rel_path"]) if entry is not None else None
+
     def action(txn):
         with run.staged_copy(txn, source, source_root, target, op["blake3"], op["size"]) as holder:
+            if prior is not None and prior != target:
+                run.fs_free(prior)
             run.publish(holder, target)
             run.bytes += op["size"]
             return holder.identity
@@ -915,26 +918,13 @@ def _do_replace(run: _Run, op, entry):
 
     def action(txn):
         with run.staged_copy(txn, source, source_root, target, op["blake3"], op["size"], old, qpath) as holder:
-            run.move(old, qpath, identity, entry["blake3"])
-            run.log({"txn": txn, "event": "quarantined", "qpath": str(qpath)})
             try:
+                run.move(old, qpath, identity, entry["blake3"])
+                run.log({"txn": txn, "event": "quarantined", "qpath": str(qpath)})
                 run.publish(holder, target)
-            except (OSError, SafetyError) as exc:
-                try:
-                    run.move(qpath, old, identity, entry["blake3"])
-                except (OSError, SafetyError) as exc2:
-                    holder.keep = not holder.published
-                    message = (f"Replace failed ({exc}) and the old file could not be moved back ({exc2}); "
-                               f"both copies kept: old at {qpath}, new at {holder.path if holder.keep else target}")
-                    run.log({"txn": txn, "event": "keep_both", "error": message})
-                    raise _StepFailure(message, {
-                        "guard_op": guard_op,
-                        "entries": [{"id": entry["id"], "set": {"rel_path": qrel, "state": "conflict"}}],
-                        "op": [op["id"], "failed", message]}) from exc
-                run.log({"txn": txn, "event": "rolled_back"})
-                raise _StepFailure(f"Replace failed ({exc}); the old file was moved back unchanged",
-                                   {"guard_op": guard_op, "op": [op["id"], "failed",
-                                                                 f"Replace failed ({exc}); old file restored"]}) from exc
+            except (OSError, SafetyError):
+                holder.keep = True
+                raise
             run.bytes += op["size"]
             return holder.identity
 
@@ -1258,20 +1248,7 @@ def _undo_replace(run: _Run, op, result):
     def action(txn):
         run.move(new_path, undo_q, new_ident, new_r["blake3"])
         run.log({"txn": txn, "event": "new_moved"})
-        try:
-            run.move(old_q, back_path, old_r["identity"], old_r["blake3"])
-        except (OSError, SafetyError) as exc:
-            try:
-                run.move(undo_q, new_path, new_ident, new_r["blake3"])
-            except (OSError, SafetyError) as exc2:
-                message = (f"Undo skipped: the old file could not be moved back ({exc}) and the new one could not be "
-                           f"put back ({exc2}); both kept in quarantine: {old_q}, {undo_q}")
-                raise _StepFailure(message, {
-                    "guard_op": guard_op,
-                    "entries": [{"id": new["id"], "set": {"rel_path": undo_qrel, "state": "quarantined"}}],
-                    "op": [op["id"], "done", message]}) from exc
-            raise _StepFailure(f"Undo skipped: the old file could not be moved back ({exc}); nothing changed",
-                               {"guard_op": guard_op, "op": [op["id"], "done", f"Undo skipped: {exc}"]}) from exc
+        run.move(old_q, back_path, old_r["identity"], old_r["blake3"])
         return None
 
     def on_error(exc):
@@ -1407,10 +1384,15 @@ def recover(conn, archive_id, settings) -> dict:
     ``result["unresolved"]`` > 0 means journaled steps could not be resolved (archive offline, files locked or
     unreadable, journal unreadable or corrupt): nothing may be planned or executed for the archive until a
     later ``recover`` resolves them."""
+    with _archive_lock(archive_id):
+        return _recover_archive_locked(conn, archive_id, settings)
+
+
+def _recover_archive_locked(conn, archive_id, settings):
     row = conn.execute("SELECT * FROM managed_archives WHERE id=?", (archive_id,)).fetchone()
     if row is None:
         raise KeyError(archive_id)
-    with _archive_lock(archive_id), _durable(conn):
+    with _durable(conn):
         stale = _mark_interrupted(conn, archive_id)
         try:
             actx = _archive(conn, archive_id, settings)
@@ -1422,11 +1404,158 @@ def recover(conn, archive_id, settings) -> dict:
         try:
             with _open_journal(settings, actx) as journal:
                 report = _recover_locked(conn, actx, journal, settings)
+                if not report["unresolved"]:
+                    _revalidate_recent(conn, actx, report)
         except (OSError, SafetyError, SyncRefused) as exc:
             report = _empty_report(archive_id)
             report.update(unresolved=max(1, report["unresolved"]), error=f"Archive journal unreadable: {exc}")
         report["interrupted_plans"] = stale + report["interrupted_plans"]
         return report
+
+
+def _previous_location(conn, actx, entry):
+    """A rename can be lost on the archive drive after its DB commit survived elsewhere."""
+    identity = _identity(entry)
+    if identity is None:
+        return None
+    entry_id = entry["id"]
+    records = conn.execute("""
+        SELECT o.result_json,o.status,p.id AS plan_id FROM archive_sync_ops o
+        JOIN archive_sync_plans p ON p.id=o.plan_id
+        WHERE p.archive_id=? AND o.status IN ('done','rolled_back') AND o.result_json IS NOT NULL
+          AND (json_extract(o.result_json,'$.entry_id')=? OR json_extract(o.result_json,'$.old.entry_id')=?
+               OR json_extract(o.result_json,'$.new.entry_id')=?)
+        ORDER BY o.updated_at DESC,o.id DESC
+    """, (actx.row["id"], entry_id, entry_id, entry_id))
+    for record in records:
+        result = json.loads(record["result_json"])
+        undo = record["status"] == "rolled_back"
+        if result["kind"] == "move":
+            previous, recorded = result["from_rel"], result["to_rel"]
+            if undo:
+                previous, recorded = recorded, previous
+        elif result["kind"] == "replace" and result["old"]["entry_id"] == entry_id:
+            previous, recorded = result["old"]["from_rel"], result["old"]["to_rel"]
+            if undo:
+                previous, recorded = recorded, previous
+        elif undo and result["kind"] in ("copy", "replace"):
+            previous = result["to_rel"] if result["kind"] == "copy" else result["new"]["to_rel"]
+            recorded = quarantine_rel(_undo_tag(record["plan_id"]), previous)
+        else:
+            continue
+        current_key = rel_key(entry["rel_path"])
+        if rel_key(recorded) != current_key:
+            if rel_key(previous) != current_key or not _is_quarantine(recorded) or entry["state"] != "active":
+                continue
+            previous = recorded
+        previous_path = actx.root / _rel(previous)
+        if any(is_within(previous_path, root) for root in actx.forbidden):
+            continue
+        status, _ = _probe(previous_path, identity, entry["blake3"])
+        if status == "ok":
+            return previous
+        if status == "error":
+            raise _Unresolved(f"Cannot check previous archive location {previous}")
+    return None
+
+
+def _revalidate_recent(conn, actx, report):
+    """Check ownership recorded since the start of the latest executed plan, including later restores."""
+    from .planner import check_entry
+    latest = conn.execute(
+        """SELECT executed_at,id FROM archive_sync_plans WHERE archive_id=? AND executed_at IS NOT NULL
+           ORDER BY executed_at DESC,id DESC LIMIT 1""", (actx.row["id"],),
+    ).fetchone()
+    cutoff = latest[0] if latest else ""
+    last_id = 0
+    quarantine_errors = 0
+    while True:
+        entries = conn.execute(
+            """SELECT * FROM archive_entries WHERE archive_id=? AND updated_at>=?
+               AND state IN ('active','quarantined') AND id>? ORDER BY id LIMIT 128""",
+            (actx.row["id"], cutoff, last_id),
+        ).fetchall()
+        if not entries:
+            break
+        last_id = entries[-1]["id"]
+        changes = []
+        recovered_location = False
+        with pinned_tree(actx.root, root_identity=actx.root_identity):
+            for entry in entries:
+                status, *_ = check_entry(actx.root, entry, _NoCtx(), verify=False, mtime=True, cache={})
+                if status == "ok":
+                    continue
+                try:
+                    previous = _previous_location(conn, actx, entry) if status == "missing" else None
+                except _Unresolved as exc:
+                    report["unresolved"] += 1
+                    report["pending"].append({"entry_id": entry["id"], "reason": str(exc)})
+                    continue
+                if previous:
+                    occupied = conn.execute(
+                        "SELECT 1 FROM archive_entries WHERE archive_id=? AND rel_key=? AND id<>?",
+                        (actx.row["id"], rel_key(previous), entry["id"]),
+                    ).fetchone()
+                    if occupied:
+                        report["unresolved"] += 1
+                        report["pending"].append({"entry_id": entry["id"], "path": previous,
+                                                  "reason": "Verified previous location has another owner record"})
+                        continue
+                    state = "quarantined" if _is_quarantine(previous) else "active"
+                    changes.append((state, previous, rel_key(previous), entry["id"], entry["state"], entry["rel_path"]))
+                    status = "verified previous location recovered"
+                    recovered_location = True
+                elif entry["state"] == "quarantined":
+                    quarantine_errors += 1
+                else:
+                    state = {"missing": "missing", "modified": "modified"}.get(status, "conflict")
+                    changes.append((state, entry["rel_path"], entry["rel_key"],
+                                    entry["id"], entry["state"], entry["rel_path"]))
+                if len(report["conflicts"]) < _ERRORS_KEPT:
+                    report["conflicts"].append({"entry_id": entry["id"], "error": f"Archive recheck: {status}"})
+        if changes:
+            with transaction(conn):
+                conn.executemany(
+                    "UPDATE archive_entries SET state=?,rel_path=?,rel_key=? WHERE id=? AND state=? AND rel_path=?",
+                    changes,
+                )
+                conn.execute("UPDATE managed_archives SET status='conflicts',dirty=1 WHERE id=?",
+                             (actx.row["id"],))
+                conn.execute("UPDATE archive_sync_plans SET state='superseded' WHERE archive_id=? "
+                             "AND state='previewed'", (actx.row["id"],))
+                if latest and recovered_location:
+                    conn.execute("UPDATE archive_sync_plans SET state='interrupted' WHERE id=? AND state='completed'",
+                                 (latest["id"],))
+
+
+    from .managed import _quarantine_health_key
+
+    key = _quarantine_health_key(actx.row["id"])
+    with transaction(conn):
+        if quarantine_errors:
+            conn.execute("INSERT OR REPLACE INTO settings(key,value_json) VALUES (?,?)",
+                         (key, json.dumps(quarantine_errors)))
+        else:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+
+
+def pending_journal_changes(row, settings):
+    """Read-only check for unregister. The caller holds the archive exclusion."""
+    if not row["uuid"]:
+        return 0
+    from ..export.paths import guarded_directory
+
+    path = journal_path(settings, row["uuid"])
+    try:
+        with guarded_directory(path.parent):
+            with open_source_readonly(path) as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or is_reparse(info) or norm(file_final_path(handle)) != norm(path):
+                    raise SafetyError("Archive journal path is unsafe")
+                journal = _Journal(handle, row["id"], row["uuid"], _root_identity(row))
+                return len(_scan(journal, _empty_report(row["id"]), repair=False))
+    except FileNotFoundError:
+        return 0
 
 
 def _count_offline(conn, row, settings, report):
@@ -1458,10 +1587,10 @@ def _mark_interrupted(conn, archive_id):
     return ids
 
 
-def _scan(journal, report) -> dict[str, dict]:
+def _scan(journal, report, *, repair=True) -> dict[str, dict]:
     """Uncommitted steps bound to this registration (uuid + root identity); foreign records are counted."""
     pending: dict[str, dict] = {}
-    for event in journal.records():
+    for event in journal.records(repair=repair):
         if not journal.bound(event):
             report["ignored"] += 1
             continue
@@ -1570,6 +1699,17 @@ def _probes(*checks):
     return out
 
 
+def _require_known_stage(run, intent, records):
+    if "publishing" not in records or "publish_refused" in records or "stage_cleanup" in records:
+        return
+    staged = records.get("staged", {})
+    path = Path(staged["stage"])
+    run.inside(path)
+    digest = intent.get("new_blake3", intent.get("blake3"))
+    if not _probes((path, staged.get("identity"), digest))[0]:
+        raise _Unresolved("The verified staging file could not be located at its staging or approved path")
+
+
 def _reconcile(run: _Run, intent, records, report):
     kind = intent.get("kind")
     done, abort = intent.get("done_effect"), intent.get("abort_effect")
@@ -1579,7 +1719,10 @@ def _reconcile(run: _Run, intent, records, report):
         effect = records["done"].get("effect")
         if effect is None and "effect" not in records["done"]:
             effect = _fill(done, records["done"].get("identity"))
-        return "completed", effect
+        if effect and _present(run.conn, effect):
+            return "completed", effect
+        # A journal and the archive may be on different drives. If the DB
+        # has yet to record this change, confirm the file outcome again.
     if "failed" in records and "effect" in records["failed"]:
         return "failed", records["failed"]["effect"]
     if kind == "move":
@@ -1599,6 +1742,7 @@ def _reconcile(run: _Run, intent, records, report):
         staged = records.get("staged")
         if staged and _probes((target, staged.get("identity"), intent.get("blake3")))[0]:
             return "completed", _fill(done, staged["identity"])
+        _require_known_stage(run, intent, records)
         _drop_stage(run, records, report)
         return "rolled_back", abort
     if kind == "replace":
@@ -1609,21 +1753,28 @@ def _reconcile(run: _Run, intent, records, report):
         staged = records.get("staged")
         new_ok = bool(staged) and _probes((target, staged.get("identity"), intent.get("new_blake3")))[0]
         in_q, at_old = _probes((qpath, identity, digest), (old, identity, digest))
-        if new_ok and in_q:
+        if new_ok and in_q and not at_old:
             return "completed", _fill(done, staged["identity"])
-        if at_old:
+        if new_ok:
+            raise _Unresolved("The new copy arrived but the replaced file's location cannot be confirmed")
+        _require_known_stage(run, intent, records)
+        if at_old and not in_q:
             _drop_stage(run, records, report)
             return "rolled_back", abort
         if in_q and not os.path.lexists(old):
             run.move(qpath, old, identity, digest)
             _drop_stage(run, records, report)
             return "rolled_back", abort
-        if in_q:
-            effect = _conflict(intent, f"Replace interrupted; old file kept in quarantine at {qpath}, "
-                                       f"its original path is occupied")
+        if in_q and not at_old:
+            stage = records.get("staged")
+            if stage:
+                report["uncertain"].append({"path": stage["stage"], "identity": stage["identity"],
+                                            "reason": "Replacement stage retained while the original path is occupied"})
+            effect = _conflict(intent, f"Replace interrupted; both copies kept. The old file is in quarantine at "
+                                       f"{qpath} and its original path is occupied")
             effect["entries"] = [{"id": intent["entry_id"], "set": {"rel_path": intent["qrel"], "state": "conflict"}}]
             return "conflict", effect
-        return "conflict", _conflict(intent, "Recovery could not locate the replaced file")
+        raise _Unresolved("Recovery could not locate the replaced file unambiguously")
     if kind == "replace_undo":
         new_path, undo_q, old_q, back = (Path(intent[k]) for k in ("new_path", "undo_q", "old_q", "back"))
         for path in (new_path, undo_q, old_q, back):
@@ -1632,13 +1783,15 @@ def _reconcile(run: _Run, intent, records, report):
         o_id, o_b3 = intent.get("old_identity"), intent.get("old_blake3")
         new_home, new_q, old_home, old_in_q = _probes((new_path, n_id, n_b3), (undo_q, n_id, n_b3),
                                                       (back, o_id, o_b3), (old_q, o_id, o_b3))
-        if new_q and old_home:
+        if new_q and old_home and not (new_home or old_in_q):
             return "completed", done
-        if new_home and old_in_q:
+        if new_home and old_in_q and not (new_q or old_home):
             return "rolled_back", abort
         if new_q and old_in_q and not os.path.lexists(new_path):
             run.move(undo_q, new_path, n_id, n_b3)
             return "rolled_back", abort
+        if new_home == new_q or old_home == old_in_q:
+            raise _Unresolved("Undo could not locate both representatives unambiguously")
         effect = {"guard_op": (abort or {}).get("guard_op"),
                   "op": [intent["op_id"], "done", "Undo interrupted; files left where recovery found them, "
                                                   "run verify"] if intent.get("op_id") else None,
@@ -1646,6 +1799,8 @@ def _reconcile(run: _Run, intent, records, report):
                               {"id": intent["old_id"], "set": {"state": "conflict"}}]}
         if new_q:
             effect["entries"][0]["set"]["rel_path"] = intent["undo_qrel"]
+        if old_home:
+            effect["entries"][1]["set"]["rel_path"] = intent["back_rel"]
         return "conflict", effect
     return "conflict", _conflict(intent, f"Unknown journal step {kind!r}")
 
@@ -1661,6 +1816,10 @@ def _drop_stage(run, records, report):
     unresolved (M3)."""
     staged, stage = records.get("staged"), records.get("stage")
     if staged:
+        # Only record safe cleanup after the held stage has been distinguished from
+        # a published copy. A crash after removal can then replay the rollback.
+        txn = records["intent"]["txn"]
+        run.durable_log({"txn": txn, "event": "stage_cleanup", "stage": staged["stage"]})
         if run.remove_stage(staged["stage"], staged.get("identity")):
             report["stages_removed"].append(staged["stage"])
         elif _exists(staged["stage"]):

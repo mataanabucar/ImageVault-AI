@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
 from string import Formatter
 
-from ..safety import (SafetyError, directory_identity, is_reparse, is_within, pin_directory,
+from ..safety import (SafetyError, directory_identity, guarded_windows_directory, is_reparse, is_within, pin_directory,
                       validate_destination_root)
 
 
@@ -75,6 +75,10 @@ def check_parents(folder: Path) -> None:
 
 @contextmanager
 def guarded_directory(folder: Path, *, create=False):
+    if os.name == "nt":
+        with guarded_windows_directory(folder, create=create):
+            yield
+        return
     with ExitStack() as pins:
         for parent in (*reversed(folder.parents), folder):
             try:

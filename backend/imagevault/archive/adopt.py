@@ -30,6 +30,7 @@ from uuid import uuid4
 from ..config import get_settings
 from ..db.database import connect, transaction, utcnow
 from ..export.paths import guarded_directory
+from ..safety import assert_app_owned
 from ..jobs.registry import register
 from .. import safety
 from ..safety import (SafetyError, check_managed_file, file_final_path, file_identity, is_reparse, is_within, norm,
@@ -324,9 +325,9 @@ def scan(conn, ctx, settings, params) -> Path:
     walk = _walk(conn, ctx, root)
     _hash_all(conn, ctx, root, settings, walk["files"])
     directory = results_dir(settings)
-    directory.mkdir(parents=True, exist_ok=True)
+    assert_app_owned(directory, settings.data_dir)
     path = directory / f"adopt-{ctx.job_id or 0}-{uuid4().hex}.jsonl"
-    with guarded_directory(directory), open_manifest_file(path, append=False) as out:
+    with guarded_directory(directory, create=True), open_manifest_file(path, append=False) as out:
         _journal(out, {"kind": "header", "root": str(root), "root_identity": identity, "name": params.get("name"),
                        "export_ids": records["exports"], "manifest_paths": params.get("manifest_paths") or [],
                        "created_at": utcnow()})

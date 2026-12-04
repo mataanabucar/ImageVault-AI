@@ -61,6 +61,8 @@ def _guard(fn, *args, **kwargs):
 def _details(conn, content_id: int) -> dict:
     _guard(org._require_contents, conn, [content_id])
     info = dict(org.resolve(conn, [content_id])[content_id])
+    from ...archive.managed import filename_overrides
+
     archives = []
     for archive in conn.execute("SELECT * FROM managed_archives ORDER BY id").fetchall():
         try:
@@ -71,7 +73,8 @@ def _details(conn, content_id: int) -> dict:
         entry = conn.execute("""SELECT rel_path FROM archive_entries WHERE archive_id=? AND content_id=?
                                 AND state='active' ORDER BY id LIMIT 1""", (archive["id"], content_id)).fetchone()
         archives.append({"archive_id": archive["id"], "name": archive["name"], "layout": layout,
-                         "planned_dir": dest.dir if dest else None, "current_rel_path": entry[0] if entry else None})
+                         "planned_dir": dest.dir if dest else None, "current_rel_path": entry[0] if entry else None,
+                         "filename_override": filename_overrides(conn, archive["id"], [content_id]).get(content_id)})
     info["archives"] = archives
     return info
 

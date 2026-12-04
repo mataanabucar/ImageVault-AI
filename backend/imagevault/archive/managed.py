@@ -137,10 +137,20 @@ def insert_archive(conn, settings, *, name: str, root, layout: dict, naming_json
            OR EXISTS (SELECT 1 FROM jobs j WHERE j.kind='export' AND j.state IN ({marks})
                       AND (j.id=e.job_id OR json_extract(j.params_json,'$.export_id')=e.id))
     """, ACTIVE_JOB_STATES).fetchall():
-        for path in {dest, os.path.realpath(dest)}:
+        try:
+            path = Path(os.path.realpath(dest))
+            if not path.is_absolute():
+                raise SafetyError("the export destination is unavailable")
+            # A queued export may not have created its destination yet. For a running
+            # export, an absent destination also makes its previously resolved identity unknown.
+            if not path.exists() and conn.execute("SELECT state FROM exports WHERE id=?", (export_id,)).fetchone()[0] == "running":
+                raise SafetyError("the running export destination is unavailable")
             if is_within(canonical, path) or is_within(path, canonical):
-                raise SafetyError(f"Archive folder overlaps the destination of export #{export_id} ({dest}), which "
-                                  "is queued or running; wait for the export to finish before registering it")
+                raise SafetyError("the folders overlap")
+            check_alias_overlap(canonical, [path])
+        except (OSError, SafetyError, ValueError) as exc:
+            raise SafetyError(f"Cannot register while export #{export_id} ({dest}) is queued or running: {exc}") from exc
+    safety.require_local_archive_volume(canonical)
     return conn.execute("""
         INSERT INTO managed_archives(name,root,uuid,root_identity_json,organization_json,naming_json,scope_json,
                                      status,dirty,adopted_from_export_id,created_at)
@@ -210,7 +220,19 @@ def unregister(conn, archive_id: int, settings=None) -> None:
     """Forget the archive (DB only). Files in the folder, including the quarantine, are never touched.
     Refused (409) while the executor's journal has unresolved intents or staging files (M2): forgetting the
     archive then would lose the record of which files the app owns."""
-    get_archive(conn, archive_id)
+    from . import sync
+
+    try:
+        with sync._archive_lock(archive_id):
+            _unregister_locked(conn, archive_id, settings)
+    except sync.SyncRefused as exc:
+        raise ArchiveConflict(str(exc)) from exc
+
+
+def _unregister_locked(conn, archive_id, settings):
+    from . import sync
+
+    row = get_archive(conn, archive_id)
     if active_job(conn, archive_id):
         raise ArchiveConflict("Wait for the running archive job to finish")
     from ..config import Settings, get_settings
@@ -220,24 +242,61 @@ def unregister(conn, archive_id: int, settings=None) -> None:
     if db_file and os.path.normcase(os.path.realpath(db_file)) != os.path.normcase(
             os.path.realpath(settings.db_path)):
         settings = Settings(data_dir=Path(db_file).parent)   # the library this connection belongs to
-    report = recover_archive(conn, archive_id, settings)
-    if report.get("unresolved"):
-        paths = [p["path"] for p in report.get("pending") or [] if isinstance(p, dict) and p.get("path")]
-        raise ArchiveConflict(
-            f"{report['unresolved']} interrupted archive change(s) or staging file(s) are not resolved yet"
-            + (f" ({', '.join(paths[:5])})" if paths else "")
-            + "; reconnect the archive / release locked files and let recovery finish before unregistering it")
+    try:
+        pending = sync.pending_journal_changes(row, settings)
+    except (OSError, SafetyError, ValueError) as exc:
+        raise ArchiveConflict(f"Cannot check interrupted archive changes: {exc}") from exc
+    if pending:
+        raise ArchiveConflict(f"{pending} interrupted archive change(s) are not resolved yet. "
+                              "Reconnect the archive or release locked files, then run Verify before unregistering.")
     with transaction(conn):
+        if active_job(conn, archive_id):
+            raise ArchiveConflict("Wait for the queued archive job to finish")
         plans = "SELECT id FROM archive_sync_plans WHERE archive_id=?"
         conn.execute(f"DELETE FROM archive_sync_ops WHERE plan_id IN ({plans})", (archive_id,))
         conn.execute("DELETE FROM archive_sync_plans WHERE archive_id=?", (archive_id,))
         conn.execute("DELETE FROM archive_untracked WHERE archive_id=?", (archive_id,))
         conn.execute("DELETE FROM archive_entries WHERE archive_id=?", (archive_id,))
-        conn.execute("DELETE FROM settings WHERE key=?", (_recovery_key(archive_id),))
+        conn.execute("DELETE FROM settings WHERE key IN (?,?)",
+                     (_recovery_key(archive_id), _quarantine_health_key(archive_id)))
+        conn.execute("DELETE FROM settings WHERE key GLOB ?", (_filename_prefix(archive_id) + "*",))
         conn.execute("DELETE FROM managed_archives WHERE id=?", (archive_id,))
 
 
 # ----------------------------------------------------------------------------- recovery (S1)
+def _filename_prefix(archive_id):
+    return f"archive_filename:{archive_id}:"
+
+
+def filename_overrides(conn, archive_id, content_ids) -> dict[int, str]:
+    prefix = _filename_prefix(archive_id)
+    keys = [prefix + str(content_id) for content_id in content_ids]
+    return {int(key.removeprefix(prefix)): json.loads(value) for key, value in conn.execute(
+        "SELECT key,value_json FROM settings WHERE key IN (SELECT value FROM json_each(?))",
+        (json.dumps(keys),),
+    )}
+
+
+def save_filename_override(conn, archive_id, content_id, name):
+    if name is not None:
+        problem = org.reserved_component(name)
+        if problem:
+            raise ArchiveError(problem)
+    if not conn.execute("SELECT 1 FROM contents WHERE id=?", (content_id,)).fetchone():
+        raise KeyError(content_id)
+    key = _filename_prefix(archive_id) + str(content_id)
+    with transaction(conn):
+        if name is None:
+            conn.execute("DELETE FROM settings WHERE key=?", (key,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO settings(key,value_json) VALUES (?,?)", (key, json.dumps(name)))
+        conn.execute("UPDATE managed_archives SET dirty=1 WHERE id=?", (archive_id,))
+
+
+def _quarantine_health_key(archive_id: int) -> str:
+    return f"archive_quarantine_health_{archive_id}"
+
+
 def _recovery_key(archive_id: int) -> str:
     return f"archive_recovery_unresolved:{int(archive_id)}"
 
@@ -335,37 +394,48 @@ def active_job(conn, archive_id: int | None = None, kinds=ARCHIVE_JOB_KINDS):
 
 
 def library_digest(conn, archive) -> str:
-    """Cheap digest of everything that can change an archive's desired state: category assignments and
-    categories, duplicate groups/decisions, exclusions and file availability, generated/manual name inputs,
-    people names, and the archive's own organization/naming/scope. Aggregates only (no per-row loads)."""
+    """Hash exact, ordered desired-state inputs without loading the library into memory."""
     h = hashlib.sha256()
     queries = (
-        """SELECT count(*),total((content_id*2654435761+category_id*40503)%1000000007),
-                  total(length(state)*content_id+length(source)*category_id),max(updated_at)
-           FROM content_categories""",
+        "SELECT content_id,category_id,score,source,state FROM content_categories ORDER BY content_id,category_id",
         "SELECT id,name,enabled,kind FROM categories ORDER BY id",
-        """SELECT count(*),total(id*length(status)),total(coalesce(recommended_content_id,0)*(id%9973+1)),
-                  total(coalesce(recommended_file_id,0)),total(length(coalesce(user_keep_json,''))*(id%9973+1)),
-                  max(coalesce(reviewed_at,'')),group_concat(DISTINCT status)
-           FROM dup_groups""",
-        "SELECT count(*),total((group_id*1000003+content_id)%1000000007),total(length(role)*content_id) FROM dup_members",
-        """SELECT count(*),total(id*excluded),total(coalesce(content_id,0)*(id%9973+1)),
-                  total((status IN ('missing','error'))*id),total(mtime_ns%1000003),total((origin='system')*id),
-                  total(length(rel_path)*(id%9973+1))
-           FROM files""",
-        "SELECT count(*),total(id),max(coalesce(capture_time,'')),total(decode_status='ok') FROM contents",
-        "SELECT count(*),max(created_at),total(length(coalesce(description,''))) FROM content_descriptions",
+        """SELECT id,kind,status,recommended_content_id,recommended_file_id,user_keep_json
+           FROM dup_groups ORDER BY id""",
+        "SELECT group_id,content_id,role,relation FROM dup_members ORDER BY group_id,content_id",
+        """SELECT id,source_id,path,rel_path,name,content_id,size,mtime_ns,status,origin,origin_score,path_lc,excluded,detected_format
+           FROM files ORDER BY id""",
+        """SELECT id,blake3,size,capture_time,decode_status,quality_score,width,height,format,people_count
+           FROM contents ORDER BY id""",
+        "SELECT id,path FROM sources ORDER BY id",
         "SELECT id,name FROM face_clusters WHERE length(trim(coalesce(name,'')))>0 ORDER BY id",
-        "SELECT count(*),total(coalesce(cluster_id,0)*(id%9973+1)),total(user_assigned),total(ignored) FROM faces",
+        "SELECT id,content_id,cluster_id,user_assigned,ignored,score FROM faces ORDER BY id",
     )
     for sql in queries:
-        h.update(repr([tuple(r) for r in conn.execute(sql)]).encode())
-        h.update(b"\x00")
+        _digest_rows(h, conn, sql)
     _organization_digest(conn, archive, h)
+    _digest_rows(h, conn, "SELECT key,value_json FROM settings WHERE key GLOB ? ORDER BY key",
+                 (_filename_prefix(archive["id"]) + "*",))
+    if archive["naming_json"]:
+        from ..naming.describe import detailed_generator
+
+        h.update(detailed_generator(conn).encode())
+        for sql in (
+            """SELECT content_id,generator,status,description,raw_caption,ocr_text,created_at
+               FROM content_descriptions ORDER BY content_id,generator""",
+            "SELECT content_id,kind,model,text,created_at FROM content_text ORDER BY content_id,kind,model",
+        ):
+            _digest_rows(h, conn, sql)
     for column in ("organization_json", "naming_json", "scope_json"):
         h.update(str(archive[column]).encode())
         h.update(b"\x00")
     return h.hexdigest()
+
+
+def _digest_rows(h, conn, sql, params=()):
+    for row in conn.execute(sql, params):
+        h.update(repr(tuple(row)).encode())
+        h.update(b"\x00")
+    h.update(b"\x01")
 
 
 def _organization_digest(conn, archive, h) -> None:
@@ -379,21 +449,16 @@ def _organization_digest(conn, archive, h) -> None:
     if layout != "organized":
         return
     queries = (
-        ("""SELECT count(*),total((content_id*2654435761+coalesce(primary_category_id,0)*40503)%1000000007),
-                   total(coalesce(subcategory_id,0)*(content_id%9973+1)),max(updated_at) FROM content_organization""",
-         ()),
-        ("""SELECT count(*),total((content_id*2654435761+length(tag_key)*40503)%1000000007),
-                   total(unicode(tag)*(content_id%9973+1)+length(tag)),total(length(source)*content_id),
-                   max(created_at) FROM content_tags""", ()),
+        ("SELECT content_id,primary_category_id,subcategory_id FROM content_organization ORDER BY content_id", ()),
+        ("SELECT content_id,tag_key,tag,source FROM content_tags ORDER BY content_id,tag_key", ()),
         ("""SELECT coalesce(archive_id,0),category_id,template FROM destination_mappings
             WHERE archive_id IS NULL OR archive_id=? ORDER BY 1,2""", (archive["id"],)),
-        ("SELECT id,priority,organizational,coalesce(parent_id,0) FROM categories ORDER BY id", ()),
-        ("""SELECT count(*),total((content_id*2654435761+category_id*40503)%1000000007*length(decision)),
-                   max(updated_at) FROM category_evidence""", ()),
+        ("SELECT id,priority,organizational,parent_id FROM categories ORDER BY id", ()),
+        ("""SELECT content_id,category_id,decision,score FROM category_evidence
+            ORDER BY content_id,category_id""", ()),
     )
     for sql, args in queries:
-        h.update(repr([tuple(r) for r in conn.execute(sql, args)]).encode())
-        h.update(b"\x00")
+        _digest_rows(h, conn, sql, args)
 
 
 def counts(conn, archive_id: int) -> dict:
@@ -404,7 +469,9 @@ def counts(conn, archive_id: int) -> dict:
     """, (archive_id,)).fetchone()
     untracked = conn.execute("SELECT count(*) FROM archive_untracked WHERE archive_id=? AND status='untracked'",
                              (archive_id,)).fetchone()[0]
-    return {"entries": row[0], "active": row[1], "quarantined": row[2], "conflicts": row[3], "missing": row[4],
+    health = conn.execute("SELECT value_json FROM settings WHERE key=?", (_quarantine_health_key(archive_id),)).fetchone()
+    return {"entries": row[0], "active": row[1], "quarantined": row[2],
+            "conflicts": row[3] + (int(health[0]) if health else 0), "missing": row[4],
             "untracked": untracked}
 
 
@@ -423,18 +490,21 @@ def evaluate(conn, archive, *, write: bool = True) -> dict:
     online = is_online(archive)
     plan = latest_plan(conn, archive["id"])
     digest = library_digest(conn, archive)
-    dirty = plan is None or plan["state_digest"] != digest
     c = counts(conn, archive["id"])
+    stale = plan is None or plan["state_digest"] != digest
+    dirty = stale or bool(c["missing"] or c["conflicts"]) or plan["state"] in ("failed", "interrupted")
     if not online:
         status = "offline"
     elif active_job(conn, archive["id"]) or (plan is not None and plan["state"] in ("queued", "running")):
         status = "processing"
     elif c["conflicts"] or unresolved_recovery(conn, archive["id"]):
         status = "conflicts"
-    elif plan is None or dirty or plan["state"] in ("failed", "interrupted"):
+    elif stale or plan["state"] in ("failed", "interrupted"):
         status = "out_of_sync"
     elif pending_actions(conn, plan["id"]):
         status = "awaiting_review" if plan["state"] == "previewed" else "out_of_sync"
+    elif c["missing"]:
+        status = "out_of_sync"
     elif json.loads(plan["summary_json"] or "{}").get("conflict"):
         status = "conflicts"
     else:

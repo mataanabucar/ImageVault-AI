@@ -306,22 +306,33 @@ def plan_archive(conn, archive_id: int, ctx, settings=None, *, verify: bool = Fa
     if conn.execute("SELECT 1 FROM archive_sync_plans WHERE archive_id=? AND state IN ('queued','running')",
                     (archive_id,)).fetchone():
         raise ArchiveConflict("A sync of this archive is queued or running")
-    archive = get_archive(conn, archive_id)
     if conn.execute("PRAGMA temp_store").fetchone()[0] != 1:
         conn.execute("PRAGMA temp_store=FILE")
-    digest = library_digest(conn, archive)
-    checked = verify_entries(conn, archive, ctx, verify=verify)
-    ctx.progress(stage="desired")
-    ctx.check()
-    desired = build_desired(conn, archive, verified=True)
-    ctx.check()
-    summary = diff(conn, archive)
+    # Use one snapshot for the inputs, TEMP tables and digest, even when edits occur during verification.
+    conn.execute("BEGIN")
+    try:
+        archive = get_archive(conn, archive_id)
+        digest = library_digest(conn, archive)
+        checked = verify_entries(conn, archive, ctx, verify=verify)
+        ctx.progress(stage="desired")
+        ctx.check()
+        desired = build_desired(conn, archive, verified=True)
+        ctx.check()
+        summary = diff(conn, archive)
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
     summary.update(eligible=desired["eligible"], renumbered=desired["renumbered"], entries_checked=checked["checked"],
                    hashed=checked["hashed"], verify=bool(verify), library_digest=digest)
     actionable = sum(summary[op] for op in OPS if op != "conflict")
     status = "awaiting_review" if actionable else ("conflicts" if summary["conflict"] else "up_to_date")
     now = utcnow()
     with transaction(conn):
+        current = get_archive(conn, archive_id)
+        if library_digest(conn, current) != digest:
+            raise ArchiveConflict("Archive inputs changed while building the preview. Check for changes again.")
         conn.execute("UPDATE archive_sync_plans SET state='superseded' WHERE archive_id=? AND state='previewed'",
                      (archive_id,))
         plan_id = conn.execute("""

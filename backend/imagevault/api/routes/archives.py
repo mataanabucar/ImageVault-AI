@@ -42,8 +42,9 @@ def _guard(request: Request, settings=Depends(settings_dep)):
 
 
 class Organization(BaseModel):
-    layout: Literal["category", "date", "person", "original", "custom"] = "date"
+    layout: Literal["category", "date", "person", "original", "custom", "organized"] = "date"
     template: Optional[str] = Field(None, max_length=512)
+    fallback: Optional[str] = Field(None, max_length=512)
 
 
 class ArchiveCreate(BaseModel):
@@ -78,6 +79,10 @@ class AdoptApply(BaseModel):
     organization: Optional[Organization] = None
     naming: Optional[NamingOptions] = None
     scope: Optional[Scope] = None
+
+
+class FilenameOverride(BaseModel):
+    name: Optional[str] = Field(..., min_length=1, max_length=120)
 
 
 class PlanRequest(BaseModel):
@@ -241,10 +246,22 @@ def patch(archive_id: int, body: ArchivePatch, conn=Depends(get_conn)):
     return managed.view(conn, managed.get_archive(conn, archive_id))
 
 
+@router.put("/archives/{archive_id:int}/filenames/{content_id:int}", dependencies=[Depends(_guard)])
+def set_filename(archive_id: int, content_id: int, body: FilenameOverride, conn=Depends(get_conn)):
+    with _submit_lock:
+        _archive(conn, archive_id)
+        _require_idle(conn, archive_id)
+        if not conn.execute("SELECT 1 FROM contents WHERE id=?", (content_id,)).fetchone():
+            raise HTTPException(404, "Image not found")
+        _errors(managed.save_filename_override, conn, archive_id, content_id, body.name)
+    return body.model_dump()
+
+
 @router.delete("/archives/{archive_id:int}", dependencies=[Depends(_guard)])
 def unregister(archive_id: int, conn=Depends(get_conn)):
-    _archive(conn, archive_id)
-    _errors(managed.unregister, conn, archive_id)
+    with _submit_lock:
+        _archive(conn, archive_id)
+        _errors(managed.unregister, conn, archive_id)
     return {"id": archive_id, "unregistered": True, "files_touched": 0}
 
 

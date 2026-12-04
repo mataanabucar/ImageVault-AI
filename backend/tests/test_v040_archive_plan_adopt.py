@@ -130,3 +130,13 @@ def test_adopt_refusals(env):
     with pytest.raises(safety.SafetyError):
         adopt.scan(env.conn, NullJobContext(), env.settings, {"root": str(env.root)})
     assert managed.get_archive(env.conn, archive_id)
+
+
+def test_adoption_results_never_create_a_directory_through_data_junction(env):
+    env.root.mkdir()
+    outside = env.tmp / "protected"
+    outside.mkdir()
+    _make_junction(env.settings.data_dir / "archives", outside)
+    with pytest.raises((safety.SafetyError, OSError)):
+        adopt.scan(env.conn, NullJobContext(), env.settings, {"root": str(env.root)})
+    assert not list(outside.iterdir())

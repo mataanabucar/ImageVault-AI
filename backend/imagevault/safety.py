@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import stat
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import BinaryIO, Iterable
 
@@ -42,6 +43,34 @@ if os.name == "nt":
     _set_info = _win_api("SetFileInformationByHandle", win.BOOL, win.HANDLE,
                          ct.c_int, win.LPVOID, win.DWORD)
 
+    _ntdll = ct.WinDLL("ntdll")
+
+    class _UnicodeString(ct.Structure):
+        _fields_ = [("length", win.USHORT), ("maximum", win.USHORT), ("buffer", win.LPWSTR)]
+
+    class _ObjectAttributes(ct.Structure):
+        _fields_ = [("length", win.ULONG), ("root", win.HANDLE), ("name", ct.POINTER(_UnicodeString)),
+                    ("attributes", win.ULONG), ("security", win.LPVOID), ("quality", win.LPVOID)]
+
+    class _IoStatus(ct.Structure):
+        _fields_ = [("status", ct.c_void_p), ("information", ct.c_size_t)]
+
+    _nt_create = _ntdll.NtCreateFile
+    _nt_create.restype = win.LONG
+    _nt_create.argtypes = [ct.POINTER(win.HANDLE), win.DWORD, ct.POINTER(_ObjectAttributes),
+                           ct.POINTER(_IoStatus), win.LPVOID, win.ULONG, win.ULONG, win.ULONG,
+                           win.ULONG, win.LPVOID, win.ULONG]
+    _nt_set = _ntdll.NtSetInformationFile
+    _nt_set.restype = win.LONG
+    _nt_set.argtypes = [win.HANDLE, ct.POINTER(_IoStatus), win.LPVOID, win.ULONG, win.ULONG]
+    _nt_error = _ntdll.RtlNtStatusToDosError
+    _nt_error.argtypes = [win.LONG]
+    _nt_error.restype = win.ULONG
+    _flush = _win_api("FlushFileBuffers", win.BOOL, win.HANDLE)
+    _drive_type = _win_api("GetDriveTypeW", win.UINT, win.LPCWSTR)
+    _volume_info = _win_api("GetVolumeInformationByHandleW", win.BOOL, win.HANDLE, win.LPWSTR,
+                            win.DWORD, win.LPVOID, win.LPVOID, win.LPVOID, win.LPWSTR, win.DWORD)
+
     _READ = 0x80000000
     _WRITE = 0x40000000
     _DELETE = 0x00010000
@@ -68,8 +97,34 @@ if os.name == "nt":
             raise ct.WinError(error)
         return handle
 
-    def _windows_stream(path, access, share, disposition, mode, flags):
-        handle = _open_windows(path, access, share, disposition, _OPEN_REPARSE_POINT)
+    def _relative_open(parent, name, access, share, disposition, *, directory=False):
+        if not name or name in (".", "..") or name.rstrip(" .") != name or any(c in name for c in "\\/:\x00"):
+            raise SafetyError(f"Unsafe path component: {name!r}")
+        buffer = ct.create_unicode_buffer(name)
+        length = len(name.encode("utf-16-le"))
+        string = _UnicodeString(length, length + 2, ct.cast(buffer, win.LPWSTR))
+        attributes = _ObjectAttributes(ct.sizeof(_ObjectAttributes), parent, ct.pointer(string),
+                                       0x1040, None, None)  # OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
+        handle, status = win.HANDLE(), _IoStatus()
+        options = 0x20 | (0x1 if directory else 0x40)  # synchronous, directory or nondirectory
+        result = _nt_create(ct.byref(handle), access | 0x100000, ct.byref(attributes), ct.byref(status),
+                            None, 0, share, disposition, options, None, 0)
+        if result < 0:
+            error = _nt_error(result)
+            if error == 4395:
+                raise SafetyError(f"Refusing reparse point: {name}")
+            if error in (80, 183):
+                raise FileExistsError(name)
+            raise ct.WinError(error)
+        return handle.value
+
+    def _windows_stream(path, access, share, disposition, mode, flags, *, guarded=False):
+        if guarded:
+            with guarded_windows_directory(Path(path).parent) as parent:
+                handle = _relative_open(parent, Path(path).name, access, share,
+                                        2 if disposition == _CREATE_NEW else 1)
+        else:
+            handle = _open_windows(path, access, share, disposition, _OPEN_REPARSE_POINT)
         try:
             fd = msvcrt.open_osfhandle(handle, os.O_BINARY | flags)
         except BaseException:
@@ -80,6 +135,94 @@ if os.name == "nt":
         except BaseException:
             os.close(fd)
             raise
+
+
+_directory_handles = ContextVar("directory_handles", default=None)
+
+
+@contextmanager
+def guarded_windows_directory(folder, *, create=False):
+    """Open components from the closest pinned ancestor, without following reparse points."""
+    target = Path(os.path.abspath(folder))
+    existing = _directory_handles.get() or {}
+    owned = {}
+    token = None
+    try:
+        chain = [*reversed(target.parents), target]
+        for index in range(len(chain) - 1, -1, -1):
+            if chain[index] in existing:
+                handle = existing[chain[index]]
+                start = index + 1
+                break
+        else:
+            handle = _pin_dir_handle(chain[0])
+            owned[chain[0]] = handle
+            start = 1
+        if not _handle_is_plain_dir(handle):
+            raise SafetyError(f"Unsafe pinned directory for {target}")
+        for component in chain[start:]:
+            handle = _relative_open(handle, component.name, _LIST_DIRECTORY | _READ_ATTRIBUTES,
+                                    _SHARE_READ_WRITE, 3 if create else 1, directory=True)
+            owned[component] = handle
+            if not _handle_is_plain_dir(handle):
+                raise SafetyError(f"Unsafe directory component: {component}")
+        token = _directory_handles.set(existing | owned)
+        yield handle
+    finally:
+        if token is not None:
+            _directory_handles.reset(token)
+        for handle in reversed(tuple(owned.values())):
+            _close(handle)
+
+
+def require_local_archive_volume(path):
+    """Managed writes are supported on local Windows NTFS volumes."""
+    if os.name != "nt":
+        raise SafetyError("Managed archives require Windows handle-level protections")
+    path = Path(path)
+    if _drive_type(path.anchor) not in (2, 3):  # removable, fixed
+        raise SafetyError("Managed archive updates require a local NTFS volume")
+    with guarded_windows_directory(path) as handle:
+        filesystem = ct.create_unicode_buffer(32)
+        if not _volume_info(handle, None, 0, None, None, None, filesystem, len(filesystem)):
+            raise ct.WinError(ct.get_last_error())
+        if filesystem.value != "NTFS":
+            raise SafetyError("Managed archive updates require a local NTFS volume")
+
+
+@contextmanager
+def hold_app_instance(app_dir):
+    """Prevent overlapping server processes from opening the same library registry."""
+    path = Path(app_dir) / ".server.lock"
+    if os.name == "nt":
+        with guarded_windows_directory(path.parent, create=True) as parent:
+            try:
+                handle = _relative_open(parent, path.name, _WRITE, 0, 3)
+            except PermissionError as exc:
+                raise SafetyError(f"Cannot lock ImageVault data directory {app_dir}: {exc}") from exc
+            try:
+                yield
+            finally:
+                _close(handle)
+    else:
+        import fcntl
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+
+def flush_published_file(handle):
+    """Request a flush on the same handle used to publish the staging file."""
+    if os.name == "nt":
+        if not _flush(msvcrt.get_osfhandle(handle.fileno())):
+            raise ct.WinError(ct.get_last_error())
+    else:
+        os.fsync(handle.fileno())
 
 
 def file_final_path(handle: BinaryIO) -> Path:
@@ -164,7 +307,7 @@ def open_manifest_file(path, *, append: bool) -> BinaryIO:
     if os.name == "nt":
         return _windows_stream(path, _READ | (_APPEND_DATA if append else _WRITE), _SHARE_READ,
                                _OPEN_EXISTING if append else _CREATE_NEW,
-                               "a+b" if append else "r+b", os.O_APPEND if append else os.O_RDWR)
+                               "a+b" if append else "r+b", os.O_APPEND if append else os.O_RDWR, guarded=True)
     flags = os.O_APPEND if append else os.O_CREAT | os.O_EXCL
     fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | flags, 0o600)
     return os.fdopen(fd, "a+b" if append else "r+b", buffering=0)
@@ -172,7 +315,7 @@ def open_manifest_file(path, *, append: bool) -> BinaryIO:
 
 def open_export_stage(path) -> BinaryIO:
     if os.name == "nt":
-        return _windows_stream(path, _READ | _DELETE, 0, _OPEN_EXISTING, "rb", os.O_RDONLY)
+        return _windows_stream(path, _READ | _DELETE, 0, _OPEN_EXISTING, "rb", os.O_RDONLY, guarded=True)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     return os.fdopen(fd, "rb", buffering=0)
 
@@ -202,17 +345,8 @@ def publish_export_stage(handle: BinaryIO, stage: Path, destination: Path) -> No
         remove_export_stage(handle, stage, published_link=True)
         return
 
-    class RenameInfo(ct.Structure):
-        _fields_ = [("flags", win.DWORD), ("root", win.HANDLE), ("length", win.DWORD),
-                    ("name", win.WCHAR * (len(str(destination).encode("utf-16-le")) // 2 + 1))]
-
-    name = str(destination)
-    rename = RenameInfo(0, None, len(name.encode("utf-16-le")), name)
-    if not _set_info(msvcrt.get_osfhandle(handle.fileno()), 3, ct.byref(rename), ct.sizeof(rename)):
-        error = ct.get_last_error()
-        if error in (80, 183):
-            raise FileExistsError(destination)
-        raise ct.WinError(error)
+    _rename_by_handle(handle, destination)
+    flush_published_file(handle)
 
 
 def norm(p: str | os.PathLike) -> str:
@@ -336,8 +470,11 @@ def create_new_file(path: str | os.PathLike, *, staged=False) -> BinaryIO:
     """S-6: exclusive-create. Raises FileExistsError instead of overwriting."""
     if staged:
         if os.name == "nt":
-            return _windows_stream(path, _READ | _WRITE | _DELETE, 0, _CREATE_NEW, "r+b", os.O_RDWR)
+            return _windows_stream(path, _READ | _WRITE | _DELETE, 0, _CREATE_NEW, "r+b", os.O_RDWR, guarded=True)
         return open(path, "x+b", buffering=0)
+    if os.name == "nt":
+        with guarded_windows_directory(Path(path).parent, create=True):
+            return _windows_stream(path, _WRITE, _SHARE_READ, _CREATE_NEW, "wb", os.O_WRONLY, guarded=True)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     return open(path, "xb")
 
@@ -354,17 +491,23 @@ def _rename_by_handle(handle: BinaryIO, destination: Path) -> None:
     if os.name != "nt":
         raise NotImplementedError
 
+    name = destination.name
+    encoded_length = len(name.encode("utf-16-le"))
+
     class RenameInfo(ct.Structure):
         _fields_ = [("flags", win.DWORD), ("root", win.HANDLE), ("length", win.DWORD),
-                    ("name", win.WCHAR * (len(str(destination).encode("utf-16-le")) // 2 + 1))]
+                    ("name", win.WCHAR * (encoded_length // 2 + 1))]
 
-    name = str(destination)
-    rename = RenameInfo(0, None, len(name.encode("utf-16-le")), name)   # ReplaceIfExists = FALSE
-    if not _set_info(msvcrt.get_osfhandle(handle.fileno()), 3, ct.byref(rename), ct.sizeof(rename)):
-        error = ct.get_last_error()
-        if error in (80, 183):
-            raise FileExistsError(destination)
-        raise ct.WinError(error)
+    with guarded_windows_directory(destination.parent) as parent:
+        rename = RenameInfo(0, parent, encoded_length, name)
+        status = _IoStatus()
+        result = _nt_set(msvcrt.get_osfhandle(handle.fileno()), ct.byref(status), ct.byref(rename),
+                         ct.sizeof(rename), 10)  # FileRenameInformation
+        if result < 0:
+            error = _nt_error(result)
+            if error in (80, 183):
+                raise FileExistsError(destination)
+            raise ct.WinError(error)
 
 
 def ensure_managed_dir(root: str | os.PathLike, directory: str | os.PathLike) -> Path:
@@ -380,7 +523,11 @@ def ensure_managed_dir(root: str | os.PathLike, directory: str | os.PathLike) ->
     for part in target.relative_to(root_p).parts if norm(target) != norm(root_p) else ():
         current = current / part
         try:
-            os.mkdir(current)
+            if os.name == "nt":
+                with guarded_windows_directory(current, create=True):
+                    pass
+            else:
+                os.mkdir(current)
         except FileExistsError:
             pass
         info = current.lstat()
@@ -398,11 +545,12 @@ def hash_handle(handle: BinaryIO, chunk: int = 8 << 20) -> str:
     return digest.hexdigest()
 
 
-def open_managed_file(path: str | os.PathLike) -> BinaryIO:
+def open_managed_file(path: str | os.PathLike, *, flushable=False) -> BinaryIO:
     """Open an archive file for an identity-pinned change: read + delete access; other processes may read
     it but cannot write, rename or delete it while the handle is open. Never follows reparse points."""
     if os.name == "nt":
-        return _windows_stream(path, _READ | _DELETE, _SHARE_READ, _OPEN_EXISTING, "rb", os.O_RDONLY)
+        access = _READ | _DELETE | (_WRITE if flushable else 0)
+        return _windows_stream(path, access, _SHARE_READ, _OPEN_EXISTING, "rb", os.O_RDONLY, guarded=True)
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     return os.fdopen(fd, "rb", buffering=0)
 
@@ -436,81 +584,130 @@ _ATTR_REPARSE = 0x400
 boundary_lock = __import__("threading").RLock()
 
 
+def _handle_is_plain_dir(handle) -> bool:
+    info = _FileBasicInfo()
+    if not _get_info(handle, 0, ct.byref(info), ct.sizeof(info)):     # FileBasicInfo
+        raise ct.WinError(ct.get_last_error())
+    return bool(info.attributes & _ATTR_DIRECTORY) and not info.attributes & _ATTR_REPARSE
+
+
 def _pin_dir_handle(path):
     """Open ``path`` itself (never a reparse target), denying rename/delete by others, and prove through the
     handle that the opened object is a plain directory."""
     # FILE_LIST_DIRECTORY matters: opens with attribute-only access skip sharing checks entirely.
+    # Write sharing must stay allowed: Windows opens the target directory for write when renaming into it
+    # (denying it also blocks our own rename). All writes use the verified directory handles as anchors.
     handle = _open_windows(path, _LIST_DIRECTORY | _READ_ATTRIBUTES, _SHARE_READ_WRITE, _OPEN_EXISTING,
                            _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT)
-    info = _FileBasicInfo()
-    if not _get_info(handle, 0, ct.byref(info), ct.sizeof(info)):     # FileBasicInfo
-        error = ct.get_last_error()
+    try:
+        plain = _handle_is_plain_dir(handle)
+    except BaseException:
         _close(handle)
-        raise ct.WinError(error)
-    if info.attributes & _ATTR_REPARSE or not info.attributes & _ATTR_DIRECTORY:
+        raise
+    if not plain:
         _close(handle)
         raise SafetyError(f"Unsafe directory (reparse point or not a directory): {path}")
     return handle
 
 
-@contextmanager
-def pinned_tree(root: str | os.PathLike, *paths: str | os.PathLike, root_identity=None, create: bool = False):
-    """Hold the managed archive ``root`` and every directory between it and each path's parent open for the
-    duration of a change, so none of them can be renamed, deleted or swapped for a junction meanwhile.
+class _Pins:
+    def __init__(self, root):
+        self.root, self.handles = root, []
 
-    Components are opened top-down with FILE_FLAG_OPEN_REPARSE_POINT and checked through their own handle;
-    the root handle's identity must equal ``root_identity`` when given (a different drive mounted at the same
-    letter, or a replaced root, is refused). ``create`` makes missing directories under an already pinned
-    parent. Windows only: managed archives refuse to run elsewhere."""
+    def verify(self) -> None:
+        """Every pinned directory is still a plain directory (checked through its own handle)."""
+        for path, handle in self.handles:
+            if not _handle_is_plain_dir(handle):
+                raise SafetyError(f"A managed-archive directory changed into a reparse point: {path}")
+
+
+@contextmanager
+def _pin_tree(root, *paths, root_identity=None, create=False):
     if os.name != "nt":
         raise SafetyError("Managed archives require Windows handle-level protections")
     root_p = Path(os.path.abspath(root))
-    handles = []
-    try:
-        root_handle = _pin_dir_handle(root_p)
-        handles.append(root_handle)
+    pins = _Pins(root_p)
+    with guarded_windows_directory(root_p) as root_handle:
+        pins.handles.append((root_p, root_handle))
         if root_identity is not None and list(_windows_identity(root_handle)) != list(root_identity):
             raise SafetyError(f"Managed archive root identity changed (different drive or folder?): {root_p}")
-        pinned = {norm(root_p)}
-        for path in paths:
-            target = Path(os.path.abspath(path))
-            if not is_within(target, root_p) or norm(target) == norm(root_p):
-                raise SafetyError(f"Refusing managed-archive path outside {root_p}: {target}")
-            current = root_p
-            for part in target.parent.relative_to(root_p).parts:
-                current = current / part
-                if norm(current) in pinned:
-                    continue
-                if create:
-                    try:
-                        os.mkdir(current)
-                    except FileExistsError:
-                        pass
-                handles.append(_pin_dir_handle(current))
-                pinned.add(norm(current))
-        yield root_p
-    finally:
-        for handle in reversed(handles):
-            _close(handle)
+        directories = {root_p: root_handle}
+        try:
+            for path in paths:
+                target = Path(os.path.abspath(path))
+                if not is_within(target, root_p) or target == root_p:
+                    raise SafetyError(f"Refusing managed-archive path outside {root_p}: {target}")
+                current = root_p
+                for part in target.parent.relative_to(root_p).parts:
+                    parent = current
+                    current = current / part
+                    if current in directories:
+                        continue
+                    handle = _relative_open(directories[parent], part, _LIST_DIRECTORY | _READ_ATTRIBUTES,
+                                            _SHARE_READ_WRITE, 3 if create else 1, directory=True)
+                    pins.handles.append((current, handle))
+                    if not _handle_is_plain_dir(handle):
+                        raise SafetyError(f"Unsafe directory: {current}")
+                    directories[current] = handle
+            token = _directory_handles.set((_directory_handles.get() or {}) | directories)
+            try:
+                yield pins
+                pins.verify()
+            finally:
+                _directory_handles.reset(token)
+        finally:
+            for _, handle in reversed(pins.handles[1:]):
+                _close(handle)
+
+
+@contextmanager
+def pinned_tree(root: str | os.PathLike, *paths: str | os.PathLike, root_identity=None, create: bool = False):
+    """Hold the managed archive ``root`` and every directory between it and each path's parent open for the
+    duration of a change, so none of them can be renamed, deleted or replaced meanwhile.
+
+    Components are opened relative to retained directory handles with reparse traversal refused;
+    the root handle's identity must equal ``root_identity`` when given (a different drive mounted at the same
+    letter, or a replaced root, is refused). ``create`` makes missing directories under an already pinned
+    parent. On exit every pinned directory is re-checked; a directory that became a reparse point raises
+    SafetyError (callers then reconcile by identity). Windows only: managed archives refuse to run elsewhere."""
+    with _pin_tree(root, *paths, root_identity=root_identity, create=create) as pins:
+        yield pins.root
 
 
 def move_managed_file(root: str | os.PathLike, src: str | os.PathLike, dst: str | os.PathLike, *,
                       identity=None, blake3_hex: str | None = None, root_identity=None) -> tuple[int, int]:
     """Move/rename one owned file inside a managed archive ``root`` (also used for quarantine and restore).
 
-    The root and every directory on both paths are pinned (``pinned_tree``) for the whole operation. The file
-    is opened once (deny write/delete to others), verified through that handle (plain file, single link, final
-    path, identity, full BLAKE3), then renamed by handle with ReplaceIfExists=FALSE, so an existing destination
-    raises FileExistsError and is never overwritten. Returns the (unchanged) file identity. Never deletes."""
+    The root and every directory on both paths are pinned for the whole operation and re-checked through their
+    handles right before and right after the rename. The file is opened once (deny write/delete to others),
+    verified through that handle (plain file, single link, final path, identity, full BLAKE3), then renamed by
+    handle with ReplaceIfExists=FALSE, so an existing destination raises FileExistsError and is never
+    overwritten. If the file arrives anywhere but ``dst`` it is moved straight back to ``src`` through the same
+    handle and SafetyError is raised. Returns the (unchanged) file identity. Never deletes."""
     src_p, dst_p = Path(os.path.abspath(src)), Path(os.path.abspath(dst))
-    with pinned_tree(root, src_p, root_identity=root_identity):
-        with open_managed_file(src_p) as handle:
+    with _pin_tree(root, src_p, root_identity=root_identity) as src_pins:
+        with open_managed_file(src_p, flushable=True) as handle:
             ident = check_managed_file(handle, src_p, identity=identity, blake3_hex=blake3_hex)
             # Destination folders are created only after the source is verified, each under a pinned parent.
-            with pinned_tree(root, dst_p, root_identity=root_identity, create=True):
+            with _pin_tree(root, dst_p, root_identity=root_identity, create=True) as dst_pins:
+                src_pins.verify()
+                dst_pins.verify()
                 _rename_by_handle(handle, dst_p)
-            if norm(file_final_path(handle)) != norm(dst_p) or list(file_identity(handle)) != list(ident):
-                raise SafetyError(f"Managed file did not arrive at {dst_p}")
+                flush_published_file(handle)
+                arrived = norm(file_final_path(handle)) == norm(dst_p) and list(file_identity(handle)) == list(ident)
+                try:
+                    src_pins.verify()
+                    dst_pins.verify()
+                except SafetyError:
+                    arrived = False
+                if not arrived:
+                    try:
+                        _rename_by_handle(handle, src_p)
+                        flush_published_file(handle)
+                    except OSError as exc:
+                        raise SafetyError(f"Managed file did not arrive at {dst_p} and could not be moved back "
+                                          f"(now at {file_final_path(handle)}): {exc}") from exc
+                    raise SafetyError(f"Managed file did not arrive at {dst_p}; moved back to {src_p}")
             return ident
 
 
@@ -542,8 +739,17 @@ def all_managed_archive_roots(conn, data_dir) -> list[str]:
 
 def refuse_managed_archive_overlap(path, conn, data_dir, *, allow_root: str | None = None) -> None:
     """Ordinary exports (and new archives) may not overlap any library's managed archive in either direction."""
+    from .export.paths import check_alias_overlap
+
     for root in all_managed_archive_roots(conn, data_dir):
         if allow_root is not None and norm(root) == norm(allow_root):
             continue
         if is_within(path, root) or is_within(root, path):
             raise SafetyError(f"{path!r} overlaps the managed archive {root!r} (this or another library)")
+        try:
+            archive = Path(root)
+            if not archive.exists() and archive.drive.startswith("\\\\"):
+                raise SafetyError("Network archive is offline")
+            check_alias_overlap(Path(path), [archive])
+        except (OSError, SafetyError) as exc:
+            raise SafetyError(f"Cannot establish separation from managed archive {root!r}: {exc}") from exc
