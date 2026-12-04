@@ -13,11 +13,11 @@ from starlette.concurrency import run_in_threadpool
 from ..config import PROJECT_ROOT, get_settings
 from ..jobs.runner import get_runner, stop_runner
 from ..libraries import start as start_libraries
-from ..safety import SafetyError
+from ..safety import SafetyError, hold_app_instance
 from .deps import origin_allowed
 from .routes import (
     ai, archive, archives, backups, categories, duplicates, exclusions, exports, images, jobs, libraries,
-    naming, native, organization, people, saved_searches, sources, storage, system, workflow,
+    naming, native, organization, people, projects, review, saved_searches, sources, storage, system, workflow,
 )
 
 
@@ -89,13 +89,15 @@ _events.on_library_switch(_recover_archives)   # the newly active library may ha
 
 @asynccontextmanager
 async def _lifespan(app):
-    await run_in_threadpool(start_libraries, get_settings())
-    await run_in_threadpool(_recover_archives)
-    await run_in_threadpool(get_runner)
-    try:
-        yield
-    finally:
-        await run_in_threadpool(stop_runner)
+    settings = get_settings()
+    with hold_app_instance(settings.app_dir):
+        await run_in_threadpool(start_libraries, settings)
+        await run_in_threadpool(_recover_archives)
+        await run_in_threadpool(get_runner)
+        try:
+            yield
+        finally:
+            await run_in_threadpool(stop_runner)
 
 
 def create_app() -> FastAPI:
@@ -126,7 +128,8 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=422, content={"detail": "; ".join(messages)})
 
     for mod in (system, sources, jobs, images, exclusions, duplicates, exports, naming, categories, ai, people,
-                native, libraries, backups, workflow, archive, archives, storage, saved_searches, organization):
+                native, libraries, backups, workflow, archive, archives, storage, saved_searches, organization,
+                projects, review):
         app.include_router(mod.router, prefix="/api")
 
     dist = (PROJECT_ROOT / "frontend" / "dist").resolve()

@@ -206,6 +206,8 @@ export const api = {
 
   archives: () => get<T.ManagedArchive[]>("/archives"),
   archive: (id: number) => get<T.ManagedArchive>(`/archives/${id}`),
+  setArchiveFilename: (archiveId: number, contentId: number, name: string | null) =>
+    put<{ name: string | null }>(`/archives/${archiveId}/filenames/${contentId}`, { name }),
   createArchive: (b: T.ArchiveCreate) => post<T.ManagedArchive>("/archives", b),
   patchArchive: (id: number, b: T.ArchivePatch) => patch<T.ManagedArchive>(`/archives/${id}`, b),
   deleteArchive: (id: number) => del<{ id: number; unregistered: boolean; files_touched: number }>(`/archives/${id}`),

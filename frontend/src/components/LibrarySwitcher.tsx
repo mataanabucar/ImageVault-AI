@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { Library as LibIcon } from "lucide-react";
 import { ApiError, api } from "../api/client";
 import { errMsg, fmtNum, useToast } from "./common";
@@ -8,10 +8,15 @@ import { errMsg, fmtNum, useToast } from "./common";
 export default function LibrarySwitcher() {
   const qc = useQueryClient();
   const toast = useToast();
+  const navigate = useNavigate();
   const q = useQuery({ queryKey: ["libraries"], queryFn: api.libraries, retry: false, refetchInterval: 15000 });
   const act = useMutation({
     mutationFn: (id: string) => api.activateLibrary(id),
-    onSuccess: () => { qc.invalidateQueries(); toast("ok", "Library switched"); },
+    onSuccess: () => {
+      navigate("/overview", { replace: true });
+      qc.invalidateQueries();
+      toast("ok", "Library switched");
+    },
     onError: (e) => toast("err", errMsg(e)),
   });
   if (q.isError && q.error instanceof ApiError && q.error.missing) return null;

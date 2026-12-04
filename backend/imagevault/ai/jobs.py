@@ -20,7 +20,11 @@ _PENDING = """SELECT c.id, c.thumb_path FROM contents c
 def run_ai(ctx: JobContext) -> None:
     from . import faces, service, text
     from .models import manager
+    from ..workflow import project_content_filter
+
     st = get_settings()
+    project_scope = ctx.params.get("project_scope")
+    ai_mode = ctx.params.get("ai_mode", st.prefs.ai_mode)
     conn = connect(ctx.db_path)
     try:
         seed_categories(conn)
@@ -42,6 +46,9 @@ def run_ai(ctx: JobContext) -> None:
                 conn.execute("UPDATE contents SET ai_status='pending' WHERE id IN (SELECT value FROM json_each(?))", args)
             else:
                 conn.execute("UPDATE contents SET ai_status='pending' WHERE ai_status!='pending'")
+        scope_filter, scope_args = project_content_filter(project_scope)
+        cond += scope_filter
+        args = (*args, *scope_args)
         total = conn.execute("SELECT COUNT(*) FROM (" + _PENDING.format(cond=cond) + ")",
                              (*args, 10**12)).fetchone()[0]
         ctx.progress(0, total, stage="classify")
@@ -54,7 +61,7 @@ def run_ai(ctx: JobContext) -> None:
             if not rows:
                 break
             try:
-                mode = "fast" if st.prefs.ai_mode == "balanced" else st.prefs.ai_mode
+                mode = "fast" if ai_mode == "balanced" else ai_mode
                 service.analyze_batch(conn, rows, do_people=ctx.params.get("people", True), mode=mode, ctx=ctx)
             except JobCancelled:
                 raise
@@ -64,7 +71,7 @@ def run_ai(ctx: JobContext) -> None:
                     conn.executemany("UPDATE contents SET ai_status='error' WHERE id=?", ((r["id"],) for r in rows))
             done += len(rows)
             ctx.progress(done, total, stage="classify", add_done=0)
-        if ctx.params.get("faces", st.prefs.face_grouping_enabled) and st.prefs.ai_mode != "fast":
+        if ctx.params.get("faces", st.prefs.face_grouping_enabled) and ai_mode != "fast":
             # Duplicate-aware: a redundant copy in a verified duplicate group shows the same faces as
             # its kept original, so it is not detected (and clustered) a second time.
             condition = """c.face_count IS NULL AND COALESCE(c.people_count,0)>0
@@ -85,9 +92,9 @@ def run_ai(ctx: JobContext) -> None:
                 done_faces += len(rows)
                 ctx.progress(done_faces, total_faces, stage="faces")
         log_activity(conn, "info", "ai", f"AI analysis finished: {done} images on {manager().device}")
-        if st.prefs.ai_mode == "balanced" and st.prefs.ocr_enabled:
+        if project_scope is None and ai_mode == "balanced" and st.prefs.ocr_enabled:
             run_text_analysis(ctx, kind="ai_ocr", all_images=False)
-        if st.prefs.ai_mode != "fast" and st.prefs.captions_for_search:
+        if project_scope is None and ai_mode != "fast" and st.prefs.captions_for_search:
             run_text_analysis(ctx, kind="ai_captions")
     finally:
         manager().unload_all()  # free VRAM for other work (one large model at a time)
@@ -100,6 +107,7 @@ def run_ai(ctx: JobContext) -> None:
 def run_text_analysis(ctx: JobContext, *, kind=None, all_images=None) -> None:
     from ..naming.describe import is_text_like
     from ..naming.service import primary_categories
+    from ..workflow import project_content_filter
     from . import service, text
     from .models import manager, model_lock
 
@@ -112,7 +120,9 @@ def run_text_analysis(ctx: JobContext, *, kind=None, all_images=None) -> None:
     if selection is not None:
         criteria.append("c.id IN (SELECT value FROM json_each(?))")
         args.append(json.dumps(selection))
-    query = _PENDING.format(cond=" AND ".join(criteria))
+    scope_filter, scope_args = project_content_filter(ctx.params.get("project_scope"))
+    query = _PENDING.format(cond=" AND ".join(criteria) + scope_filter)
+    args.extend(scope_args)
     with closing(connect(ctx.db_path)) as conn:
         seed_categories(conn)
         text.ensure_index_tracking(conn)
@@ -161,7 +171,8 @@ def run_text_analysis(ctx: JobContext, *, kind=None, all_images=None) -> None:
 def run_search_index(ctx: JobContext) -> None:
     from .text import update_index
     with closing(connect(ctx.db_path)) as conn:
-        update_index(conn, ctx.params.get("content_ids"), only_missing=ctx.params.get("only_missing", True), ctx=ctx)
+        update_index(conn, ctx.params.get("content_ids"), only_missing=ctx.params.get("only_missing", True),
+                     project_scope=ctx.params.get("project_scope"), ctx=ctx)
 
 
 @register("model_install")

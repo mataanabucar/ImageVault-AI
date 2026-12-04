@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect } from '@playwright/test';
+import { start } from './_lib.mjs';
+
+const root = process.env.IMAGEVAULT_BROWSER_FIXTURE;
+assert.ok(root, 'Set IMAGEVAULT_BROWSER_FIXTURE to a dedicated run directory containing fixtures, archive and app.');
+const t = await start('M4 organization and review');
+const { p, base, ok, api } = t;
+const call = async (method, path, body) => {
+  const { status, json } = await api(method, path, body);
+  assert.ok(status >= 200 && status < 300, `${method} ${path}: ${status} ${JSON.stringify(json)}`);
+  return json;
+};
+const snapshot = (dir) => Object.fromEntries(readdirSync(dir, { recursive: true, withFileTypes: true })
+  .filter((entry) => entry.isFile()).map((entry) => {
+    const path = join(entry.parentPath, entry.name);
+    return [path, createHash('sha256').update(readFileSync(path)).digest('hex')];
+  }));
+const button = (name) => p.getByRole('button', { name, exact: true });
+const next = () => button('Continue').click();
+
+try {
+  const health = await call('GET', '/health');
+  assert.equal(realpathSync(health.data_dir), realpathSync(join(root, 'app')));
+  assert.deepEqual(await call('GET', '/projects'), [], 'Start with a new test database');
+  assert.equal(readdirSync(join(root, 'archive')).length, 0);
+  const before = snapshot(join(root, 'fixtures'));
+  const source = await call('POST', '/sources', { path: join(root, 'fixtures', 'Downloads'), label: 'Project source' });
+  const other = await call('POST', '/sources', { path: join(root, 'fixtures', 'Pictures'), label: 'Outside project' });
+
+  await p.goto(base);
+  await expect(p.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();
+  await p.getByRole('link', { name: 'Organization projects', exact: true }).click();
+  await p.getByRole('button', { name: 'New project', exact: true }).first().click();
+  await p.getByLabel('Project name').fill('Browser project');
+  await p.getByRole('radio', { name: /Quick tidy/ }).click();
+  await button('Create and continue').click();
+  await expect(p.getByRole('heading', { name: 'Browser project', exact: true })).toBeVisible();
+  const id = Number(new URL(p.url()).pathname.split('/').at(-1));
+  await p.getByRole('checkbox', { name: /Include .*Downloads/ }).click();
+  await expect.poll(async () => (await call('GET', `/projects/${id}`)).state.source_ids).toEqual([source.id]);
+  await next();
+  await p.getByLabel('Minimum width (px)').fill('250');
+  await p.getByLabel('Minimum height (px)').fill('200');
+  await button('JPEG').click();
+  await next();
+  await p.getByLabel('Speed vs. quality').selectOption('balanced');
+  await expect.poll(async () => (await call('GET', `/projects/${id}`)).state.processing.mode).toBe('balanced');
+  await p.getByLabel(/Find duplicates/).click();
+  await expect.poll(async () => (await call('GET', `/projects/${id}`)).state.processing.dedup).toBe(false);
+  await next();
+  await p.reload();
+  await expect(button('Start processing')).toBeVisible();
+  const stored = await call('GET', `/projects/${id}`);
+  assert.equal(stored.state.processing.mode, 'balanced');
+  assert.equal(stored.state.processing.dedup, false);
+  assert.deepEqual(stored.archive_scope, { source_ids: [source.id], filter: { formats: ['jpeg'], min_width: 250, min_height: 200 } });
+  ok('wizard persists selected source, format, dimensions and processing controls across reload', true);
+
+  await button('Start processing').click();
+  await expect(button('Continue')).toBeEnabled({ timeout: 35000 });
+  await next();
+  await p.getByRole('link', { name: /Open review center/ }).click();
+  await expect(p.getByRole('heading', { name: 'Review center' })).toBeVisible();
+  await expect(p.getByLabel('Source')).toContainText('Project source');
+  await expect(p.getByLabel('Source').getByRole('option', { name: 'Outside project', exact: true })).toHaveCount(0);
+  await p.getByRole('button', { name: /Failed files/ }).click();
+  assert.equal(new URL(p.url()).searchParams.get('project'), String(id));
+  const failed = p.getByRole('option', { name: /corrupt.jpg/ });
+  await expect(failed).toBeVisible();
+  await failed.click();
+  await expect(p.getByRole('complementary', { name: 'Image actions' })).toBeVisible();
+  await p.getByRole('button', { name: /^Dismiss/ }).click();
+  await expect(failed).toHaveCount(0);
+  await button('Undo').click();
+  await expect(failed).toBeVisible();
+  await button('Snooze 7d').click();
+  await expect(failed).toHaveCount(0);
+  await button('Undo').click();
+  await expect(failed).toBeVisible();
+  assert.equal((await call('GET', '/review/dismissals')).items.length, 0);
+  assert.equal((await call('GET', '/sources')).find((s) => s.id === other.id).file_count, 0);
+  ok('review scope, image panel, dismiss, snooze and undo use live API data', true);
+
+  await p.getByRole('link', { name: 'Browser project', exact: true }).click();
+  await button('Continue without finishing review').click();
+  await expect(p.getByRole('heading', { name: /Organize/ })).toBeVisible();
+  await next();
+  await p.getByPlaceholder(/Destination folder/).fill(join(root, 'archive'));
+  await button('Create archive').click();
+  await button('Check for changes').click();
+  await button('Review plan').click({ timeout: 35000 });
+  await expect(p.getByTestId('sync-preview')).toBeVisible();
+  const state = await call('GET', `/projects/${id}`);
+  const archive = await call('GET', `/archives/${state.archive_id}`);
+  assert.deepEqual(archive.scope.source_ids, [source.id]);
+  assert.deepEqual(archive.scope.filter.formats, ['jpeg']);
+  assert.equal(archive.scope.filter.min_width, 250);
+  await p.getByRole('button', { name: /Apply \d+ selected changes/ }).click();
+  await p.getByRole('dialog').getByRole('button', { name: /Apply \d+ changes/ }).click();
+  await expect(button('Continue to verify')).toBeEnabled({ timeout: 35000 });
+  await button('Continue to verify').click();
+  await button('Verify archive').click();
+  await expect(button('Finish project')).toBeEnabled({ timeout: 35000 });
+  await p.reload();
+  await expect(button('Finish project')).toBeEnabled();
+  await button('Finish project').click();
+  await expect(p.getByText('Archive verified and project complete.')).toBeVisible();
+  const ending = await call('GET', `/projects/${id}/status`);
+  assert.equal(ending.status, 'completed');
+  assert.equal(ending.steps.find((s) => s.id === 'verify').state, 'done');
+  assert.deepEqual(snapshot(join(root, 'fixtures')), before);
+  ok('project previews, applies and verifies an archive, with byte-identical source fixtures', true);
+
+  const separate = await call('POST', '/libraries', { name: 'Browser isolation' });
+  await p.getByLabel('Active library').selectOption(separate.id);
+  await expect(p.getByRole('heading', { name: 'Overview' })).toBeVisible();
+  assert.deepEqual(await call('GET', '/projects'), []);
+  assert.equal((await call('GET', '/review/summary')).total, 0);
+  await p.getByLabel('Active library').selectOption('default');
+  await expect.poll(async () => (await call('GET', '/projects')).length).toBe(1);
+  ok('library switching isolates projects and review data', true);
+} catch (error) {
+  await p.screenshot({ path: join(t.out, 'm4-failure.png'), fullPage: true });
+  ok('M4 browser flow', false, String(error));
+}
+await t.finish();

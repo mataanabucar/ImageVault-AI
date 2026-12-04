@@ -351,7 +351,7 @@ export interface ArchiveHistory { plans: ArchiveHistoryPlan[]; quarantine: Archi
 // ---- v0.4.0 organization model (M3) ----
 export interface OrgTag { tag: string; source?: string }
 export interface OrgDestination { archive_id: number; name?: string; rel_dir: string }
-export interface OrgArchiveInfo { archive_id: number; name?: string; layout?: string; planned_dir?: string | null; current_rel_path?: string | null }
+export interface OrgArchiveInfo { archive_id: number; name?: string; layout?: string; planned_dir?: string | null; current_rel_path?: string | null; filename_override?: string | null }
 export interface OrgInfo {
   primary_id?: number | null; primary_name?: string | null; sub_id?: number | null; sub_name?: string | null; conflict?: boolean;
   file_id?: number | null; file_name?: string | null; archives?: OrgArchiveInfo[];

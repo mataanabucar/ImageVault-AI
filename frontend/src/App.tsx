@@ -1,6 +1,7 @@
-import { NavLink, Navigate, Route, Routes } from "react-router-dom";
+import { Suspense, lazy } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, Archive, Copy, Database, Library as LibIcon, GalleryVerticalEnd, HardDrive, LayoutDashboard, PackageCheck, Search, Settings as Cog, ShieldOff, Tags, Users, Sun, Moon, Vault } from "lucide-react";
+import { Activity, Moon, Sun, Vault } from "lucide-react";
 import { api } from "./api/client";
 import { Badge, JOB_STATE_KIND, useTheme } from "./components/common";
 import { JobControls, activeJobOf, useJobs } from "./components/jobs";
@@ -19,22 +20,13 @@ import SettingsPage from "./pages/Settings";
 import LibrariesPage from "./pages/Libraries";
 import StoragePage from "./pages/Storage";
 import LibrarySwitcher from "./components/LibrarySwitcher";
+import Nav from "./components/Nav";
+import Overview from "./pages/Overview";
+import Projects from "./pages/Projects";
+import ProjectWizard from "./pages/ProjectWizard";
+import { AiModelsPage, VerifyPage } from "./pages/Tools";
 
-const NAV = [
-  { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { to: "/sources", label: "Sources", icon: HardDrive },
-  { to: "/library", label: "Library", icon: GalleryVerticalEnd },
-  { to: "/duplicates", label: "Duplicates", icon: Copy },
-  { to: "/categories", label: "Categories", icon: Tags },
-  { to: "/people", label: "People", icon: Users },
-  { to: "/search", label: "Search", icon: Search },
-  { to: "/exclusions", label: "Exclusions", icon: ShieldOff },
-  { to: "/consolidation", label: "Consolidation", icon: PackageCheck },
-  { to: "/archives", label: "Archives", icon: Archive },
-  { to: "/storage", label: "Storage", icon: Database },
-  { to: "/libraries", label: "Libraries", icon: LibIcon },
-  { to: "/settings", label: "Settings & Activity", icon: Cog },
-];
+const ReviewCenter = lazy(() => import("./pages/ReviewCenter"));
 
 function TopJob() {
   const jobs = useJobs();
@@ -66,16 +58,16 @@ export default function App() {
           {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
         </button>
       </div>
-      <nav className="rail">
-        {NAV.map((n) => (
-          <NavLink key={n.to} to={n.to} className={({ isActive }) => (isActive ? "active" : "")}>
-            <n.icon size={15} /> {n.label}
-          </NavLink>
-        ))}
-      </nav>
+      <Nav />
       <main className="main">
         <Routes>
-          <Route path="/" element={<Navigate to="/dashboard" replace />} />
+          <Route path="/" element={<Navigate to="/overview" replace />} />
+          <Route path="/overview" element={<Overview />} />
+          <Route path="/projects" element={<Projects />} />
+          <Route path="/projects/:id" element={<ProjectWizard />} />
+          <Route path="/review" element={<Suspense fallback={<div className="empty">Loading...</div>}><ReviewCenter /></Suspense>} />
+          <Route path="/verify" element={<VerifyPage />} />
+          <Route path="/models" element={<AiModelsPage />} />
           <Route path="/dashboard" element={<Dashboard />} />
           <Route path="/sources" element={<Sources />} />
           <Route path="/library" element={<Library />} />
@@ -89,7 +81,7 @@ export default function App() {
           <Route path="/storage" element={<StoragePage />} />
           <Route path="/libraries" element={<LibrariesPage />} />
           <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/dashboard" replace />} />
+          <Route path="*" element={<Navigate to="/overview" replace />} />
         </Routes>
       </main>
       <div className="statusbar">

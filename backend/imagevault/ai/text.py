@@ -114,10 +114,15 @@ def ensure_index_tracking(conn):
                      + _mark("SELECT content_id AS c FROM faces WHERE cluster_id=new.id") + " END")
 
 
-def update_index(conn, content_ids=None, *, only_missing=True, ctx=None):
+def update_index(conn, content_ids=None, *, only_missing=True, project_scope=None, ctx=None):
+    from ..workflow import project_content_filter
     ensure_index_tracking(conn)
     restriction = "" if content_ids is None else "AND id IN (SELECT value FROM json_each(?))"
     args = [] if content_ids is None else [json.dumps(content_ids)]
+    scope_filter, scope_args = project_content_filter(project_scope)
+    if scope_filter:
+        restriction += f" AND id IN (SELECT c.id FROM contents c WHERE 1 {scope_filter})"
+        args.extend(scope_args)
     with transaction(conn):
         condition = "AND id NOT IN (SELECT rowid FROM search_fts)" if only_missing else ""
         conn.execute(f"INSERT OR IGNORE INTO ai_index_dirty SELECT id FROM contents WHERE 1 {condition} {restriction}", args)

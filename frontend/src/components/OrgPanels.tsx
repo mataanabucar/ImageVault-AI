@@ -55,6 +55,30 @@ export function TagChips({ tags, onAdd, onRemove, busy }: { tags: string[]; onAd
   );
 }
 
+function ArchiveFilename({ archiveId, contentId, saved }: {
+  archiveId: number; contentId: number; saved: string | null;
+}) {
+  const [name, setName] = useState(saved ?? "");
+  const invalidate = useInvalidateOrg();
+  const toast = useToast();
+  const save = useMutation({
+    mutationFn: () => api.setArchiveFilename(archiveId, contentId, name.trim() || null),
+    onSuccess: () => { invalidate(); toast("ok", "Filename saved for the next sync preview."); },
+    onError: (error) => toast("err", errMsg(error)),
+  });
+  return (
+    <form className="row" onSubmit={(event) => { event.preventDefault(); save.mutate(); }}>
+      <label className="field">Archive filename (without extension)
+        <input value={name} placeholder="Use archive naming settings" maxLength={120}
+          onChange={(event) => setName(event.target.value)} />
+      </label>
+      <button className="btn sm" type="submit" disabled={save.isPending || name.trim() === (saved ?? "")}>
+        Save filename
+      </button>
+    </form>
+  );
+}
+
 /** Image details: organization section. */
 export function DetailsOrganization({ contentId }: { contentId: number }) {
   const toast = useToast();
@@ -109,6 +133,8 @@ export function DetailsOrganization({ contentId }: { contentId: number }) {
                   <span className="mono">{a.planned_dir || "(archive root)"}</span>
                   {a.current_rel_path != null && <span className="faint">now: <span className="mono">{a.current_rel_path}</span></span>}
                   {move && <Badge kind="warn">will move</Badge>}
+                  {a.current_rel_path != null && <ArchiveFilename archiveId={a.archive_id}
+                    contentId={contentId} saved={a.filename_override ?? null} />}
                 </div>);
             })}
           </div>)}

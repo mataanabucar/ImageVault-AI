@@ -1,4 +1,5 @@
 """Configurable sequence of scan follow-up jobs and review counts."""
+import json
 from contextlib import closing
 
 from .config import get_settings
@@ -22,6 +23,25 @@ def sync_preferences(patch):
 
 def stages_for(prefs):
     return {key: getattr(prefs, f"workflow_{key}") for key in STAGES}
+
+
+def project_content_filter(scope):
+    """Parameterized predicate for a content row aliased as c. Scope uses the scan's saved inputs."""
+    if scope is None:
+        return "", []
+    clauses = ["""EXISTS (SELECT 1 FROM files pf WHERE pf.content_id=c.id AND pf.excluded=0
+                   AND pf.status NOT IN ('missing','error')
+                   AND pf.source_id IN (SELECT value FROM json_each(?)))"""]
+    args = [json.dumps(scope["source_ids"])]
+    filters = scope.get("filter") or {}
+    if filters.get("formats"):
+        clauses.append("c.format IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(filters["formats"]))
+    for name, column in (("min_width", "width"), ("min_height", "height")):
+        if filters.get(name):
+            clauses.append(f"c.{column}>=?")
+            args.append(filters[name])
+    return " AND " + " AND ".join(clauses), args
 
 
 def run_followups(ctx, conn, settings):
@@ -55,6 +75,10 @@ def run_followups(ctx, conn, settings):
         original_params, original_kind = ctx.params, ctx.kind
         try:
             ctx.params = params
+            # Duplicate decisions belong to library-wide groups. The other stages can filter by content.
+            if stage != "dedup" and original_params.get("project_scope") is not None:
+                ctx.params = {**params, "project_scope": original_params["project_scope"],
+                              "ai_mode": original_params["ai_mode"]}
             ctx.kind = kind
             handler(ctx)
         finally:
@@ -87,12 +111,14 @@ def run_faces(ctx):
         AND NOT EXISTS (SELECT 1 FROM dup_members m JOIN dup_groups g ON g.id=m.group_id
                         WHERE m.content_id=c.id AND m.role='duplicate' AND g.kind='visual'
                         AND g.status IN ('confirmed','reviewed'))"""
+    project_filter, args = project_content_filter(ctx.params.get("project_scope"))
+    eligible += project_filter
     with closing(connect(ctx.db_path)) as conn:
-        total = conn.execute(f"SELECT count(*) {eligible}").fetchone()[0]
+        total = conn.execute(f"SELECT count(*) {eligible}", args).fetchone()[0]
         ctx.progress(done=0, total=total, stage="faces")
         last = 0
         while rows := conn.execute(
-            f"SELECT c.id,c.thumb_path {eligible} AND c.id>? ORDER BY c.id LIMIT 32", (last,)
+            f"SELECT c.id,c.thumb_path {eligible} AND c.id>? ORDER BY c.id LIMIT 32", (*args, last)
         ).fetchall():
             ctx.check()
             process_contents(conn, rows, ctx=ctx)

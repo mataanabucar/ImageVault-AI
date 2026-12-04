@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, api } from "../api/client";
 import type { ManagedArchive } from "../api/types";
@@ -94,12 +95,21 @@ function Card({ a, onPlan, onHistory }: { a: ManagedArchive; onPlan: (planId: nu
 }
 
 export default function Archives() {
+  const [params, setParams] = useSearchParams();
   const [view, setView] = useState<View>({ k: "list" });
   const [create, setCreate] = useState(false);
   const q = useQuery({ queryKey: ["archives"], queryFn: api.archives, retry: false, refetchInterval: 8000 });
   const missing = q.error instanceof ApiError && q.error.missing;
   const list = q.data ?? [];
   const byId = (id: number) => list.find((x) => x.id === id);
+  const requested = byId(Number(params.get("planFor")));
+  const closePlan = () => {
+    if (params.has("planFor")) setParams({}, { replace: true });
+    setView({ k: "list" });
+  };
+  if (requested?.latest_plan_id != null) {
+    return <><PageHead title="Archives" /><PlanView key={requested.latest_plan_id} archive={requested} planId={requested.latest_plan_id} onClose={closePlan} /></>;
+  }
 
   if (view.k === "adopt") return <><PageHead title="Archives" /><AdoptWizard onClose={() => setView({ k: "list" })} onDone={() => setView({ k: "list" })} /></>;
   if (view.k === "plan") {
