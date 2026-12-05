@@ -1,3 +1,4 @@
+export type HardReason = string | { rule?: string; detail?: string; reason?: string };
 // Mirrors backend/imagevault/api/schemas.py. Keep in sync.
 export type JobState = "queued" | "running" | "paused" | "cancelling" | "cancelled" | "completed" | "failed" | "interrupted";
 export type Origin = "user" | "uncertain" | "system" | "unknown";
@@ -227,7 +228,7 @@ export interface AiModel {
 export interface ExplainSignal { kind: "prompt" | "negative" | "detector" | "path" | "examples" | "advanced"; label: string; delta: number }
 export interface ExplainCategory {
   category_id: number; name: string; score: number; threshold: number; state: string; source: string; signals: ExplainSignal[];
-  decision?: EvidenceTier | null; tier?: EvidenceTier | null; hard_reasons?: string[]; stale?: boolean; conflict?: boolean;
+  decision?: EvidenceTier | null; tier?: EvidenceTier | null; hard_reasons?: HardReason[]; stale?: boolean; conflict?: boolean;
 }
 export interface Explain { categories: ExplainCategory[]; caption: string | null; ocr_text: string | null; people: string[] }
 
@@ -290,13 +291,13 @@ export interface CategoryPatch { organizational?: boolean; priority?: number; pa
 export type EvidenceTier = "strong" | "possible" | "review" | "rejected";
 export interface CategoryDraft { prompts: string[]; negative_prompts: string[]; rules: CategoryRules | null; threshold: number }
 export interface DestinationImpact { rel_dir: string; before: number; after: number }
-export interface PreviewSample { content_id: number; score: number; decision: string; hard_reasons?: string[]; signals?: ({ label?: string; kind?: string; delta?: number } | string)[] }
+export interface PreviewSample { content_id: number; score: number; decision: string; hard_reasons?: HardReason[]; signals?: ({ label?: string; kind?: string; delta?: number } | string)[] }
 export interface CategoryPreview {
   counts: Partial<Record<EvidenceTier, number>>; before?: { assigned?: number }; after?: { assigned?: number };
   samples: Partial<Record<EvidenceTier, PreviewSample[]>>;
   destination_impact?: DestinationImpact[] | null;
 }
-export interface CategoryConflict { content_id: number; state?: string; source?: string; hard_reasons?: string[] }
+export interface CategoryConflict { content_id: number; state?: string; source?: string; hard_reasons?: HardReason[] }
 
 export interface AiAction { id: string; label: string; description: string; uses_cache: boolean; affected: number }
 export interface AiActionRun { content_ids?: number[]; category_ids?: number[] }

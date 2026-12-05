@@ -176,7 +176,13 @@ def effective_rules(kind: str, prompts, negatives, rules_json: str | dict | None
         rules_json = json.loads(rules_json) if rules_json.strip() else None
     if rules_json is None:
         return None if kind == "builtin" else synthesize_rules(prompts, negatives)
-    return normalize_rules(rules_json)
+    rules = normalize_rules(rules_json)
+    if not rules["require"] and prompts:
+        # A rules document without "Must show" groups (e.g. the rules editor's draft of a built-in) keeps the
+        # category's prompts as its positive evidence. Before v0.4.0 refinement the prompts were dropped and
+        # every image scored 1.0 (Product photography preview: 1,388 / 1,388 strong).
+        rules["require"] = [list(prompts)]
+    return rules
 
 
 def rules_digest(kind: str, prompts, negatives, rules_json: str | dict | None, threshold: float,
@@ -384,7 +390,11 @@ def evaluate(cat: Compiled, emb: np.ndarray, space: Space, items: list[Item],
         raw, best, _ = _share(emb, g, space, bg_logits)
         group_scores.append(to_units(raw))
         group_logits.append(best)
-    base = np.min(group_scores, axis=0) if group_scores else np.ones(n)
+    # Without required groups only explicit positive constraints (people.min, objects.require, positive
+    # reference examples) can support a match; a rules document with none of them matches nothing.
+    has_positive = (rules["people"]["min"] is not None or bool(rules["objects"]["require"])
+                    or cat.positives is not None)
+    base = np.min(group_scores, axis=0) if group_scores else (np.ones(n) if has_positive else np.zeros(n))
     pos_logit = np.max(group_logits, axis=0) if group_logits else np.full(n, -np.inf)
     pos_cos = (pos_logit - space.bias) / scale if group_logits else np.full(n, -1.0)
     body_close = np.zeros(n, bool)

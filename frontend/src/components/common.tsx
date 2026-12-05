@@ -171,3 +171,10 @@ export const isActiveJob = (s: string) => s === "queued" || s === "running" || s
 export const JOB_STATE_KIND: Record<string, "ok" | "warn" | "err" | "info" | "accent"> = {
   completed: "ok", running: "accent", queued: "info", paused: "warn", cancelling: "warn", cancelled: "warn", failed: "err", interrupted: "err",
 };
+
+/** Hard reasons arrive as {rule, detail} objects (older payloads: strings); never render "[object Object]". */
+export type HardReason = string | { rule?: string; detail?: string; reason?: string };
+export function reasonText(reasons?: HardReason[] | null): string {
+  return (reasons ?? []).map((h) => typeof h === "string" ? h
+    : `${h.rule ? `${h.rule}: ` : ""}${h.detail ?? h.reason ?? ""}`.trim()).filter(Boolean).join("; ");
+}

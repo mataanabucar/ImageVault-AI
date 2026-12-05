@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { Activity, Archive, ChevronDown, ChevronRight, ClipboardCheck, Copy, Cpu, Database, FolderKanban, GalleryVerticalEnd, HardDrive, LayoutDashboard, Library as LibIcon, PackageCheck, Search, Settings as Cog, ShieldCheck, ShieldOff, Tags, Users } from "lucide-react";
+import { Activity, Archive, ChevronDown, ChevronRight, ClipboardCheck, Copy, Cpu, Crosshair, Database, FolderKanban, GalleryVerticalEnd, HardDrive, LayoutDashboard, Library as LibIcon, PackageCheck, Search, Settings as Cog, ShieldCheck, ShieldOff, Tags, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useReviewSummary, reviewTotal } from "./useReviewSummary";
 
@@ -21,6 +21,7 @@ export const NAV_GROUPS: Group[] = [
   ] },
   { id: "review", label: "Review", items: [
     { to: "/review", label: "Review center", icon: ClipboardCheck, badge: true },
+    { to: "/calibration", label: "Classification calibration", icon: Crosshair },
     { to: "/duplicates", label: "Duplicates", icon: Copy },
     { to: "/exclusions", label: "Exclusions", icon: ShieldOff },
   ] },

@@ -45,6 +45,7 @@ class Kind:
     scope: str          # content | group | cluster | file
     sort: str           # default sort
     sql: str            # row source; columns listed in _COLUMNS
+    informational: bool = False   # browsable lane, not counted as decisions awaiting review
 
 
 # Every row source yields exactly these columns (NULL where not applicable).
@@ -79,6 +80,29 @@ def _evidence_kind(predicate: str) -> str:
         {_CURRENT_EVIDENCE} AND {predicate}"""
 
 
+def _hierarchy_kind(status: str) -> str:
+    """Hierarchy lanes (ai/hierarchy.py): images without a human taxonomy decision in the given status."""
+    return f"""
+        SELECT CAST(h.content_id AS TEXT) AS item_key, h.content_id AS content_id, NULL AS group_id,
+               (SELECT id FROM categories WHERE kind='taxonomy' AND description='taxonomy:' ||
+                  coalesce(h.root_key, json_extract(h.result_json,'$.root_candidate'))) AS category_id,
+               NULL AS archive_id, NULL AS cluster_id, NULL AS source_id, h.confidence AS score,
+               (SELECT size FROM contents WHERE id=h.content_id) AS size, h.updated_at AS date,
+               coalesce(h.root_key, json_extract(h.result_json,'$.root_candidate')) AS name, h.reason AS extra,
+               h.status AS sub, h.content_id AS tb1, 0 AS tb2
+        FROM hierarchy_results h WHERE h.status='{status}'
+          AND NOT EXISTS (SELECT 1 FROM content_categories a JOIN categories t ON t.id=a.category_id
+                          WHERE a.content_id=h.content_id AND t.kind='taxonomy' AND a.source='user')"""
+
+
+def reason_text(raw) -> str:
+    """Hard reasons are stored as [{rule, detail}] objects; render them as text (never '[object Object]')."""
+    data = json.loads(raw) if isinstance(raw, str) else (raw or [])
+    return "; ".join((f"{h.get('rule')}: {h.get('detail') or h.get('reason') or ''}" if h.get("rule")
+                      else str(h.get("detail") or h.get("reason") or h)) if isinstance(h, dict) else str(h)
+                     for h in data)
+
+
 def _archive_kind(predicate: str) -> str:
     return f"""
         SELECT CAST(o.id AS TEXT) AS item_key, o.content_id AS content_id, NULL AS group_id, NULL AS category_id,
@@ -110,6 +134,16 @@ KINDS: dict[str, Kind] = {k.id: k for k in (
              AND NOT EXISTS (SELECT 1 FROM content_categories a WHERE a.content_id=e.content_id
                              AND a.category_id=e.category_id
                              AND (a.source='user' OR a.state IN ('confirmed','rejected')))""")),
+    Kind("hard_rejections", "Hard category rejections", "content", "confidence",
+         # Decisive exclusions (people, excluded descriptions, required objects) on images nobody decided yet.
+         _evidence_kind("""coalesce(e.hard_reasons_json,'[]') NOT IN ('','[]') AND c.kind<>'taxonomy'
+             AND NOT EXISTS (SELECT 1 FROM content_categories a WHERE a.content_id=e.content_id
+                             AND a.category_id=e.category_id
+                             AND (a.source='user' OR a.state IN ('confirmed','rejected')))"""), True),
+    Kind("hierarchy_ambiguous", "Ambiguous images (no broad category)", "content", "confidence",
+         _hierarchy_kind("ambiguous")),
+    Kind("hierarchy_broad", "Broad category only (specific subcategory uncertain)", "content", "confidence",
+         _hierarchy_kind("broad"), True),
     Kind("uncertain_origin", "Uncertain best original", "group", "confidence",
          _group_kind(f"""g.kind='visual' AND ({_GROUP_STATUS})='confirmed'
              AND coalesce(json_extract(g.recommendation_json,'$.confident'),0)=0""",
@@ -158,29 +192,41 @@ def _kind(kind: str) -> Kind:
         raise ReviewError(f"Unknown review kind {kind!r}; expected one of {list(KINDS)}") from None
 
 
-def _filtered(spec: Kind, source_ids) -> tuple[str, list]:
+def _filtered(spec: Kind, source_ids, category_id: int | None = None) -> tuple[str, list]:
     sql = f"SELECT * FROM ({spec.sql}) i WHERE {_ACTIVE_DISMISSAL}"
     args: list = [spec.id, utcnow()]
+    if category_id is not None:          # category-specific review queue
+        sql += " AND i.category_id=?"
+        args.append(int(category_id))
     if source_ids is not None:
         sql += f" AND {_SCOPES[spec.scope]}"
         args.append(json.dumps(sorted({int(s) for s in source_ids})))
     return sql, args
 
 
-def count(conn, kind: str, source_ids=None) -> int:
-    sql, args = _filtered(_kind(kind), source_ids)
+def count(conn, kind: str, source_ids=None, category_id: int | None = None) -> int:
+    sql, args = _filtered(_kind(kind), source_ids, category_id)
     return conn.execute(f"SELECT count(*) FROM ({sql})", args).fetchone()[0]
 
 
 def summary(conn, source_ids=None) -> dict:
-    kinds = [{"kind": k.id, "label": k.label, "count": count(conn, k.id, source_ids), "link": f"/review?kind={k.id}"}
-             for k in KINDS.values()]
-    return {"kinds": kinds, "total": sum(k["count"] for k in kinds),
+    kinds = [{"kind": k.id, "label": k.label, "count": count(conn, k.id, source_ids), "link": f"/review?kind={k.id}",
+              "informational": k.informational} for k in KINDS.values()]
+    return {"kinds": kinds, "total": sum(k["count"] for k in kinds if not k["informational"]),
             "source_ids": sorted(set(source_ids)) if source_ids is not None else None}
 
 
+def category_queues(conn, kind: str) -> list[dict]:
+    """Per-category counts for a category kind (category-specific review queues)."""
+    spec = _kind(kind)
+    sql, args = _filtered(spec, None)
+    return [{"category_id": r[0], "name": r[1], "count": r[2]} for r in conn.execute(
+        f"""SELECT i.category_id, c.name, count(*) FROM ({sql}) i JOIN categories c ON c.id=i.category_id
+            GROUP BY i.category_id ORDER BY count(*) DESC, c.name""", args)]
+
+
 def items(conn, kind: str, *, sort: str | None = None, order: str | None = None, source_ids=None,
-          limit: int = 50, offset: int = 0) -> dict:
+          limit: int = 50, offset: int = 0, category_id: int | None = None) -> dict:
     spec = _kind(kind)
     sort = sort or spec.sort
     if sort not in SORTS:
@@ -189,7 +235,7 @@ def items(conn, kind: str, *, sort: str | None = None, order: str | None = None,
     if order not in ("asc", "desc"):
         raise ReviewError("order must be asc or desc")
     column = _SORT_COLUMN[sort]
-    sql, args = _filtered(spec, source_ids)
+    sql, args = _filtered(spec, source_ids, category_id)
     total = conn.execute(f"SELECT count(*) FROM ({sql})", args).fetchone()[0]
     collate = " COLLATE NOCASE" if column == "name" else ""
     # NULLs last whatever the direction; (tb1, tb2) is unique per kind, so pages never overlap or skip.
@@ -218,12 +264,16 @@ def _item(spec: Kind, row) -> dict:
                               if tradeoffs else (reasons[0] if reasons else "Best original is uncertain"))
         else:
             item["detail"] = rec.get("explanation") or (reasons[0] if reasons else "")
-    elif kind in ("category_conflicts", "ambiguous_categories"):
+    elif kind in ("hierarchy_ambiguous", "hierarchy_broad"):
+        item["title"] = f"Image #{row['content_id']}"
+        item["detail"] = extra or ""
+        item["node"] = row["name"]
+    elif kind in ("category_conflicts", "ambiguous_categories", "hard_rejections"):
         item["title"] = f"{row['sub']}: image #{row['content_id']}"
         if kind == "category_conflicts":
-            hard = json.loads(extra or "[]")
-            item["detail"] = "Manual assignment conflicts with: " + "; ".join(
-                str(h.get("detail") or h.get("reason") or h) if isinstance(h, dict) else str(h) for h in hard)
+            item["detail"] = "Manual assignment conflicts with: " + reason_text(extra)
+        elif kind == "hard_rejections":
+            item["detail"] = "Rejected: " + reason_text(extra)
         else:
             item["detail"] = ("Evidence is in the review tier" +
                               (f" (score {row['score']:.3f})" if row["score"] is not None else ""))

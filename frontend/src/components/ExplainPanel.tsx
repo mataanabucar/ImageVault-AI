@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, api } from "../api/client";
-import { Badge, errMsg, useToast } from "./common";
+import { Badge, errMsg, useToast, reasonText } from "./common";
 
 const KIND_LABEL: Record<string, string> = {
   prompt: "matches prompt", negative: "negative prompt", detector: "detector", path: "folder/file name", examples: "your examples", advanced: "advanced re-check",
@@ -45,7 +45,7 @@ export default function ExplainPanel({ contentId }: { contentId: number }) {
                   {c.stale && <Badge kind="warn" title="Rules or model changed since this was scored; re-apply the category">stale</Badge>}
                   <span className="grow" /><span className="mono" title="similarity share vs threshold; not a probability">{c.score.toFixed(2)} / {c.threshold.toFixed(2)}</span>
                 </div>
-                {(c.hard_reasons ?? []).length > 0 && <div className="err" style={{ marginLeft: 8 }}>Hard reasons: {(c.hard_reasons ?? []).join("; ")}</div>}
+                {(c.hard_reasons ?? []).length > 0 && <div className="err" style={{ marginLeft: 8 }}>Hard reasons: {reasonText(c.hard_reasons)}</div>}
                 {c.signals.map((s, i) => (
                   <div key={i} className="row faint" style={{ gap: 4, marginLeft: 8 }}>
                     <span className={s.delta >= 0 ? "ok" : "err"} style={{ width: 44, textAlign: "right" }}>{s.delta >= 0 ? "+" : ""}{s.delta.toFixed(2)}</span>

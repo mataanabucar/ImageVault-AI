@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { thumbUrl, api } from "../api/client";
 import type { Category, CategoryRules, EvidenceTier, PreviewSample } from "../api/types";
-import { Badge, errMsg, fmtNum, useToast } from "./common";
+import { Badge, errMsg, fmtNum, useToast, reasonText } from "./common";
 import { TemplateField, saveDefaultTemplate, useInvalidateOrg, useMappings } from "./OrgPanels";
 import { useGalleryState } from "./selection";
 
@@ -98,7 +98,9 @@ function Preview({ c, form, focusTier }: { c: Category; form: Form; focusTier?: 
             if (!list.length) return null;
             return (
               <div key={t.id} data-tier={t.id} style={focusTier === t.id ? { outline: "1px solid var(--warn)", padding: 4 } : undefined}>
-                <div className="muted">{t.label} (sample)</div>
+                <div className="muted">{t.label} (sample)
+                  {t.id === "rejected" && c.id != null && <> · <Link to={`/review?kind=hard_rejections&category=${c.id}`}>Hard rejections in Review Center</Link></>}
+                  {t.id === "review" && c.id != null && <> · <Link to={`/review?kind=ambiguous_categories&category=${c.id}`}>Review queue</Link></>}</div>
                 <div className="row" style={{ flexWrap: "wrap", gap: 4 }}>
                   {list.map((s) => (
                     <img key={s.content_id} src={thumbUrl(s.content_id)} alt="" loading="lazy" title={`Score ${s.score.toFixed(2)}`}
@@ -113,7 +115,7 @@ function Preview({ c, form, focusTier }: { c: Category; form: Form; focusTier?: 
                 <img src={thumbUrl(shown.s.content_id)} alt="" style={{ width: 96, height: 96, objectFit: "cover" }} />
                 <div className="col" style={{ gap: 2 }}>
                   <div><b>#{shown.s.content_id}</b> <Badge kind={TIERS.find((t) => t.id === shown.tier)?.kind}>{shown.tier}</Badge> score {shown.s.score.toFixed(2)}</div>
-                  {(shown.s.hard_reasons ?? []).length > 0 && <div className="err">Hard reasons: {(shown.s.hard_reasons ?? []).join("; ")}</div>}
+                  {(shown.s.hard_reasons ?? []).length > 0 && <div className="err">Hard reasons: {reasonText(shown.s.hard_reasons)}</div>}
                   {(shown.s.signals ?? []).length > 0 && <div className="faint">Signals: {(shown.s.signals ?? []).map(sigText).join("; ")}</div>}
                   <div className="row">
                     <button className="btn sm" disabled={fb.isPending} onClick={() => fb.mutate({ id: shown.s.content_id, v: "confirm" })}>Yes, this belongs</button>
@@ -175,7 +177,7 @@ function Conflicts({ c, focus }: { c: Category; focus?: boolean }) {
       <div className="faint">They stay assigned (manual decisions are never changed). Open an image to review it.</div>
       <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
         {q.data.slice(0, 60).map((x) => (
-          <Link key={x.content_id} to={`/library?content=${x.content_id}`} title={(x.hard_reasons ?? []).join("; ")}>
+          <Link key={x.content_id} to={`/library?content=${x.content_id}`} title={reasonText(x.hard_reasons)}>
             <img src={thumbUrl(x.content_id)} alt="" loading="lazy" style={{ width: 64, height: 64, objectFit: "cover" }} />
           </Link>))}
       </div>

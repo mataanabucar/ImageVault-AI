@@ -14,10 +14,10 @@ from imagevault.dedup.relations import LOCAL_VERIFICATION_VERSION
 NOW = "2026-12-01T10:00:00+00:00"
 EXPECTED = {"uncertain_duplicates": 2, "bulk_duplicates": 1, "category_conflicts": 1, "ambiguous_categories": 1,
             "uncertain_origin": 1, "unnamed_people": 1, "failed_files": 2, "archive_changes": 2,
-            "archive_conflicts": 1}
+            "archive_conflicts": 1, "hard_rejections": 0, "hierarchy_ambiguous": 0, "hierarchy_broad": 0}
 EXPECTED_S1 = {"uncertain_duplicates": 1, "bulk_duplicates": 1, "category_conflicts": 1, "ambiguous_categories": 1,
                "uncertain_origin": 0, "unnamed_people": 1, "failed_files": 1, "archive_changes": 1,
-               "archive_conflicts": 0}
+               "archive_conflicts": 0, "hard_rejections": 0, "hierarchy_ambiguous": 0, "hierarchy_broad": 0}
 
 
 @pytest.fixture

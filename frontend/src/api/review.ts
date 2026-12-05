@@ -2,14 +2,17 @@ import { ApiError } from "./client";
 
 export type ReviewKind =
   | "uncertain_duplicates" | "bulk_duplicates" | "category_conflicts" | "ambiguous_categories" | "uncertain_origin"
-  | "unnamed_people" | "failed_files" | "archive_changes" | "archive_conflicts";
+  | "unnamed_people" | "failed_files" | "archive_changes" | "archive_conflicts"
+  | "hard_rejections" | "hierarchy_ambiguous" | "hierarchy_broad";
 
 export const REVIEW_KINDS: ReviewKind[] = [
-  "uncertain_duplicates", "bulk_duplicates", "category_conflicts", "ambiguous_categories", "uncertain_origin",
+  "uncertain_duplicates", "bulk_duplicates", "category_conflicts", "ambiguous_categories", "hard_rejections",
+  "hierarchy_ambiguous", "hierarchy_broad", "uncertain_origin",
   "unnamed_people", "failed_files", "archive_changes", "archive_conflicts",
 ];
 
-export interface ReviewKindSummary { kind: ReviewKind | string; label: string; count: number; link?: string | null }
+export interface ReviewKindSummary { kind: ReviewKind | string; label: string; count: number; link?: string | null; informational?: boolean }
+export interface ReviewQueue { category_id: number; name: string; count: number }
 export interface ReviewSummary { kinds: ReviewKindSummary[] }
 export interface ReviewItem {
   kind: string; key: string; content_id?: number | null; content_ids?: number[] | null; group_id?: number | null;
@@ -42,8 +45,9 @@ const qs = (o: Record<string, unknown>) => {
 
 export const reviewApi = {
   summary: (source_ids?: number[]) => call<ReviewSummary>("GET", "/review/summary" + qs({ source_ids: source_ids?.join(",") })),
-  items: (p: { kind: string; sort?: string; source_ids?: number[]; limit?: number; offset?: number }) =>
-    call<ReviewItemsPage>("GET", "/review/items" + qs({ kind: p.kind, sort: p.sort, source_ids: p.source_ids?.join(","), limit: p.limit, offset: p.offset })),
+  items: (p: { kind: string; sort?: string; source_ids?: number[]; limit?: number; offset?: number; category_id?: number | null }) =>
+    call<ReviewItemsPage>("GET", "/review/items" + qs({ kind: p.kind, sort: p.sort, source_ids: p.source_ids?.join(","), limit: p.limit, offset: p.offset, category_id: p.category_id })),
+  queues: (kind: string) => call<{ kind: string; queues: ReviewQueue[] }>("GET", "/review/queues" + qs({ kind })),
   dismiss: (kind: string, key: string, state: "dismissed" | "snoozed", until?: string) =>
     call<unknown>("POST", "/review/dismiss", { kind, key, state, until }),
   undismiss: (kind: string, key: string) =>
@@ -60,4 +64,7 @@ export const KIND_HELP: Record<string, { label: string; empty: string; help: str
   failed_files: { label: "Failed files", empty: "No failed files.", help: "Files that could not be decoded or read." },
   archive_changes: { label: "Archive changes", empty: "No pending archive changes.", help: "Pending operations in previewed plans." },
   archive_conflicts: { label: "Archive conflicts", empty: "No archive conflicts.", help: "Operations that need a decision before executing." },
+  hard_rejections: { label: "Hard rejections", empty: "No hard rejections.", help: "Images a category rejected outright (people, excluded descriptions). Agree keeps the rejection; Assign anyway records a manual override." },
+  hierarchy_ambiguous: { label: "Ambiguous images", empty: "No ambiguous images.", help: "No broad category is confident. Label them in Calibration." },
+  hierarchy_broad: { label: "Broad category only", empty: "Every organized image has a specific subcategory.", help: "A broad category is reliable but the specific subcategory is uncertain; these are organized into the broad folder." },
 };

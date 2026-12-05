@@ -579,3 +579,30 @@ CREATE TABLE IF NOT EXISTS review_dismissals (
   created_at  TEXT NOT NULL,
   PRIMARY KEY (kind, item_key)
 );
+
+-- v8: hierarchical image understanding + calibration (v0.4.0 classification refinement).
+-- Model prediction per content (attributes, broad/specific node, exclusions). Recomputed from cached evidence.
+CREATE TABLE IF NOT EXISTS hierarchy_results (
+  content_id  INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+  model       TEXT NOT NULL,
+  digest      TEXT NOT NULL,                   -- taxonomy + prompts + calibration-label digest
+  root_key    TEXT,                            -- broad node (NULL = ambiguous)
+  sub_key     TEXT,                            -- specific node (NULL = broad only)
+  status      TEXT NOT NULL,                   -- 'specific'|'broad'|'ambiguous'
+  confidence  REAL,
+  reason      TEXT,
+  result_json TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_hier_status ON hierarchy_results(status, root_key);
+-- Human calibration / evaluation labels. split 'calibration' teaches (reference examples); 'holdout' never does.
+CREATE TABLE IF NOT EXISTS calibration_items (
+  content_id  INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+  sample      TEXT NOT NULL,                   -- 'challenge'|'random'|'manual'
+  split       TEXT NOT NULL,                   -- 'calibration'|'holdout'
+  position    INTEGER NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'pending', -- 'pending'|'confirmed'|'skipped'
+  label_json  TEXT,                            -- {person, garment, garment_type, dye, composition, graphic_type, node, note}
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_calib_order ON calibration_items(position);

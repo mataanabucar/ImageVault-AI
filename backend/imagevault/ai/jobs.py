@@ -230,3 +230,19 @@ def run_ai_verify(ctx: JobContext) -> None:
             manager().unload_all()
         log_activity(conn, "info", "ai", f"Verified {result['verified']} uncertain images; "
                                          f"{result['changed']} decisions changed")
+
+
+@register("hierarchy_evaluate")
+def run_hierarchy_evaluate(ctx: JobContext) -> None:
+    """Hierarchical classification (ai/hierarchy.py) from cached embeddings, detections, faces and captions;
+    no image inference. The SigLIP text tower loads only when the attribute prompts are not cached yet."""
+    from . import hierarchy
+    from .models import manager, model_lock
+    with closing(connect(ctx.db_path)) as conn:
+        try:
+            with model_lock:
+                result = hierarchy.evaluate(conn, ctx)
+        finally:
+            manager().unload_all()
+        log_activity(conn, "info", "ai", f"Hierarchy evaluated {result['images']} images: {result['counts']}",
+                     json.dumps(result))

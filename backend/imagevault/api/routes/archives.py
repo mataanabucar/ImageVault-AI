@@ -45,6 +45,7 @@ class Organization(BaseModel):
     layout: Literal["category", "date", "person", "original", "custom", "organized"] = "date"
     template: Optional[str] = Field(None, max_length=512)
     fallback: Optional[str] = Field(None, max_length=512)
+    basis: Optional[Literal["categories", "hierarchy"]] = None
 
 
 class ArchiveCreate(BaseModel):

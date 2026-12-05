@@ -4,6 +4,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
 import { projectsApi } from "../api/projects";
 import { KIND_HELP, REVIEW_KINDS, reviewApi, type ReviewItem, type ReviewSort } from "../api/review";
+import { calibrationApi } from "../api/calibration";
 import BulkReview from "../components/BulkReview";
 import ImageActionsPanel from "../components/review/ImageActionsPanel";
 import { Badge, Bar, Dialog, NotReady, PageHead, errMsg, fmtDate, fmtNum, useToast } from "../components/common";
@@ -11,7 +12,8 @@ import { Badge, Bar, Dialog, NotReady, PageHead, errMsg, fmtDate, fmtNum, useToa
 const PAGE = 100;
 const ik = (i: ReviewItem) => `${i.kind}:${i.key}`;
 const GROUP_KINDS = ["uncertain_duplicates", "bulk_duplicates", "uncertain_origin"];
-const CATEGORY_KINDS = ["category_conflicts", "ambiguous_categories"];
+const CATEGORY_KINDS = ["category_conflicts", "ambiguous_categories", "hard_rejections"];
+const HIERARCHY_KINDS = ["hierarchy_ambiguous", "hierarchy_broad"];
 const SHORTCUTS: [string, string][] = [
   ["j / Down", "Next item"], ["k / Up", "Previous item"], ["Space", "Select / unselect"], ["Enter", "Open actions panel"],
   ["c", "Confirm (accept / confirm category / retry)"], ["r", "Reject (reject category / exclude)"], ["d", "Dismiss (undo available)"], ["?", "Show this help"],
@@ -36,6 +38,13 @@ export default function ReviewCenter() {
   const qc = useQueryClient();
   const [sp, setSp] = useSearchParams();
   const kind = sp.get("kind") ?? "";
+  const categoryParam = sp.get("category");
+  const categoryId = categoryParam ? Number(categoryParam) : null;
+  const setCategory = (value: number | null) => {
+    const next = new URLSearchParams(sp);
+    if (value == null) next.delete("category"); else next.set("category", String(value));
+    setSp(next);
+  };
   const projectParam = sp.get("project");
   const projectId = Number(projectParam);
   const project = useQuery({ queryKey: ["project", projectId], queryFn: () => projectsApi.get(projectId), enabled: projectParam !== null, retry: false });
@@ -44,6 +53,7 @@ export default function ReviewCenter() {
   const setKind = (value: string) => {
     const next = new URLSearchParams(sp);
     next.set("kind", value);
+    next.delete("category");
     setSp(next);
   };
   const [sort, setSort] = useState<ReviewSort>("confidence");
@@ -72,7 +82,9 @@ export default function ReviewCenter() {
     const extra = (summary.data?.kinds ?? []).filter((k) => !REVIEW_KINDS.includes(k.kind as never));
     return [...known, ...extra];
   }, [summary.data]);
-  const totalLeft = kinds.reduce((a, k) => a + k.count, 0);
+  const totalLeft = kinds.reduce((a, k) => a + (k.informational ? 0 : k.count), 0);
+  const queues = useQuery({ queryKey: ["review-queues", kind], queryFn: () => reviewApi.queues(kind),
+    enabled: CATEGORY_KINDS.includes(kind) || HIERARCHY_KINDS.includes(kind), retry: false });
 
   useEffect(() => {
     if (kind || !summary.data || !kinds.length) return;
@@ -85,8 +97,8 @@ export default function ReviewCenter() {
   const help = KIND_HELP[kind];
 
   const items = useInfiniteQuery({
-    queryKey: ["review-items", kind, sort, sourceIds ?? null],
-    queryFn: ({ pageParam }) => reviewApi.items({ kind, sort, source_ids: sourceIds, limit: PAGE, offset: pageParam }),
+    queryKey: ["review-items", kind, sort, sourceIds ?? null, categoryId],
+    queryFn: ({ pageParam }) => reviewApi.items({ kind, sort, source_ids: sourceIds, limit: PAGE, offset: pageParam, category_id: categoryId }),
     initialPageParam: 0,
     getNextPageParam: (last, all) => { const n = all.reduce((a, p) => a + p.items.length, 0); return n < last.total && last.items.length > 0 ? n : undefined; },
     enabled: !!kind && scopeReady,
@@ -94,7 +106,7 @@ export default function ReviewCenter() {
   });
   const list = useMemo(() => (items.data?.pages.flatMap((p) => p.items) ?? []).filter((i) => !hidden.has(ik(i))), [items.data, hidden]);
   const total = items.data?.pages[0]?.total ?? 0;
-  useEffect(() => { setFocus(0); setOpenKey(null); setSelected(new Map()); }, [kind, sort, sourceIds]);
+  useEffect(() => { setFocus(0); setOpenKey(null); setSelected(new Map()); }, [kind, sort, sourceIds, categoryId]);
   useEffect(() => () => window.clearTimeout(undoTimer.current), []);
   useEffect(() => { if (focus >= list.length && list.length > 0) setFocus(list.length - 1); }, [list.length, focus]);
 
@@ -180,6 +192,7 @@ export default function ReviewCenter() {
           const cid = contentOf(i);
           if (kind === "category_conflicts" && verdict === "confirm") await reviewApi.dismiss(i.kind, i.key, "dismissed");
           else if (CATEGORY_KINDS.includes(kind) && cid != null && i.category_id != null) await api.categoryFeedback(i.category_id, cid, verdict);
+          else if (HIERARCHY_KINDS.includes(kind) && cid != null) { await calibrationApi.bulk({ content_ids: [cid], label: {}, status: "pending" }); note = "added to Calibration"; }
           else if (GROUP_KINDS.includes(kind) && i.group_id != null) {
             await api.dupDecision(i.group_id, { action: verdict === "confirm" ? "accept" : "dismiss" });
           } else if (kind === "failed_files" && i.file_id != null) {
@@ -221,8 +234,9 @@ export default function ReviewCenter() {
       : <div className="muted">{project.isLoading ? "Loading project..." : "Choose sources in the project to see its review items."}</div>}
       <Link to="/projects">Organization projects</Link></div>;
   }
-  const confirmLabel = kind === "failed_files" ? "Retry" : kind === "category_conflicts" ? "Keep assignment" : "Confirm";
-  const rejectLabel = kind === "failed_files" ? "Exclude" : "Reject";
+  const confirmLabel = kind === "failed_files" ? "Retry" : kind === "category_conflicts" ? "Keep assignment"
+    : kind === "hard_rejections" ? "Assign anyway" : HIERARCHY_KINDS.includes(kind) ? "Add to calibration" : "Confirm";
+  const rejectLabel = kind === "failed_files" ? "Exclude" : kind === "hard_rejections" ? "Agree (reject)" : "Reject";
 
   return (
     <div className="page" style={{ padding: 0, gap: 0 }}>
@@ -242,7 +256,7 @@ export default function ReviewCenter() {
               style={{ width: "100%", justifyContent: "space-between", marginBottom: 2 }}
               onClick={() => setKind(k.kind)}>
               <span style={{ textAlign: "left", whiteSpace: "normal" }}>{KIND_HELP[k.kind]?.label ?? k.label}</span>
-              <Badge kind={k.count > 0 ? "warn" : "ok"}>{fmtNum(k.count)}</Badge>
+              <Badge kind={k.informational ? undefined : k.count > 0 ? "warn" : "ok"} title={k.informational ? "Browsable lane, not counted as waiting decisions" : undefined}>{fmtNum(k.count)}</Badge>
             </button>))}
         </nav>
         <main style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
@@ -250,6 +264,12 @@ export default function ReviewCenter() {
             <b>{help?.label ?? cur?.label ?? kind}</b>
             <span className="muted">{fmtNum(total)} item{total === 1 ? "" : "s"} | {selList.length} selected</span>
             <span style={{ flex: 1 }} />
+            {(queues.data?.queues.length ?? 0) > 0 && (
+              <label className="row" style={{ gap: 4 }}>Category
+                <select data-testid="review-category" value={categoryId ?? ""} onChange={(e) => setCategory(e.target.value === "" ? null : Number(e.target.value))}>
+                  <option value="">All categories</option>
+                  {queues.data!.queues.map((q) => <option key={q.category_id} value={q.category_id}>{q.name} ({fmtNum(q.count)})</option>)}
+                </select></label>)}
             <label className="row" style={{ gap: 4 }}>Sort
               <select value={sort} onChange={(e) => setSort(e.target.value as ReviewSort)}>
                 <option value="confidence">Confidence</option><option value="size">Size</option><option value="date">Date</option><option value="name">Name</option>
@@ -262,7 +282,9 @@ export default function ReviewCenter() {
           </div>
           <div className="toolbar" style={{ padding: "4px 6px", borderBottom: "1px solid var(--line)" }}>
             {kind === "bulk_duplicates" && !sourceIds && <button className="btn sm primary" onClick={() => setShowBulk(true)}>Approve all eligible...</button>}
-            {(CATEGORY_KINDS.includes(kind) || GROUP_KINDS.includes(kind) || kind === "failed_files") && (
+            {HIERARCHY_KINDS.includes(kind) && <Link className="btn sm primary" to="/calibration">Open Calibration</Link>}
+            {kind === "hard_rejections" && categoryId != null && <Link className="btn sm" to={`/categories?category=${categoryId}&tier=rejected`}>Category rules</Link>}
+            {(CATEGORY_KINDS.includes(kind) || GROUP_KINDS.includes(kind) || kind === "failed_files" || HIERARCHY_KINDS.includes(kind)) && (
               <>
                 <button className="btn sm" disabled={busy || !targets().length} onClick={() => void act("confirm", targets())}>{confirmLabel} {selList.length ? `selected (${selList.length})` : "focused"} <kbd>c</kbd></button>
                 {kind !== "bulk_duplicates" && <button className="btn sm danger" disabled={busy || !targets().length} onClick={() => void act("reject", targets())}>{rejectLabel} <kbd>r</kbd></button>}

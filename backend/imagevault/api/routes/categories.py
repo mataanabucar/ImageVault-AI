@@ -163,7 +163,7 @@ def create_category(body: CategoryIn, conn: sqlite3.Connection = Depends(get_con
 def preview(body: PreviewIn, conn: sqlite3.Connection = Depends(get_conn)):
     """Counts/samples the draft would produce, from cached embeddings only. Nothing is assigned."""
     from ...ai.service import preview_category
-    if body.category_id is not None and not conn.execute("SELECT 1 FROM categories WHERE id=? AND kind!='system'",
+    if body.category_id is not None and not conn.execute("SELECT 1 FROM categories WHERE id=? AND kind NOT IN ('system','taxonomy')",
                                                          (body.category_id,)).fetchone():
         raise HTTPException(404, "category not found")
     draft = body.draft.model_dump(exclude_unset=True)
@@ -242,7 +242,7 @@ def delete_category(cid: int, conn: sqlite3.Connection = Depends(get_conn)):
 @router.post("/categories/{cid}/apply", response_model=Job)
 def apply_category(cid: int, conn: sqlite3.Connection = Depends(get_conn)):
     """Job 'category_apply': re-evaluates this category only, from cached embeddings/detections."""
-    if not conn.execute("SELECT 1 FROM categories WHERE id=? AND kind!='system'", (cid,)).fetchone():
+    if not conn.execute("SELECT 1 FROM categories WHERE id=? AND kind NOT IN ('system','taxonomy')", (cid,)).fetchone():
         raise HTTPException(404, "category not found")
     from ...jobs.runner import get_runner
     runner = get_runner()

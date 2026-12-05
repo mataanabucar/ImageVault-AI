@@ -141,7 +141,7 @@ def category_text_matrix(conn: sqlite3.Connection, *, need_model: bool = True) -
     """Per enabled prompted category: prompt embeddings (cached by prompt hash). Kept for compatibility;
     classification uses Classifier."""
     rows = [dict(r) for r in conn.execute(
-        "SELECT id, name, kind, prompts_json, negative_prompts_json, threshold FROM categories WHERE enabled=1 AND kind!='system'")]
+        "SELECT id, name, kind, prompts_json, negative_prompts_json, threshold FROM categories WHERE enabled=1 AND kind NOT IN ('system','taxonomy')")]
     out = [r for r in _with_prompt_vectors(conn, rows, need_model=need_model)]
     return out, ([c["prompt_vecs"] for c in out] or None)
 
@@ -360,7 +360,7 @@ class Classifier:
         self.model = embedding_key(conn)
         self.params = _logit_cache(conn, need_model=need_model)
         rows = [dict(r) for r in conn.execute(
-            f"SELECT {_CATEGORY_COLUMNS} FROM categories WHERE kind!='system' AND enabled=1 ORDER BY id")]
+            f"SELECT {_CATEGORY_COLUMNS} FROM categories WHERE kind NOT IN ('system','taxonomy') AND enabled=1 ORDER BY id")]
         if override is not None:
             target = override.get("id")
             row = next((r for r in rows if r["id"] == target), None)
@@ -529,7 +529,7 @@ def _refresh_system_rows(conn, cid, model, review_id, uncat_id, now):
                  (cid, *system))
     assigned = conn.execute(
         """SELECT count(*) FROM content_categories cc JOIN categories c ON c.id=cc.category_id
-           WHERE cc.content_id=? AND cc.state<>'rejected' AND c.kind<>'system'""", (cid,)).fetchone()[0]
+           WHERE cc.content_id=? AND cc.state<>'rejected' AND c.kind NOT IN ('system','taxonomy')""", (cid,)).fetchone()[0]
     if assigned:
         return
     review = conn.execute(
@@ -693,7 +693,7 @@ def explain(conn, cid):
             info["stale"] = True
             stale_ids.add(r["category_id"])
         current[r["category_id"]] = info
-    enabled = {r[0] for r in conn.execute("SELECT id FROM categories WHERE enabled=1 AND kind!='system'")}
+    enabled = {r[0] for r in conn.execute("SELECT id FROM categories WHERE enabled=1 AND kind NOT IN ('system','taxonomy')")}
     missing = (enabled - set(current)) | stale_ids
     vector = conn.execute("SELECT vector FROM embeddings WHERE content_id=? AND model=?", (cid, model)).fetchone()
     if missing and vector:

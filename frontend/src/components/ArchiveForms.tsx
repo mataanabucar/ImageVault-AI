@@ -60,6 +60,11 @@ export function LayoutNaming({ org, onOrg, naming, onNaming, archiveId }: { arch
             <option value="original">Original structure</option><option value="custom">Custom template</option>
           </select></label>
         {org.layout === "custom" && <label className="field">Template<input value={org.template ?? ""} onChange={(e) => onOrg({ ...org, template: e.target.value })} /></label>}
+        {org.layout === "organized" && <label className="field">Folders decided by
+          <select value={(org.basis as string | undefined) ?? "categories"} onChange={(e) => onOrg({ ...org, basis: e.target.value })} data-testid="org-basis">
+            <option value="categories">Category rules (priority)</option>
+            <option value="hierarchy">Hierarchical classification (broad → specific)</option>
+          </select></label>}
       </div>
       {org.layout === "organized" && (archiveId != null
         ? <MappingsEditor archiveId={archiveId} fallback={org.fallback ?? ""} onFallback={(f) => onOrg({ ...org, fallback: f })} />

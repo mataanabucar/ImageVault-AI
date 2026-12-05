@@ -69,7 +69,7 @@ def options(archive) -> dict:
         data = json.loads(raw) if raw else {}
     data = dict(data or {})
     out = dict(DEFAULT)
-    out.update({k: v for k, v in data.items() if k in ("layout", "template", "fallback")})
+    out.update({k: v for k, v in data.items() if k in ("layout", "template", "fallback", "basis")})
     if out["layout"] not in LAYOUTS:
         raise ValueError(f"Unknown archive layout {out['layout']!r}")
     return out
@@ -79,6 +79,10 @@ def check(organization: dict | None) -> dict:
     """Validate and normalize an organization object (raises ValueError)."""
     data = options({"organization": organization or {}})
     validate_template(SimpleNamespace(**data))
+    if data.get("basis") is not None and data["basis"] not in BASES:
+        raise ValueError(f"organization basis must be one of {', '.join(BASES)}")
+    if "basis" in data and data["basis"] is None:
+        del data["basis"]
     if "fallback" in data:
         if data["fallback"] is None:
             del data["fallback"]
@@ -135,6 +139,9 @@ def resolve_destinations(conn, archive, content_ids, *, file_ids: dict[int, int]
 
 # ============================================================================== M3 organization model
 DEFAULT_TEMPLATE = "{primary}/{sub}"
+# Which categories may decide folders: "categories" = organizational built-in/custom categories (v0.4.0 M3);
+# "hierarchy" = the hierarchical taxonomy (ai/hierarchy.py, kind 'taxonomy'); other categories become tags.
+BASES = ("categories", "hierarchy")
 DEFAULT_FALLBACK = "Unsorted"
 TEMPLATE_FIELDS = ("primary", "sub", "year", "month", "person", "source_folder")
 MAX_TAG = 100
@@ -210,9 +217,14 @@ def _category_meta(conn) -> dict[int, dict]:
         "SELECT id,name,kind,enabled,organizational,priority,parent_id FROM categories")}
 
 
-def _eligible(meta: dict | None) -> bool:
-    """May be a folder (primary or subcategory): exists, enabled, not a system category, organizational."""
-    return bool(meta and meta["enabled"] and meta["kind"] != "system" and meta["organizational"])
+def _eligible(meta: dict | None, basis: str | None = None) -> bool:
+    """May be a folder (primary or subcategory): exists, enabled, not a system category, organizational, and
+    (when a basis is given) of the basis' kind: taxonomy nodes for "hierarchy", any other kind otherwise."""
+    if not (meta and meta["enabled"] and meta["kind"] != "system" and meta["organizational"]):
+        return False
+    if basis is None:
+        return True
+    return (meta["kind"] == "taxonomy") == (basis == "hierarchy")
 
 
 def _mappings(conn, archive_id) -> dict[int, str]:
@@ -225,15 +237,23 @@ def _mappings(conn, archive_id) -> dict[int, str]:
     return out
 
 
-def _archive_settings(archive) -> tuple[int | None, str]:
+def library_basis(conn) -> str:
+    row = conn.execute("SELECT value_json FROM settings WHERE key='organization_basis'").fetchone()
+    value = json.loads(row[0]) if row else None
+    return value if value in BASES else "categories"
+
+
+def _archive_settings(archive, conn=None) -> tuple[int | None, str, str]:
+    default_basis = library_basis(conn) if conn is not None else "categories"
     if archive is None:
-        return None, DEFAULT_FALLBACK
+        return None, DEFAULT_FALLBACK, default_basis
     try:
         data = options(archive)
     except (ValueError, KeyError, TypeError):
         data = {}
     archive_id = archive["id"] if not isinstance(archive, dict) or "id" in archive else None
-    return archive_id, data.get("fallback") or DEFAULT_FALLBACK
+    basis = data.get("basis") if data.get("basis") in BASES else default_basis
+    return archive_id, data.get("fallback") or DEFAULT_FALLBACK, basis
 
 
 def _rank(row, meta) -> tuple:
@@ -243,7 +263,7 @@ def _rank(row, meta) -> tuple:
 
 
 def resolve(conn, content_ids, archive=None, *, file_ids: dict[int, int] | None = None,
-            assume: tuple[int, dict[int, str | None]] | None = None) -> dict[int, dict]:
+            assume: tuple[int, dict[int, str | None]] | None = None, basis: str | None = None) -> dict[int, dict]:
     """``{content_id: {primary_id, primary_name, sub_id, sub_name, tags: [{tag, source}], rel_dir, reason,
     conflict, file_id, file_name}}``.
 
@@ -256,16 +276,17 @@ def resolve(conn, content_ids, archive=None, *, file_ids: dict[int, int] | None 
     if not ids:
         return {}
     meta = _category_meta(conn)
-    archive_id, fallback = _archive_settings(archive)
+    archive_id, fallback, archive_basis = _archive_settings(archive, conn)
+    basis = basis if basis in BASES else archive_basis
     mappings = _mappings(conn, archive_id)
     out: dict[int, dict] = {}
     for start in range(0, len(ids), _CHUNK):
         chunk = ids[start:start + _CHUNK]
-        out.update(_resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume))
+        out.update(_resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basis))
     return out
 
 
-def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume) -> dict[int, dict]:
+def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basis="categories") -> dict[int, dict]:
     marks = ",".join("?" * len(chunk))
     overrides = {r["content_id"]: r for r in conn.execute(
         f"SELECT * FROM content_organization WHERE content_id IN ({marks})", chunk)}
@@ -311,11 +332,15 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume) -> d
                 ORDER BY f.content_id,f.user_assigned DESC,fc.name,fc.id""", chunk):
             people.setdefault(r["content_id"], r["name"])
 
+    hier: dict[int, dict] = {}
+    if basis == "hierarchy":
+        hier = {r["content_id"]: dict(r) for r in conn.execute(
+            f"SELECT content_id,status,reason FROM hierarchy_results WHERE content_id IN ({marks})", chunk)}
     out = {}
     for cid in chunk:
         rows = [r for r in assigned.get(cid, []) if meta.get(r["category_id"]) and meta[r["category_id"]]["enabled"]
                 and meta[r["category_id"]]["kind"] != "system"]
-        candidates = sorted((r for r in rows if _eligible(meta[r["category_id"]])),
+        candidates = sorted((r for r in rows if _eligible(meta[r["category_id"]], basis)),
                             key=lambda r: _rank(r, meta[r["category_id"]]))
         primary = sub = None
         conflict = False
@@ -364,13 +389,24 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume) -> d
             rel_dir = render_template(mappings.get(primary, DEFAULT_TEMPLATE), values)
             if not rel_dir:
                 rel_dir = render_template(DEFAULT_TEMPLATE, values)
+        if basis == "hierarchy" and primary is not None and reason != "manual override":
+            h = hier.get(cid)
+            if candidates and (candidates[0]["source"] == "user" or candidates[0]["state"] == "confirmed"):
+                reason = "hierarchy: confirmed by you"
+            elif h is not None:
+                reason = f"hierarchy {h['status']}: {h['reason']}"
         if not rel_dir:
             if primary is None:
-                reason = "fallback: no organizational category assigned"
+                h = hier.get(cid) if basis == "hierarchy" else None
+                if h is None:
+                    reason = ("fallback: not evaluated by the hierarchy" if basis == "hierarchy"
+                              else "fallback: no organizational category assigned")
+                else:
+                    reason = f"fallback: {h['status']} - {h['reason']}"
             rel_dir = render_template(fallback, values) or DEFAULT_FALLBACK
         out[cid] = {"content_id": cid, "primary_id": primary, "primary_name": values["primary"] or None,
                     "sub_id": sub, "sub_name": values["sub"] or None, "tags": tags, "rel_dir": rel_dir,
-                    "reason": reason, "conflict": conflict,
+                    "reason": reason, "conflict": conflict, "basis": basis,
                     "override": ({"primary_category_id": override["primary_category_id"],
                                   "subcategory_id": override["subcategory_id"]} if override is not None else None),
                     "file_id": frow["file_id"] if frow is not None else None,
@@ -396,7 +432,7 @@ def iter_eligible(conn, archive=None, *, chunk: int = _CHUNK):
 
 def preview(conn, archive=None, *, limit: int = 100) -> dict:
     """``{destinations: [{rel_dir, count}], unsorted, conflicts, total}`` for the eligible contents."""
-    archive_id, fallback = _archive_settings(archive)
+    archive_id, fallback, _ = _archive_settings(archive, conn)
     counter: Counter = Counter()
     unsorted = conflicts = total = 0
     for rows in iter_eligible(conn, archive):

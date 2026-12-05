@@ -46,9 +46,15 @@ def summary(source_ids: Optional[list[str]] = Query(None), conn=Depends(get_conn
 @router.get("/review/items")
 def items(kind: str, sort: Optional[str] = None, order: Optional[Literal["asc", "desc"]] = None,
           source_ids: Optional[list[str]] = Query(None), limit: int = Query(50, ge=1, le=500),
-          offset: int = Query(0, ge=0), conn=Depends(get_conn)):
+          offset: int = Query(0, ge=0), category_id: Optional[int] = None, conn=Depends(get_conn)):
     return _call(review.items, conn, kind, sort=sort, order=order, source_ids=_source_ids(source_ids),
-                 limit=limit, offset=offset)
+                 limit=limit, offset=offset, category_id=category_id)
+
+
+@router.get("/review/queues")
+def queues(kind: str, conn=Depends(get_conn)):
+    """Category-specific review queues: per-category counts for a category kind."""
+    return {"kind": kind, "queues": _call(review.category_queues, conn, kind)}
 
 
 @router.get("/review/dismissals")
