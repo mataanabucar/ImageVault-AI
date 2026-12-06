@@ -149,7 +149,7 @@ def route(det, probs, definitions, attrs, exclusions, present, person_note, garm
     elif (real_person and winner in _DIGITAL and scores[winner] < 0.77 and
           (det.faces or semantic["personal"] >= 0.15) and scores["personal"] >= 0.40):
         reason = f"People and {D.DOMAIN_NAMES[winner].lower()} evidence need review"
-    elif scores[winner] >= 0.49 and scores[winner] - scores[second] >= 0.12:
+    elif scores[winner] >= H.UNIVERSAL_ROOT_MIN and scores[winner] - scores[second] >= H.UNIVERSAL_ROOT_MARGIN:
         root = winner
         if winner == "fashion":
             root = "people_apparel" if person_block else "garment_products"

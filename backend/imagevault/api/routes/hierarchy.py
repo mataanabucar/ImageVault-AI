@@ -86,7 +86,9 @@ def taxonomy(conn: sqlite3.Connection = Depends(get_conn)):
                                          "depth": t["depth"]} for t in G.listing(conn) if t["enabled"]],
                        **{a["key"]: [{"value": v["key"], "label": v["name"]} for v in a["values"]]
                           for a in PA.active(conn)}},
-            "thresholds": {"sub_min": H.SUB_MIN, "root_min": H.ROOT_MIN, "root_margin": H.ROOT_MARGIN},
+            "thresholds": {"sub_min": H.SUB_MIN,
+                           "root_min": H.ROOT_MIN if profile["legacy_fashion"] else H.UNIVERSAL_ROOT_MIN,
+                           "root_margin": H.ROOT_MARGIN if profile["legacy_fashion"] else H.UNIVERSAL_ROOT_MARGIN},
             "basis": org.library_basis(conn)}
 
 

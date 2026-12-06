@@ -39,6 +39,8 @@ HIERARCHY_VERSION = 5
 SUB_MIN = 0.60            # a specific child needs this confidence
 ROOT_MIN = 0.55           # a broad parent needs this confidence ...
 ROOT_MARGIN = 0.15        # ... and this lead over the next parent
+UNIVERSAL_ROOT_MIN = 0.49
+UNIVERSAL_ROOT_MARGIN = 0.12
 ATTR_DECIDED = 0.60       # attribute value shown as decided (else "uncertain")
 DYE_EVIDENCE = 0.35       # a dye-based subcategory needs one dye / pattern value at least this strong
 KNN_SCALE = 40.0          # image-image cosine -> logit units for calibration examples
@@ -191,7 +193,8 @@ def taxonomy_digest(label_digest: str = "", attrs: dict | None = None, gt_parent
                     profile: dict | None = None) -> str:
     payload = {"v": HIERARCHY_VERSION, "attrs": attrs or ATTRIBUTES, "gtp": gt_parents or {},
                "nodes": [n.__dict__ for n in TAXONOMY], "profile": profile,
-               "thr": [SUB_MIN, ROOT_MIN, ROOT_MARGIN, KNN_SCALE, DETAIL_FOCUS_FULL, LAYOUT_SEAM_MIN], "labels": label_digest}
+               "thr": [SUB_MIN, ROOT_MIN, ROOT_MARGIN, UNIVERSAL_ROOT_MIN, UNIVERSAL_ROOT_MARGIN, KNN_SCALE,
+                       DETAIL_FOCUS_FULL, LAYOUT_SEAM_MIN], "labels": label_digest}
     return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 

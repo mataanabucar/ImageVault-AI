@@ -236,11 +236,21 @@ export default function Calibration() {
   const go = useCallback((d: number) => setIdx((i) => Math.max(0, Math.min(list.length - 1, i + d))), [list.length]);
   const save = useCallback(async (st: "confirmed" | "skipped") => {
     if (!cur) return;
+    if (st === "confirmed" && !Object.values(draft).some(Boolean)) {
+      toast("info", "Choose a content type, attribute, or destination first.");
+      return;
+    }
     setBusy(true);
-    try { await calibrationApi.label(cur.content_id, st === "confirmed" ? draft : (cur.label ?? {}), st, assisted ? "ai_assisted" : "human"); refresh(); go(1); }
-    catch (e) { toast("err", errMsg(e)); }
-    setBusy(false);
-  }, [cur, draft, assisted, refresh, go, toast]);
+    try {
+      await calibrationApi.label(cur.content_id, st === "confirmed" ? draft : (cur.label ?? {}), st, assisted ? "ai_assisted" : "human");
+      refresh();
+      if (!status || status === st) go(1);
+    } catch (e) {
+      toast("err", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  }, [cur, draft, assisted, status, refresh, go, toast]);
   /** Set one attribute; choosing a person presence replaces the legacy whole-person label (the server derives it). */
   const setAttr = useCallback((key: string, v: string | undefined) => setDraft((d) => {
     const n: CalibrationLabel = { ...d, [key]: v };
@@ -293,6 +303,7 @@ export default function Calibration() {
       if (e.ctrlKey || e.metaKey || e.altKey || busy) return;
       if (t && (t.tagName === "INPUT" || t.tagName === "SELECT" || t.tagName === "TEXTAREA" || t.closest("[role=dialog]"))) return;
       const k = e.key;
+      if (k === "Enter" && t?.closest("button, a")) return;
       if (k === "j" || k === "ArrowRight") { e.preventDefault(); go(1); }
       else if (k === "k" || k === "ArrowLeft") { e.preventDefault(); go(-1); }
       else if (k === "Enter") { e.preventDefault(); void save("confirmed"); }
@@ -366,7 +377,7 @@ export default function Calibration() {
           {sample === "trial" && <span className="muted">Review the trial before continuing with the other learning images.</span>}
           <label className="row" style={{ gap: 4 }}>Split <select value={split} onChange={(e) => { setSplit(e.target.value); setIdx(0); }}>
             <option value="">All</option><option value="calibration">Learning</option><option value="holdout">Held-out evaluation</option></select></label>
-          <label className="row" style={{ gap: 4 }}>Status <select value={status} onChange={(e) => { setStatus(e.target.value); setIdx(0); }}>
+          <label className="row" style={{ gap: 4 }}>Status <select aria-label="Calibration status" value={status} onChange={(e) => { setStatus(e.target.value); setIdx(0); }}>
             <option value="">All</option><option value="pending">Pending</option><option value="confirmed">Confirmed</option><option value="skipped">Skipped</option></select></label>
           <label className="row" style={{ gap: 4 }}>Archive <select value={archiveId ?? ""} onChange={(e) => setSp((p) => { if (e.target.value) p.set("archive", e.target.value); else p.delete("archive"); return p; })}>
             <option value="">Library default</option>{organized.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>

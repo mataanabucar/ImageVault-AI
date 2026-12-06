@@ -6,6 +6,7 @@
 - M2 managed archives, adoption, sync and recovery are integrated with the latest safety fixes.
 - M3 organizational categories and mappings feed managed archive plans.
 - M4 projects, workspace navigation and the Review center are integrated and browser-tested.
+- Universal classification, context-sensitive calibration and cloud-only source protection are in the isolated preview. The 18-image supervised trial and [general-purpose acceptance results](GENERAL-ACCEPTANCE-RESULTS-v0.4.0.md) are ready for review.
 - Production promotion is pending explicit acceptance. See docs/RELEASE-v0.4.0.md for validation and limits.
 
 ## Status (release 0.3.0)
@@ -24,6 +25,8 @@ verified copy-only export, CUDA categories, semantic/reference search, people co
 audit #1 fixes, recheck #2 realistic fixes. See docs/TEST-RESULTS.md.
 
 ## Remaining
+
+- Profile duplicate verification on synthetic sources. The general-purpose baseline took 487 seconds against a 71-second ETA. See [verification performance follow-up](VERIFICATION-PERFORMANCE-v0.4.0.md) for the code review and measurement plan.
 - Residual adversarial-race items from recheck #2 (C1, C2, H1, recovery journal, M3-M5): handle-relative creation/pinning.
 - Codex re-verification of the post-recheck fixes before broad real-folder use.
 - Calibrate category/dedup thresholds on real libraries; face detection at higher resolution.

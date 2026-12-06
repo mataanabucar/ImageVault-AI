@@ -32,7 +32,7 @@ ok("switching to technology shows equipment and hides garment fields",
   && await panel.getByText("Garment type", { exact: true }).count() === 0);
 await contentType.selectOption("documents");
 ok("document context shows optional text fields", await panel.getByText("Text presence", { exact: true }).isVisible());
-await panel.getByRole("button", { name: "Use AI prediction" }).click();
+await panel.getByRole("button", { name: "Use AI prediction" }).press("Enter");
 ok("prefill preserves AI-assisted provenance in the form", await panel.getByRole("button", { name: "Save AI-assisted and next" }).isVisible());
 
 await p.getByRole("button", { name: "Classification profiles" }).click();
@@ -45,6 +45,30 @@ await p.keyboard.press("Escape");
 await p.getByRole("button", { name: "Archive impact" }).click();
 await p.getByTestId("archive-impact").getByText("Hierarchical organization", { exact: false }).waitFor();
 ok("the browser shows the dry-run preview", (await p.getByTestId("archive-impact").textContent()).includes("Unsorted"));
+
+const trial = (await api("GET", "/calibration/items?sample=trial")).json.items;
+let dismissed = null;
+await p.route("**/api/calibration/items/*", async (route) => {
+  assert.equal(route.request().method(), "PUT");
+  assert.equal(route.request().postDataJSON().provenance, "human");
+  dismissed = trial[0].content_id;
+  await route.fulfill({ json: { content_id: dismissed, status: "confirmed" } });
+});
+await p.route("**/api/calibration/items?*", async (route) => {
+  const response = await route.fetch();
+  const body = await response.json();
+  if (new URL(route.request().url()).searchParams.get("sample") === "trial" && dismissed !== null) {
+    body.items = body.items.filter((item) => item.content_id !== dismissed);
+  }
+  await route.fulfill({ response, json: body });
+});
+await panel.getByRole("button", { name: "Start manual label" }).click();
+await p.getByRole("combobox", { name: "Calibration status" }).selectOption("pending");
+await panel.getByText("#" + trial[0].content_id, { exact: true }).waitFor();
+await contentType.selectOption("personal");
+await panel.getByRole("button", { name: "Confirm and next" }).click();
+await panel.getByText("#" + trial[1].content_id, { exact: true }).waitFor();
+ok("confirming with the Pending filter advances to the immediately next image", dismissed === trial[0].content_id);
 
 await p.goto(base + "/calibration?sample=random&split=holdout");
 await panel.getByText("Predictions are hidden", { exact: false }).waitFor();

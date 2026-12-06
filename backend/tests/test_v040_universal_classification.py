@@ -76,6 +76,7 @@ def test_profile_combination_and_calibration_provenance(hlib):
     _, conn, client = hlib
     taxonomy = ok(client.get("/api/hierarchy/taxonomy"))
     assert taxonomy["profile"]["selected"] == ["general"]
+    assert taxonomy["thresholds"]["root_min"] == H.UNIVERSAL_ROOT_MIN
     prefs = ok(client.put("/api/hierarchy/profiles", json={"selected": ["personal", "creative", "custom"],
         "priorities": ["technology"], "groups": ["products"], "rules": ["digital_context"]}))
     assert prefs["selected"] == ["personal", "creative", "custom"]
