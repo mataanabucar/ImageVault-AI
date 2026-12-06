@@ -34,7 +34,7 @@ export interface Source {
 }
 export interface FsEntry { name: string; path: string; kind: "drive" | "dir"; free_bytes: number | null; total_bytes: number | null }
 export interface FsBrowse { path: string | null; parent: string | null; entries: FsEntry[] }
-export interface ScanRequest { source_ids?: number[] | null; mode?: "incremental" | "full"; run_dedup?: boolean; run_ai?: boolean }
+export interface ScanRequest { source_ids?: number[] | null; mode?: "incremental" | "full"; run_dedup?: boolean; run_ai?: boolean; allow_cloud_downloads?: boolean }
 export interface Job {
   id: number; kind: string; state: JobState; stage: string | null; progress_done: number; progress_total: number | null;
   bytes_done: number; rate: number | null; eta_seconds: number | null; error_count: number; message: string | null;

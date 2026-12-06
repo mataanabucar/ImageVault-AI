@@ -42,10 +42,10 @@ def _png(path, color="red", size=(64, 40)):
     return path
 
 
-def _scan(settings, job_id):
+def _scan(settings, job_id, **params):
     with closing(connect(settings.db_path)) as conn:
         targets = source_snapshot(conn, None)
-    ctx = NullJobContext(settings.db_path, {"sources": targets, "run_dedup": False})
+    ctx = NullJobContext(settings.db_path, {"sources": targets, "run_dedup": False, **params})
     ctx.job_id = job_id
     pipeline.run_scan(ctx)
     return ctx
@@ -456,3 +456,73 @@ def test_unreadable_subfolder_does_not_stop_walk(library, monkeypatch):
         status = conn.execute("SELECT status FROM sources").fetchone()[0]
     assert {str(p) for p in later} <= indexed
     assert status != "error"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file attributes")
+@pytest.mark.parametrize("attributes", [0x1000, 0x40000, 0x400000])
+def test_cloud_read_requires_opt_in_before_content_is_opened(tmp_path, monkeypatch, attributes):
+    from imagevault.scanner import identity
+
+    path = tmp_path / "synthetic-placeholder.png"
+    path.write_bytes(b"local test contents")
+    monkeypatch.setattr(identity, "file_attributes", lambda _: (attributes | 0x400, 0x9000301A))
+    with pytest.raises(identity.CloudOnlyFile, match="cloud-only"):
+        safety.open_source_readonly(path)
+    with safety.open_source_readonly(path, allow_cloud_downloads=True) as stream:
+        assert stream.read() == b"local test contents"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file attributes")
+@pytest.mark.parametrize("attributes", [0x80000, 0x100000, 0x20])
+def test_locally_available_windows_states_remain_readable(tmp_path, monkeypatch, attributes):
+    from imagevault.scanner import identity
+
+    path = tmp_path / "local.txt"
+    path.write_bytes(b"local contents")
+    monkeypatch.setattr(identity, "file_attributes", lambda _: (attributes, 0))
+    with safety.open_source_readonly(path) as stream:
+        assert stream.read() == b"local contents"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows file attributes")
+def test_scan_preserves_indexed_cloud_only_file_and_reports_skip(library, monkeypatch):
+    from imagevault.scanner import identity
+
+    settings, source = library
+    placeholder = _png(source / "placeholder.png")
+    local = _png(source / "local.png", "blue")
+    _scan(settings, 20)
+    retained_info = identity.file_attributes
+
+    def metadata(path):
+        if os.fspath(path) == os.fspath(placeholder):
+            return 0x1000 | 0x400, 0x9000001A
+        return retained_info(path)
+
+    monkeypatch.setattr(identity, "file_attributes", metadata)
+    original_open = safety.open_source_readonly
+    reads = []
+
+    def trace(path, **options):
+        stream = original_open(path, **options)
+        reads.append(os.fspath(path))
+        return stream
+
+    monkeypatch.setattr(safety, "open_source_readonly", trace)
+    ctx = _scan(settings, 21, mode="full")
+    assert reads == [os.fspath(local)]
+    assert any(path == str(placeholder) and stage == "cloud-only" for path, stage, _ in ctx.errors)
+    with closing(connect(settings.db_path)) as conn:
+        assert tuple(conn.execute("SELECT status,last_scan_job FROM files WHERE path=?", (str(placeholder),)).fetchone()) == ("analyzed", 21)
+
+    ctx = _scan(settings, 22, mode="full", allow_cloud_downloads=True)
+    assert str(placeholder) in reads
+    assert not ctx.errors
+
+
+def test_cloud_tag_recognizes_provider_files_but_not_junctions():
+    from imagevault.scanner.identity import is_cloud_tag
+
+    assert all(is_cloud_tag(0x9000001A | (index << 12)) for index in range(16))
+    assert not is_cloud_tag(0xA0000003)  # mount point / junction
+    assert not is_cloud_tag(0xA000000C)  # symbolic link

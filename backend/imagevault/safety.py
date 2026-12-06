@@ -367,8 +367,15 @@ def is_within(child: str | os.PathLike, parent: str | os.PathLike) -> bool:
     return c.startswith(p_sep)
 
 
-def open_source_readonly(path: str | os.PathLike) -> BinaryIO:
+def open_source_readonly(path: str | os.PathLike, *, allow_cloud_downloads: bool = False) -> BinaryIO:
     """S-1: the ONLY way to open a source file. Binary read-only, no write handle."""
+    if os.name == "nt":
+        from .scanner.identity import CloudOnlyFile, UnsafePath, file_attributes, requires_cloud_download
+        attributes, tag = file_attributes(path)
+        if attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT and tag & 0x20000000:
+            raise UnsafePath(f"Refusing redirected source file: {path}")
+        if not allow_cloud_downloads and requires_cloud_download(attributes):
+            raise CloudOnlyFile(f"Skipped cloud-only file: {path}")
     return open(path, "rb", buffering=0)
 
 

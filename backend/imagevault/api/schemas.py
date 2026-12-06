@@ -135,6 +135,7 @@ class ScanRequest(BaseModel):
     mode: Literal["incremental", "full"] = "incremental"
     run_dedup: Optional[bool] = None         # chain dedup after scan (None: prefs.auto_detect_duplicates)
     run_ai: Optional[bool] = None            # chain AI analysis after dedup (None: prefs.auto_classify)
+    allow_cloud_downloads: bool = False
 
 
 class Job(BaseModel):

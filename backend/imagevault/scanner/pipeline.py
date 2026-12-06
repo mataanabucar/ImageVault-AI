@@ -29,7 +29,8 @@ from ..media import analysis
 from ..media.decode import DecodeError, EXTENSIONS, IMAGE_EXTENSIONS, decode_stream, sniff_format
 from ..media.thumbs import cleanup_thumbnail_temps, write_thumbnail
 from .discovery import boundary_identities, checked_stat, forbidden, forbidden_roots, walk
-from .identity import UnsafePath, directory_identity, identity_key, is_reparse, pin_chain, pin_file
+from .identity import (CloudOnlyFile, UnsafePath, directory_identity, identity_key,
+                       is_cloud_tag, is_reparse, pin_chain, pin_file, requires_cloud_download)
 from .rules import RuleEngine, seed_rules
 from .volumes import remapped_paths
 
@@ -53,6 +54,7 @@ class Outcome:
     bytes_read: int = 0
     content: dict | None = None
     error: str | None = None
+    cloud_skipped: bool = False
 
 
 def _capture(exif):
@@ -398,12 +400,15 @@ def _read_file(item, ext, root, identity, roots, blocked, settings, ctx,
                             raise UnsafePath("Registered directory identity changed")
                         if forbidden(path, roots) or blocked.intersection(chain.values()):
                             raise UnsafePath("File is inside a forbidden scan root")
-                        with pin_file(path):
+                        allow_cloud = ctx.params.get("allow_cloud_downloads") is True
+                        with pin_file(path, cloud_file=True, allow_cloud_downloads=allow_cloud):
                             # Only failed attempts are subject to the retry window (S-14).
                             result = _read_once(path, expected, ext, settings, ctx, ordered_claim,
                                                 permit, io_slots, cpu_pool, buffered)
                     outcome = result
                     return outcome
+                except CloudOnlyFile:
+                    return Outcome(cloud_skipped=True)
                 except OSError as exc:
                     permit.close()
                     online = observe_error(exc)
@@ -429,14 +434,15 @@ def _read_file(item, ext, root, identity, roots, blocked, settings, ctx,
 
 def _read_once(path, expected, ext, settings, ctx, claim, permit, io_slots, cpu_pool, buffered):
     current = os.lstat(path)
-    if is_reparse(current):
+    if is_reparse(current) and not is_cloud_tag(getattr(current, "st_reparse_tag", 0)):
         raise UnsafePath(f"Reparse point: {path}")
     # Windows DirEntry.stat() intentionally leaves device and inode at zero.
     if _fingerprint(current)[:2] != _fingerprint(expected)[:2] or not stat.S_ISREG(current.st_mode):
         raise OSError("File changed since discovery")
     with ExitStack() as buffers, ExitStack() as source:
         def open_source():
-            stream = source.enter_context(safety.open_source_readonly(path))
+            options = {"allow_cloud_downloads": True} if ctx.params.get("allow_cloud_downloads") is True else {}
+            stream = source.enter_context(safety.open_source_readonly(path, **options))
             if _fingerprint(os.fstat(stream.fileno())) != _fingerprint(current):
                 raise OSError("File changed while opening")
             return stream
@@ -584,11 +590,17 @@ def _commit_results(conn, results, source_id, root, engine, ctx):
             if outcome and outcome.content is not None:
                 _save_content(conn, outcome, item.info.st_size)
         for item, ext, outcome in results:
-            _save_file(conn, source_id, root, ctx.job_id, item, ext, outcome, engine)
+            if outcome and outcome.cloud_skipped:
+                conn.execute("UPDATE files SET last_scan_job=? WHERE source_id=? AND path=?",
+                             (ctx.job_id, source_id, item.path))
+            else:
+                _save_file(conn, source_id, root, ctx.job_id, item, ext, outcome, engine)
     for item, _, outcome in results:
         if outcome is None:
             ctx.progress(add_done=1)
             continue
+        if outcome.cloud_skipped:
+            ctx.error(item.path, "cloud-only", "Skipped cloud-only file. Enable downloads for this scan to process it.")
         if outcome.error:
             ctx.error(item.path, "read", outcome.error)
         if outcome.content:
@@ -596,7 +608,7 @@ def _commit_results(conn, results, source_id, root, engine, ctx):
                                ("analysis_error", "analysis")):
                 if outcome.content.get(key):
                     ctx.error(item.path, stage, outcome.content[key])
-        ctx.progress(add_done=int(bool(outcome.digest or outcome.error)), add_bytes=outcome.bytes_read)
+        ctx.progress(add_done=int(bool(outcome.digest or outcome.error or outcome.cloud_skipped)), add_bytes=outcome.bytes_read)
 
 
 def _disconnected(exc):
@@ -745,6 +757,10 @@ def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode, cpu_pool):
         return False
 
     def log_error(path, exc):
+        if isinstance(exc, CloudOnlyFile):
+            skip(path)
+            ctx.error(path, "cloud-only", str(exc))
+            return
         # A failed listing or stat can be the only evidence of a brief disconnect.
         incomplete.set()
         skip(path)
@@ -846,6 +862,12 @@ def _scan_tree(conn, source, root_chain, engine, settings, ctx, mode, cpu_pool):
                                  and previous["size"] == item.info.st_size
                                  and previous["mtime_ns"] == item.info.st_mtime_ns)
                     future = None
+                    if (requires_cloud_download(getattr(item.info, "st_file_attributes", 0))
+                            and not evaluation.excluded and ctx.params.get("allow_cloud_downloads") is not True):
+                        results.append((item, ext, Outcome(cloud_skipped=True)))
+                        if len(results) >= _BATCH_LIMIT:
+                            commit()
+                        continue
                     if not evaluation.excluded and not unchanged:
                         future = pool.submit(
                             _read_file, item, ext, root, identity, read_roots, read_blocked, settings, ctx,

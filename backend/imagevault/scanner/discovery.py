@@ -8,17 +8,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .. import safety
-from .identity import UnsafePath, directory_identity, is_reparse, open_directory
+from .identity import CloudOnlyFile, UnsafePath, directory_identity, is_cloud_tag, is_reparse, open_directory, requires_cloud_download
 
 
 def checked_stat(path):
     path = Path(path)
-    for ancestor in reversed(path.parents):
-        if is_reparse(ancestor.lstat()):
-            raise UnsafePath(f"Reparse point: {ancestor}")
-    info = path.lstat()
-    if is_reparse(info):
-        raise UnsafePath(f"Reparse point: {path}")
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if not is_reparse(info):
+            continue
+        cloud = is_cloud_tag(getattr(info, "st_reparse_tag", 0))
+        if not cloud or not stat.S_ISDIR(info.st_mode):
+            raise UnsafePath(f"Reparse point: {part}")
+        if requires_cloud_download(getattr(info, "st_file_attributes", 0)):
+            raise CloudOnlyFile(f"Skipped cloud-only directory: {part}")
     return info
 
 
@@ -119,7 +122,12 @@ def walk(root, ctx, should_prune, on_error, root_chain):
                 if entry.is_symlink():
                     continue
                 info = entry.stat(follow_symlinks=False)
-                if is_reparse(info):
+                attributes = getattr(info, "st_file_attributes", 0)
+                cloud = is_cloud_tag(getattr(info, "st_reparse_tag", 0))
+                if is_reparse(info) and not cloud:
+                    continue
+                if stat.S_ISDIR(info.st_mode) and requires_cloud_download(attributes):
+                    on_error(entry.path, CloudOnlyFile("Skipped cloud-only directory"))
                     continue
             except OSError as exc:
                 on_error(entry.path, exc)

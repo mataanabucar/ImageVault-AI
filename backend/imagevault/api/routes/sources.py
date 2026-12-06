@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from ... import safety
 from ...db.database import transaction, utcnow
 from ...scanner.discovery import boundary_chain, canonical_path, checked_stat
-from ...scanner.identity import UnsafePath, identity_key, is_reparse, pin_chain
+from ...scanner.identity import UnsafePath, identity_key, is_cloud_tag, is_reparse, pin_chain, requires_cloud_download
 from ...scanner.rules import normalize_path
 from ...scanner.volumes import volume_info
 from ..deps import get_conn, settings_dep
@@ -236,7 +236,9 @@ def browse(path: str | None = None):
                     if entry.is_symlink():
                         continue
                     info = entry.stat(follow_symlinks=False)
-                    if stat.S_ISDIR(info.st_mode) and not is_reparse(info):
+                    cloud_directory = (is_cloud_tag(getattr(info, "st_reparse_tag", 0))
+                                       and not requires_cloud_download(getattr(info, "st_file_attributes", 0)))
+                    if stat.S_ISDIR(info.st_mode) and (not is_reparse(info) or cloud_directory):
                         entries.append(FsEntry(name=entry.name, path=entry.path, kind="dir"))
                 except OSError:
                     continue

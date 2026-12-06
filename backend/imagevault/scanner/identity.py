@@ -21,6 +21,41 @@ def is_reparse(info):
     )
 
 
+# FILE_ATTRIBUTE_OFFLINE, RECALL_ON_OPEN and RECALL_ON_DATA_ACCESS.
+_RECALL_ATTRIBUTES = 0x00001000 | 0x00040000 | 0x00400000
+
+
+def is_cloud_tag(tag):
+    return (tag & 0xFFFF0FFF) == 0x9000001A
+
+
+def requires_cloud_download(attributes):
+    return bool(attributes & _RECALL_ATTRIBUTES)
+
+
+class CloudOnlyFile(UnsafePath):
+    pass
+
+
+class _FindData(ctypes.Structure):
+    _fields_ = [
+        ("attributes", wintypes.DWORD),
+        ("creation", wintypes.FILETIME),
+        ("access", wintypes.FILETIME),
+        ("write", wintypes.FILETIME),
+        ("size_high", wintypes.DWORD),
+        ("size_low", wintypes.DWORD),
+        ("tag", wintypes.DWORD),
+        ("reserved", wintypes.DWORD),
+        ("name", wintypes.WCHAR * 260),
+        ("short_name", wintypes.WCHAR * 14),
+    ]
+
+
+class _AttributeTag(ctypes.Structure):
+    _fields_ = [("attributes", wintypes.DWORD), ("tag", wintypes.DWORD)]
+
+
 class _FileInformation(ctypes.Structure):
     _fields_ = [
         ("attributes", wintypes.DWORD),
@@ -46,11 +81,35 @@ def _kernel():
     kernel.CreateFileW.restype = wintypes.HANDLE
     kernel.GetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.POINTER(_FileInformation))
     kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.FindFirstFileW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(_FindData))
+    kernel.FindFirstFileW.restype = wintypes.HANDLE
+    kernel.FindClose.argtypes = (wintypes.HANDLE,)
+    kernel.GetFileInformationByHandleEx.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+    )
     return kernel
 
 
+def file_attributes(path):
+    """Query directory enumeration attributes without opening the item."""
+    if os.name != "nt":
+        return 0, 0
+    native = os.path.abspath(os.fsdecode(path))
+    if not native.startswith(("\\\\?\\", "\\\\.\\")):
+        native = "\\\\?\\UNC\\" + native[2:] if native.startswith("\\\\") else "\\\\?\\" + native
+    if "*" in native[4:] or "?" in native[4:]:
+        raise UnsafePath(f"Invalid Windows file path: {path}")
+    kernel = _kernel()
+    data = _FindData()
+    handle = kernel.FindFirstFileW(native, ctypes.byref(data))
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel.FindClose(handle)
+    return data.attributes, data.tag
+
+
 @contextmanager
-def _windows_metadata(path, *, pin):
+def _windows_metadata(path, *, pin, cloud_file=False, cloud_directory=False, allow_cloud_downloads=False):
     kernel = _kernel()
     native_path = path
     if path.startswith("\\\\") and not path.startswith(("\\\\?\\", "\\\\.\\")):
@@ -71,7 +130,15 @@ def _windows_metadata(path, *, pin):
         if not kernel.GetFileInformationByHandle(handle, ctypes.byref(info)):
             raise ctypes.WinError(ctypes.get_last_error(), f"Cannot identify directory: {path}")
         if pin and info.attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise UnsafePath(f"Reparse point: {path}")
+            tag = _AttributeTag()
+            recognized = ((cloud_file or cloud_directory) and kernel.GetFileInformationByHandleEx(
+                handle, 9, ctypes.byref(tag), ctypes.sizeof(tag)) and is_cloud_tag(tag.tag))
+            if not recognized:
+                raise UnsafePath(f"Reparse point: {path}")
+            if cloud_directory and requires_cloud_download(file_attributes(path)[0]):
+                raise CloudOnlyFile(f"Skipped cloud-only directory: {path}")
+        if (cloud_file or cloud_directory) and not allow_cloud_downloads and requires_cloud_download(info.attributes):
+            raise CloudOnlyFile(f"Skipped cloud-only item: {path}")
         yield info
     finally:
         kernel.CloseHandle(handle)
@@ -88,7 +155,7 @@ def open_directory(path, *, pin=False):
         yield f"{info.st_dev:x}:{info.st_ino:x}"
         return
 
-    with _windows_metadata(path, pin=pin) as info:
+    with _windows_metadata(path, pin=pin, cloud_directory=True) as info:
         file_id = (info.index_high << 32) | info.index_low
         if not file_id or not info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
             raise UnsafePath(f"Cannot establish directory identity: {path}")
@@ -96,12 +163,13 @@ def open_directory(path, *, pin=False):
 
 
 @contextmanager
-def pin_file(path):
+def pin_file(path, *, cloud_file=False, allow_cloud_downloads=False):
     """Hold a Windows metadata handle so the read-only data open cannot be redirected."""
     if os.name != "nt":
         yield
         return
-    with _windows_metadata(path, pin=True) as info:
+    with _windows_metadata(path, pin=True, cloud_file=cloud_file,
+                           allow_cloud_downloads=allow_cloud_downloads) as info:
         if info.attributes & stat.FILE_ATTRIBUTE_DIRECTORY:
             raise UnsafePath(f"Expected a file: {path}")
         yield

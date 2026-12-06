@@ -107,9 +107,10 @@ export default function Sources() {
     onSuccess: inv, onError: (e) => toast("err", errMsg(e)),
   });
   const del = useMutation({ mutationFn: (id: number) => api.deleteSource(id), onSuccess: () => { inv(); toast("ok", "Removed from index. Files on disk were not touched."); }, onError: (e) => toast("err", errMsg(e)) });
+  const [allowCloudDownloads, setAllowCloudDownloads] = useState(false);
   const scan = useMutation({
-    mutationFn: (b: { source_ids?: number[]; mode: "incremental" | "full" }) => api.scan(b),   // stages follow Settings > Automatic workflow
-    onSuccess: (j) => { inv(); toast("ok", `Scan job #${j.id} started`); }, onError: (e) => toast("err", errMsg(e)),
+    mutationFn: (b: { source_ids?: number[]; mode: "incremental" | "full" }) => api.scan({ ...b, allow_cloud_downloads: allowCloudDownloads }),
+    onSuccess: (j) => { setAllowCloudDownloads(false); inv(); toast("ok", `Scan job #${j.id} started`); }, onError: (e) => toast("err", errMsg(e)),
   });
   const nameOf = (id: number) => sources.data?.find((x) => x.id === id)?.path ?? `#${id}`;
 
@@ -119,6 +120,11 @@ export default function Sources() {
         <button className="btn" onClick={() => scan.mutate({ mode: "incremental" })}><Play size={12} /> Rescan all (incremental)</button>
         <button className="btn" onClick={() => scan.mutate({ mode: "full" })}>Full rescan all</button>
       </PageHead>
+      <label className="row">
+        <input type="checkbox" checked={allowCloudDownloads} onChange={(e) => setAllowCloudDownloads(e.target.checked)} />
+        Allow downloads of cloud-only files on the next scan
+      </label>
+      <div className="muted">By default, cloud-only files are skipped and listed in the scan job details.</div>
       <div className="panel">
         <div className="ph"><h3>Add folders</h3></div>
         <div className="pb col">
