@@ -141,11 +141,15 @@ def create_app() -> FastAPI:
             candidate = (dist / path).resolve()
             if not candidate.is_relative_to(dist):
                 raise HTTPException(404, "Not found")
+            # Hashed assets may be cached forever; the page itself must be re-checked so a rebuilt UI is
+            # picked up on the next reload instead of a heuristically cached old page.
             if candidate.is_file():
-                return FileResponse(candidate)
+                hashed = path.startswith("assets/")
+                return FileResponse(candidate, headers={"Cache-Control": "public, max-age=31536000, immutable"
+                                                        if hashed else "no-cache"})
             if path.startswith("assets/"):
                 raise HTTPException(404, "Asset not found")
-            return FileResponse(dist / "index.html")
+            return FileResponse(dist / "index.html", headers={"Cache-Control": "no-cache"})
     return app
 
 

@@ -6,9 +6,11 @@ export interface HierarchyPrediction {
   root: string | null; sub: string | null; status: "specific" | "broad" | "ambiguous"; confidence: number;
   root_candidate: string; root_scores: Record<string, number>; child_scores: Record<string, number>;
   attributes: Record<string, AttrDist>; reason: string; person_note: string; exclusions: Record<string, string[]>;
+  garment_type?: { key: string | null; level: "type" | "group" | "uncertain" | "none"; confidence: number | null; best_type?: string };
   detected: { people_count: number | null; person_score: number | null; uncertain_person_boxes: number; faces: number; caption: string | null };
 }
-export interface CalibrationLabel { person?: string; garment?: string; garment_type?: string; dye?: string; composition?: string; graphic_type?: string; node?: string; note?: string }
+/** Built-in keys plus photography attribute keys (person_presence, framing, focus, view_angle, presentation, face, x_...). */
+export interface CalibrationLabel { person?: string; person_presence?: string; garment?: string; garment_type?: string; dye?: string; composition?: string; graphic_type?: string; node?: string; note?: string; [attr: string]: string | undefined }
 export interface CalibrationItem {
   content_id: number; sample: string; split: "calibration" | "holdout"; position: number; status: "pending" | "confirmed" | "skipped";
   label: CalibrationLabel | null; prediction: HierarchyPrediction | null; decided: Record<string, string | null> | null;
@@ -23,7 +25,7 @@ export interface SampleMetrics { confirmed: number; labelled_nodes: number; auto
 export interface Metrics {
   state: { evaluated_at?: string; images?: number; counts?: Record<string, number>; reference_examples?: number } | null;
   coverage: { images: number; specific: number; broad: number; ambiguous: number; organized_share: number | null; specific_share: number | null };
-  samples: Record<string, SampleMetrics>; note: string;
+  samples: Record<string, SampleMetrics | undefined>; note: string; holdout_used_for_selection?: string | null;
 }
 export interface OrgPreview { destinations: { rel_dir: string; count: number }[]; destination_count: number; unsorted: number; conflicts: number; total: number }
 
@@ -58,4 +60,96 @@ export const calibrationApi = {
   metrics: () => call<Metrics>("GET", "/calibration/metrics"),
   evaluate: () => call<Job>("POST", "/hierarchy/evaluate"),
   preview: (archive_id?: number | null) => call<{ hierarchy: OrgPreview; categories: OrgPreview }>("GET", "/hierarchy/preview" + qs({ archive_id, limit: 200 })),
+};
+
+export type CalibrationSplit = CalibrationItem["split"];
+export interface CalibrationError {
+  kind: "attribute" | "node"; key: string; truth: string; predicted: string | null; zero_shot: string | null;
+  cause: string; explanation: string; distribution?: AttrDist | null; zero_shot_distribution?: AttrDist | null;
+}
+export interface CalibrationErrorItem {
+  content_id: number; sample: string; split: CalibrationSplit; label: CalibrationLabel; all_errors: number;
+  errors: CalibrationError[];
+  prediction: Pick<HierarchyPrediction, "root" | "sub" | "status" | "confidence" | "reason" | "root_scores" | "child_scores" | "exclusions" | "garment_type"> & {
+    decided: Record<string, string | null>;
+  };
+  zero_shot_destination: string | null;
+  detected: HierarchyPrediction["detected"] & { panel_seam: number | null };
+  neighbours: { content_id: number; similarity: number; labels: Record<string, string>; thumb_url: string }[];
+  stale: boolean; thumb_url: string; preview_url: string;
+}
+export interface CalibrationErrorList {
+  items: CalibrationErrorItem[];
+  // The backend returns an empty summary and omits these fields when no confirmed items exist.
+  summary: Partial<{ items: number; with_errors: number; by_attribute: Record<string, number>; by_node: Record<string, number>; by_cause: Record<string, number> }>;
+  reference_counts?: Record<string, Record<string, number>>;
+  holdout_used_for_selection?: boolean;
+}
+export interface CalibrationSuggestion {
+  content_id: number; similarity: number; seed: number; seed_split: CalibrationSplit; key: string;
+  seed_truth: string; seed_predicted: string | null; current: string | null; shares_error: boolean;
+  thumb_url: string; preview_url: string;
+}
+type ErrorScope = { attribute?: string; node?: string };
+type ErrorFilters = ErrorScope & { split?: CalibrationSplit; sample?: string; cause?: string };
+type SuggestionFilters = ErrorScope & { include_holdout?: boolean; limit?: number };
+
+export const errorsApi = {
+  list: (params: ErrorFilters) => call<CalibrationErrorList>("GET", "/calibration/errors" + qs(params)),
+  suggestions: (params: SuggestionFilters) =>
+    call<{ items: CalibrationSuggestion[]; seeds: number; used_holdout: boolean }>("GET", "/calibration/suggestions" + qs(params)),
+  addLearning: (ids: number[]) => call<{ added: number; skipped: number }>("POST", "/calibration/learning", { content_ids: ids }),
+  freshHoldout: (size: number) => call<{ added: number; fresh_total: number }>("POST", "/calibration/fresh-holdout", { size }),
+};
+
+// ---------------------------------------------------------------- garment taxonomy (user-managed)
+export interface GarmentType {
+  key: string; name: string; parent_key: string | null; synonyms: string[]; prompts: string[]; effective_prompts: string[];
+  builtin: boolean; enabled: boolean; shared: boolean; depth: number; has_children: boolean; images: { auto: number; user: number };
+}
+export interface GarmentList { types: GarmentType[]; stale: boolean; imported?: number; registry?: string[]; job_id?: number | null }
+export interface GarmentInput { name: string; parent_key?: string | null; synonyms?: string[]; prompts?: string[]; shared?: boolean; reevaluate?: boolean }
+export interface GarmentPatch { name?: string; parent_key?: string | null; clear_parent?: boolean; synonyms?: string[]; prompts?: string[]; enabled?: boolean; shared?: boolean; reevaluate?: boolean }
+
+export const garmentApi = {
+  list: () => call<GarmentList>("GET", "/garment-types"),
+  create: (b: GarmentInput) => call<GarmentList & { type: GarmentType }>("POST", "/garment-types", b),
+  patch: (key: string, b: GarmentPatch) => call<GarmentList & { type: GarmentType }>("PATCH", `/garment-types/${encodeURIComponent(key)}`, b),
+  merge: (key: string, into: string, reevaluate = false) => call<GarmentList & { type: GarmentType }>("POST", `/garment-types/${encodeURIComponent(key)}/merge`, { into, reevaluate }),
+  remove: (key: string, reevaluate = false) => call<GarmentList>("DELETE", `/garment-types/${encodeURIComponent(key)}` + qs({ reevaluate })),
+  state: () => call<{ stale: boolean }>("GET", "/hierarchy/state"),
+};
+
+/** Case-insensitive match on name, key or any synonym. */
+export const garmentMatches = (t: GarmentType, q: string) => {
+  const s = q.trim().toLowerCase();
+  return !s || t.name.toLowerCase().includes(s) || t.key.includes(s.replace(/\s+/g, "_")) || t.synonyms.some((x) => x.toLowerCase().includes(s));
+};
+
+// ---------------------------------------------------------------- photography attributes (user-configurable)
+export interface PhotoValue {
+  key: string; name: string; synonyms: string[]; prompts: string[]; effective_prompts: string[]; label_only: boolean;
+  builtin: boolean; enabled: boolean; merged_into: string | null; position: number; images?: { auto: number; user: number };
+}
+export interface PhotoAttribute {
+  key: string; name: string; description: string | null; optional: boolean; template: string | null; builtin: boolean;
+  enabled: boolean; shared: boolean; position: number; values: PhotoValue[];
+}
+export interface PhotoAttributeList { attributes: PhotoAttribute[]; stale: boolean; imported?: number; registry?: string[]; job_id?: number | null;
+  migration?: { labels: number; migrated: number; kept_legacy_only: number; at: string } | null }
+export interface PhotoValueInput { name: string; synonyms?: string[]; prompts?: string[]; label_only?: boolean; reevaluate?: boolean }
+export interface PhotoValuePatch { name?: string; synonyms?: string[]; prompts?: string[]; enabled?: boolean; label_only?: boolean; reevaluate?: boolean }
+export interface PhotoAttributeInput { name: string; description?: string; optional?: boolean; template?: string; values?: string[]; shared?: boolean; reevaluate?: boolean }
+export interface PhotoAttributePatch { name?: string; description?: string; optional?: boolean; enabled?: boolean; shared?: boolean; template?: string; reevaluate?: boolean }
+
+const pa = (k: string) => `/photo-attributes/${encodeURIComponent(k)}`;
+export const photoAttrApi = {
+  list: () => call<PhotoAttributeList>("GET", "/photo-attributes"),
+  createAttribute: (b: PhotoAttributeInput) => call<PhotoAttributeList & { attribute: PhotoAttribute }>("POST", "/photo-attributes", b),
+  patchAttribute: (k: string, b: PhotoAttributePatch) => call<PhotoAttributeList & { attribute: PhotoAttribute }>("PATCH", pa(k), b),
+  removeAttribute: (k: string, reevaluate = false) => call<PhotoAttributeList>("DELETE", pa(k) + qs({ reevaluate })),
+  createValue: (k: string, b: PhotoValueInput) => call<PhotoAttributeList & { value: PhotoValue }>("POST", pa(k) + "/values", b),
+  patchValue: (k: string, v: string, b: PhotoValuePatch) => call<PhotoAttributeList & { value: PhotoValue }>("PATCH", `${pa(k)}/values/${encodeURIComponent(v)}`, b),
+  mergeValue: (k: string, v: string, into: string, reevaluate = false) => call<PhotoAttributeList & { value: PhotoValue }>("POST", `${pa(k)}/values/${encodeURIComponent(v)}/merge`, { into, reevaluate }),
+  removeValue: (k: string, v: string, reevaluate = false) => call<PhotoAttributeList>("DELETE", `${pa(k)}/values/${encodeURIComponent(v)}` + qs({ reevaluate })),
 };

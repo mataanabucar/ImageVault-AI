@@ -15,6 +15,7 @@ from pathlib import Path
 from ..api.schemas import NamingItem, NamingItemPatch, NamingOptions, NamingSummary
 from ..config import get_settings
 from ..db.database import transaction, utcnow
+from ..ai.garments import garment_names_for
 from ..export.paths import numbered
 from . import describe
 from .templates import (NameParts, TemplateError, finalize_stem, length_budget, render_fitting, sanitize_piece,
@@ -178,6 +179,7 @@ def apply_names(conn, export_id: int, *, job_id: int | None = None) -> NamingSum
                     if template and options.mode == "detailed" else main)
             cats = primary_categories(conn, ids) if template else {}
             people = identified_people(conn, ids) if template else {}
+            garments = garment_names_for(conn, ids) if template and "{garment_type}" in template else {}
             if template and ("{description}" in template or "{text}" in template):
                 for key in ids:
                     if key in main and main[key]["status"] == "error":
@@ -193,14 +195,14 @@ def apply_names(conn, export_id: int, *, job_id: int | None = None) -> NamingSum
             for row in rows:
                 sequence += 1
                 name, source = _name_for(row, template, options, main, fast, cats, people,
-                                         str(sequence).zfill(width))
+                                         str(sequence).zfill(width), garments)
                 updates.append((name, source, row["id"]))
             conn.executemany("UPDATE export_items SET desired_name=?,name_source=? WHERE id=?", updates)
         _resolve_collisions(conn, export_id, options)
     return summary(conn, export_id)
 
 
-def _name_for(row, template, options, main, fast, cats, people, sequence) -> tuple[str, str]:
+def _name_for(row, template, options, main, fast, cats, people, sequence, garments=None) -> tuple[str, str]:
     """(full filename, source). Generated and manual names always end in the source file's own
     extension; 'original' keeps the name the layout planned."""
     base = row["base_name"] or Path(row["dest_path"]).name
@@ -229,7 +231,8 @@ def _name_for(row, template, options, main, fast, cats, people, sequence) -> tup
     parts = NameParts(date=date, year=year, month=month, category=(cats.get(key) or [""])[0],
                       description=description, person=people.get(key, ""), original_name=original,
                       sequence=sequence, short_hash=(row["blake3"] or "")[:8],
-                      text=describe.clean_ocr(record["ocr_text"]) if record and record["ocr_text"] else "")
+                      text=describe.clean_ocr(record["ocr_text"]) if record and record["ocr_text"] else "",
+                      garment_type=(garments or {}).get(key, ""))
     stem = render_fitting(template, parts, sep=options.separator, case=options.case, budget=budget)
     if not stem:
         return base, "fallback"

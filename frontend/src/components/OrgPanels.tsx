@@ -4,8 +4,8 @@ import { api } from "../api/client";
 import type { Category, OrgInfo, OrgMapping } from "../api/types";
 import { Badge, errMsg, fmtNum, useToast } from "./common";
 
-export const TOKENS = ["{primary}", "{sub}", "{year}", "{month}", "{person}", "{source_folder}"] as const;
-const SAMPLE: Record<string, string> = { "{primary}": "Ice Dyed", "{sub}": "Shirts", "{year}": "2024", "{month}": "07", "{person}": "Alex", "{source_folder}": "Camera Roll" };
+export const TOKENS = ["{primary}", "{sub}", "{year}", "{month}", "{person}", "{source_folder}", "{garment_type}"] as const;
+const SAMPLE: Record<string, string> = { "{primary}": "Ice Dyed", "{sub}": "Shirts", "{year}": "2024", "{month}": "07", "{person}": "Alex", "{source_folder}": "Camera Roll", "{garment_type}": "Kimono" };
 export const exampleFor = (tpl: string, primary?: string) =>
   (tpl || "{primary}/{sub}").replace(/\{[a-z_]+\}/g, (t) => (t === "{primary}" && primary ? primary : SAMPLE[t] ?? t));
 

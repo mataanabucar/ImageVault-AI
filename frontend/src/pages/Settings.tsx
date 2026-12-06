@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { GarmentTypesPanel } from "../components/GarmentTypes";
+import { PhotoAttributesPanel } from "../components/PhotoAttributes";
 import { useQuery } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { Badge, NotReady, PageHead, Q, fmtBytes, fmtDate, useTheme } from "../components/common";
@@ -87,6 +89,8 @@ export default function SettingsPage() {
       </div></div>
       <PresetsPanel />
       <WorkflowPanel />
+      <GarmentTypesPanel />
+      <PhotoAttributesPanel />
       <ModelManager />
       <PerformancePanel />
       <ResourceControls />

@@ -18,11 +18,11 @@ PRESETS = {
     "person_description": "{person} {description}",
 }
 FIELDS = ("date", "year", "month", "category", "description", "person", "original_name", "sequence",
-          "short_hash", "text")
+          "short_hash", "text", "garment_type")
 # Fields whose words follow the capitalization option; the others keep their exact form.
-_CASED = {"category", "description", "person", "text"}
+_CASED = {"category", "description", "person", "text", "garment_type"}
 # Trimmed first (last word first) when a name exceeds the length budget.
-_TRIM_ORDER = ("description", "text", "original_name", "category", "person")
+_TRIM_ORDER = ("description", "text", "original_name", "garment_type", "category", "person")
 
 _FIELD = re.compile(r"\{([a-z_]+)\}")
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
@@ -94,6 +94,7 @@ class NameParts:
     sequence: str = ""
     short_hash: str = ""
     text: str = ""
+    garment_type: str = ""             # manual or automatic garment type name (ai/garments.py)
     trims: dict = field(default_factory=dict)
 
 

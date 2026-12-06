@@ -21,7 +21,7 @@ const TEMPLATES: { v: NamingOptions["template"]; label: string; t: string }[] = 
   { v: "person_description", label: "Person + description (named people only)", t: "{person} {description}" },
   { v: "custom", label: "Custom template", t: "" },
 ];
-const FIELDS = "{date} {year} {month} {category} {description} {person} {original_name} {sequence} {short_hash} {text}";
+const FIELDS = "{date} {year} {month} {category} {description} {person} {original_name} {sequence} {short_hash} {text} {garment_type}";
 const SAMPLE: Record<string, string> = {
   date: "2023-07-14", year: "2023", month: "07", category: "Travel", description: "dog playing on beach",
   person: "Alex", original_name: "IMG_0042", sequence: "001", short_hash: "1a2b3c4d", text: "",

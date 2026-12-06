@@ -606,3 +606,79 @@ CREATE TABLE IF NOT EXISTS calibration_items (
   updated_at  TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_calib_order ON calibration_items(position);
+-- v0.4.0 user-managed garment taxonomy (ai/garments.py). key is stable; name / parent / synonyms are editable.
+CREATE TABLE IF NOT EXISTS garment_types (
+  id            INTEGER PRIMARY KEY,
+  key           TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  parent_key    TEXT,                          -- parent garment category (key) or NULL
+  synonyms_json TEXT NOT NULL DEFAULT '[]',    -- alternative names (search + derived prompts)
+  prompts_json  TEXT NOT NULL DEFAULT '[]',    -- explicit SigLIP prompts; empty = derived from name / synonyms
+  builtin       INTEGER NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  shared        INTEGER NOT NULL DEFAULT 0,    -- also kept in the app-level shared registry
+  merged_into   TEXT,                          -- merged into this key (row kept so old labels resolve)
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+-- Garment type per image. 'user' rows (confirmed labels) are never replaced by re-evaluation ('auto' rows).
+CREATE TABLE IF NOT EXISTS content_garment_types (
+  content_id  INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+  type_key    TEXT NOT NULL,
+  source      TEXT NOT NULL,                   -- 'auto'|'user'
+  level       TEXT,                            -- 'type' | 'group' (parent decided because the type is uncertain)
+  confidence  REAL,
+  updated_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_cgt_type ON content_garment_types(type_key);
+-- User-configurable photography attributes (v0.4.0): person presence, framing, focus, view angle, garment
+-- presentation, face visibility + custom attributes. Values with prompts are scored (SigLIP + calibration
+-- examples); label-only values (e.g. 'Uncertain') can be chosen by reviewers but are never predicted.
+CREATE TABLE IF NOT EXISTS photo_attributes (
+  key           TEXT PRIMARY KEY,
+  name          TEXT NOT NULL,
+  description   TEXT,
+  position      INTEGER NOT NULL DEFAULT 0,
+  optional      INTEGER NOT NULL DEFAULT 1,    -- shown in the collapsible "photography details" section
+  template      TEXT,                          -- prompt template for values without explicit prompts
+  builtin       INTEGER NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  shared        INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS photo_attribute_values (
+  attribute_key TEXT NOT NULL,
+  key           TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  synonyms_json TEXT NOT NULL DEFAULT '[]',
+  prompts_json  TEXT NOT NULL DEFAULT '[]',
+  label_only    INTEGER NOT NULL DEFAULT 0,
+  position      INTEGER NOT NULL DEFAULT 0,
+  builtin       INTEGER NOT NULL DEFAULT 0,
+  enabled       INTEGER NOT NULL DEFAULT 1,
+  merged_into   TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (attribute_key, key)
+);
+-- Attribute value per image. 'user' rows (confirmed labels) are never replaced by re-evaluation ('auto').
+CREATE TABLE IF NOT EXISTS content_photo_attributes (
+  content_id    INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  attribute_key TEXT NOT NULL,
+  value_key     TEXT NOT NULL,
+  source        TEXT NOT NULL,                 -- 'auto'|'user'
+  confidence    REAL,
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (content_id, attribute_key)
+);
+CREATE INDEX IF NOT EXISTS ix_cpa_value ON content_photo_attributes(attribute_key, value_key);
+
+-- v0.4.0 layout evidence: straight panel seams measured on the app-owned thumbnail (multi-photo layouts).
+CREATE TABLE IF NOT EXISTS layout_evidence (
+  content_id  INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+  panel_seam  REAL NOT NULL,
+  version     INTEGER NOT NULL,
+  thumb_path  TEXT,
+  updated_at  TEXT NOT NULL
+);

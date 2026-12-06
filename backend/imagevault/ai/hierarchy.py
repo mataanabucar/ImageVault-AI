@@ -34,7 +34,7 @@ import numpy as np
 
 from ..db.database import transaction, utcnow
 
-HIERARCHY_VERSION = 1
+HIERARCHY_VERSION = 3       # 2: photography attributes; focus decides body / detail crops; 3: layout evidence
 SUB_MIN = 0.60            # a specific child needs this confidence
 ROOT_MIN = 0.55           # a broad parent needs this confidence ...
 ROOT_MARGIN = 0.15        # ... and this lead over the next parent
@@ -43,6 +43,8 @@ DYE_EVIDENCE = 0.35       # a dye-based subcategory needs one dye / pattern valu
 KNN_SCALE = 40.0          # image-image cosine -> logit units for calibration examples
 KNN_TOP = 3
 KNN_FULL_WEIGHT_AT = 12   # examples per attribute for full calibration weight
+DETAIL_FOCUS_FULL = 0.5   # body / detail focus at which a partial body counts fully as a body / detail crop
+LAYOUT_SEAM_MIN = 0.75    # a multi-photo layout (collage) needs a full-length panel seam (ai/layout.py)
 _PERSON_WORDS = re.compile(r"\b(person|people|man|men|woman|women|girl|boy|lady|guy|model|child|kid|baby|"
                            r"someone|wearing|selfie|portrait|hand|hands|arm|arms|leg|legs)s?\b", re.I)
 
@@ -154,13 +156,35 @@ NODES = {n.key: n for n in TAXONOMY}
 ROOTS = [n.key for n in TAXONOMY if n.parent is None]
 
 
-def prompt_texts() -> list[str]:
-    return list(dict.fromkeys(p for vals in ATTRIBUTES.values() for _, _, ps in vals for p in ps))
+def attributes_for(conn) -> tuple[dict, dict]:
+    """(attributes, garment parent map) for one library: ``garment_type`` values come from the user-managed
+    garment taxonomy (ai/garments.py); every type added after the v0.4.0 built-ins also contributes its first
+    prompt to "garment visible", so a new kind of garment is recognised as clothing at all."""
+    from . import garments
+    types = garments.active(conn)
+    attrs = dict(ATTRIBUTES)
+    if types:
+        attrs["garment_type"] = [(t["key"], t["name"], t["effective_prompts"]) for t in types]
+        extra = [t["effective_prompts"][0] for t in types
+                 if t["key"] not in garments.ORIGINAL_KEYS and t["effective_prompts"]]
+        yes = [v for v in ATTRIBUTES["garment"] if v[0] == "yes"][0]
+        attrs["garment"] = [(yes[0], yes[1], list(dict.fromkeys([*yes[2], *extra])))] + \
+                           [v for v in ATTRIBUTES["garment"] if v[0] != "yes"]
+    from . import photo_attributes
+    for key, vals in photo_attributes.scored(conn).items():     # person presence, framing, focus, ... + custom
+        if key not in attrs:
+            attrs[key] = vals
+    return attrs, garments.parents(conn)
 
 
-def taxonomy_digest(label_digest: str = "") -> str:
-    payload = {"v": HIERARCHY_VERSION, "attrs": ATTRIBUTES, "nodes": [n.__dict__ for n in TAXONOMY],
-               "thr": [SUB_MIN, ROOT_MIN, ROOT_MARGIN, KNN_SCALE], "labels": label_digest}
+def prompt_texts(attrs: dict | None = None) -> list[str]:
+    return list(dict.fromkeys(p for vals in (attrs or ATTRIBUTES).values() for _, _, ps in vals for p in ps))
+
+
+def taxonomy_digest(label_digest: str = "", attrs: dict | None = None, gt_parents: dict | None = None) -> str:
+    payload = {"v": HIERARCHY_VERSION, "attrs": attrs or ATTRIBUTES, "gtp": gt_parents or {},
+               "nodes": [n.__dict__ for n in TAXONOMY],
+               "thr": [SUB_MIN, ROOT_MIN, ROOT_MARGIN, KNN_SCALE, DETAIL_FOCUS_FULL, LAYOUT_SEAM_MIN], "labels": label_digest}
     return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -172,12 +196,14 @@ class Detected:
     person_boxes: list | None = None             # [(score, bbox)] >= 0.3
     faces: int = 0
     caption: str | None = None
+    panel_seam: float | None = None              # layout evidence; None = not measured
 
     def as_dict(self) -> dict:
         strong = [s for s, _ in (self.person_boxes or []) if s >= 0.6]
         weak = [s for s, _ in (self.person_boxes or []) if s < 0.6]
         return {"people_count": self.people_count, "person_score": round(max(strong), 3) if strong else None,
-                "uncertain_person_boxes": len(weak), "faces": self.faces, "caption": self.caption}
+                "uncertain_person_boxes": len(weak), "faces": self.faces, "caption": self.caption,
+                "panel_seam": self.panel_seam}
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
@@ -186,10 +212,11 @@ def _softmax(x: np.ndarray) -> np.ndarray:
     return e / e.sum(axis=-1, keepdims=True)
 
 
-def attribute_logits(emb: np.ndarray, vectors: dict[str, np.ndarray], scale: float, bias: float) -> dict[str, np.ndarray]:
+def attribute_logits(emb: np.ndarray, vectors: dict[str, np.ndarray], scale: float, bias: float,
+                     attrs: dict | None = None) -> dict[str, np.ndarray]:
     """{attribute: (N, V) value logits} - best prompt per value."""
     out = {}
-    for attr, values in ATTRIBUTES.items():
+    for attr, values in (attrs or ATTRIBUTES).items():
         cols = []
         for _, _, prompts in values:
             mat = np.stack([vectors[p] for p in prompts])
@@ -243,8 +270,32 @@ def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], r
     return out
 
 
-def _dist(attr: str, probs: np.ndarray) -> dict[str, float]:
-    return {v: round(float(p), 4) for (v, _, _), p in zip(ATTRIBUTES[attr], probs)}
+def _dist(attr: str, probs: np.ndarray, attrs: dict | None = None) -> dict[str, float]:
+    return {v: round(float(p), 4) for (v, _, _), p in zip((attrs or ATTRIBUTES)[attr], probs)}
+
+
+def garment_decision(gtype: dict[str, float], garment_yes: float, gt_parents: dict | None) -> dict:
+    """Hierarchical garment type: the most likely type when it is confident; otherwise the closest parent
+    garment category whose aggregated score (own + descendants) is confident; otherwise uncertain."""
+    from .garments import ancestors
+    if garment_yes < 0.5 or not gtype:
+        return {"key": None, "level": "none", "confidence": None}
+    pm = gt_parents or {}
+    k, p = _top(gtype)
+    if p >= ATTR_DECIDED:
+        return {"key": k, "level": "type", "confidence": round(float(p), 4)}
+    agg = dict(gtype)
+    for key, prob in gtype.items():
+        for a in ancestors(key, pm):
+            agg[a] = agg.get(a, 0.0) + prob
+    groups = {v for v in pm.values() if v}
+    for a in ancestors(k, pm):
+        if agg.get(a, 0.0) >= ATTR_DECIDED:
+            return {"key": a, "level": "group", "confidence": round(float(agg[a]), 4), "best_type": k}
+    best = max((a for a in agg if a in groups), key=lambda a: agg[a], default=None)
+    if best is not None and agg[best] >= ATTR_DECIDED:
+        return {"key": best, "level": "group", "confidence": round(float(agg[best]), 4), "best_type": k}
+    return {"key": None, "level": "uncertain", "confidence": round(float(p), 4), "best_type": k}
 
 
 def _top(d: dict[str, float]) -> tuple[str, float]:
@@ -252,8 +303,13 @@ def _top(d: dict[str, float]) -> tuple[str, float]:
     return k, d[k]
 
 
-def classify_one(det: Detected, probs: dict[str, np.ndarray]) -> dict:
+def classify_one(det: Detected, probs: dict[str, np.ndarray], attrs_def: dict | None = None,
+                 gt_parents: dict | None = None) -> dict:
     """Layers 2-3 for one content from its attribute distributions (rows of attribute softmaxes)."""
+    A = attrs_def or ATTRIBUTES
+
+    def _dist(attr, row):                     # values of this library's attribute definition
+        return {v: round(float(x), 4) for (v, _, _), x in zip(A[attr], row)}
     split = _dist("person_split", probs["person_split"])
     probe = _dist("person_probe", probs["person_probe"])
     boxes = det.person_boxes or []
@@ -285,11 +341,32 @@ def classify_one(det: Detected, probs: dict[str, np.ndarray]) -> dict:
     if present >= 0.9 and det.faces == 0 and split["body_part"] >= 0.5:
         garment = {"yes": max(garment["yes"], 0.7), "no": 1 - max(garment["yes"], 0.7)}
     comp = _dist("composition", probs["composition"])
+    if det.panel_seam is not None and det.panel_seam < LAYOUT_SEAM_MIN and comp.get("collage", 0.0) > 0:
+        # A multi-photo layout has straight panel seams; without one, collage evidence (often reference
+        # similarity to collages of the same garments) is discounted and the composition renormalised.
+        col = comp["collage"]
+        rest = 1.0 - col
+        if rest > 1e-6:
+            comp = {k: (0.0 if k == "collage" else v / rest) for k, v in comp.items()}
+            if col >= 0.3:
+                exclusions["graphics_marketing"].append(
+                    f"Collage evidence {col:.2f} discounted: no panel seam in the layout check "
+                    f"({det.panel_seam:.2f} < {LAYOUT_SEAM_MIN:.2f})")
     gtype = _dist("garment_type", probs["garment_type"])
     dye = _dist("dye", probs["dye"])
     graphic = _dist("graphic_type", probs["graphic_type"])
     attrs = {"person": person, "garment": garment, "garment_type": gtype, "dye": dye, "composition": comp,
              "graphic_type": graphic}
+    # --- photography attributes (user-configurable); they describe the photo and never change ``present``
+    photo = {k: _dist(k, probs[k]) for k in A if k not in ATTRIBUTES and k in probs}
+    if photo:
+        from .photo_attributes import evidence_adjust
+        n_people = max(len(strong), det.people_count or 0)
+        attrs.update(evidence_adjust(photo, present=present, body_share=body_share, n_people=n_people,
+                                     faces=det.faces))
+    focus = attrs.get("focus")
+    detail_focus = (sum(focus.get(v, 0.0) for v in ("body_feature", "garment_detail"))
+                    if focus and ("body_feature" in focus or "garment_detail" in focus) else None)
     # --- layer 3: broad parents (exclusive by construction)
     g = comp["graphic"] + comp["collage"]
     roots = {
@@ -321,6 +398,16 @@ def classify_one(det: Detected, probs: dict[str, np.ndarray]) -> dict:
             hand = other_fabric = min(hand, other_fabric)
         if root == "people_apparel":
             whole = person["person"] / max(present, 1e-6)
+            if detail_focus is not None:
+                # A crop is a body / detail crop only when the photo is *about* the body or a detail; a cropped
+                # model whose focus is the worn garment stays with the models.
+                # Full weight once the focus is at least as likely the body / a detail as anything else.
+                body_detail = (1 - whole) * min(1.0, detail_focus / DETAIL_FOCUS_FULL)
+                if 1 - whole >= 0.5 and detail_focus < DETAIL_FOCUS_FULL:
+                    exclusions["people_apparel/body_detail"].append(
+                        f"Partial body, but the photo's focus is the garment or the model "
+                        f"(body / detail focus {detail_focus:.2f} < {DETAIL_FOCUS_FULL:.2f})")
+                whole = 1 - body_detail
             children = {"people_apparel/body_detail": 1 - whole,
                         "people_apparel/hand_dyed": whole * garment["yes"] * hand,
                         "people_apparel/other_clothing": whole * garment["yes"] * other_fabric}
@@ -350,15 +437,20 @@ def classify_one(det: Detected, probs: dict[str, np.ndarray]) -> dict:
             "confidence": round(float(sub_conf if sub else rconf), 4), "root_candidate": root,
             "root_scores": {k: round(float(v), 4) for k, v in roots.items()},
             "child_scores": {k: round(float(v), 4) for k, v in children.items()},
-            "attributes": rounded, "detected": det.as_dict(), "person_note": person_note,
+            "attributes": rounded, "garment_type": garment_decision(gtype, garment["yes"], gt_parents),
+            "detected": det.as_dict(), "person_note": person_note,
             "exclusions": {k: v for k, v in exclusions.items() if v}, "reason": reason}
 
 
-def decided_attributes(attrs: dict) -> dict:
-    """{attribute: value | 'uncertain'} for display / metrics. garment_type / dye only when a garment is visible."""
+def decided_attributes(attrs: dict, gdec: dict | None = None) -> dict:
+    """{attribute: value | 'uncertain'} for display / metrics. garment_type / dye only when a garment is visible.
+    ``gdec`` = the hierarchical garment decision (type, or parent garment category when the type is uncertain)."""
     out = {}
     for a, d in attrs.items():
-        if a in ("garment_type", "dye") and attrs["garment"]["yes"] < 0.5:
+        if a == "garment_type" and gdec is not None:
+            out[a] = gdec.get("key") or (None if gdec.get("level") == "none" else "uncertain")
+            continue
+        if a in ("garment_type", "dye", "presentation") and attrs["garment"]["yes"] < 0.5:
             out[a] = None
             continue
         if a == "graphic_type" and attrs["composition"]["graphic"] + attrs["composition"].get("collage", 0) < 0.5:
@@ -424,6 +516,10 @@ def _detected(conn, ids: list[int]) -> dict[int, Detected]:
     for cid in ids:
         if cid in out:
             out[cid].caption = cached_text(conn, cid, "caption", any_model=True)
+    from .layout import seams
+    for cid, s in seams(conn, ids).items():
+        if cid in out:
+            out[cid].panel_seam = float(s)
     return out
 
 
@@ -433,29 +529,42 @@ def _label_rows(conn, split: str | None = "calibration"):
                         (split,) if split else ()).fetchall()
 
 
-def load_references(conn, model: str) -> tuple[References | None, str]:
-    """Calibration-split confirmed labels -> per-attribute example embeddings. Held-out labels never teach."""
+def _labels_digest(rows) -> str:
+    return hashlib.sha1(json.dumps([(r[0], r[1]) for r in rows]).encode()).hexdigest()[:12]
+
+
+def current_digest(conn) -> str:
+    """The digest an evaluation would write now (taxonomy, garment types, prompts, calibration labels)."""
+    attrs, gtp = attributes_for(conn)
+    return taxonomy_digest(_labels_digest(_label_rows(conn, "calibration")), attrs, gtp)
+
+
+def load_references(conn, model: str, attrs: dict | None = None) -> tuple[References | None, str]:
+    """Calibration-split confirmed labels -> per-attribute example embeddings. Held-out labels never teach.
+    Confirmed garment types (including newly added ones) become positive examples of their type."""
+    from .photo_attributes import legacy_person
+    A = attrs or ATTRIBUTES
     rows = _label_rows(conn, "calibration")
-    digest = hashlib.sha1(json.dumps([(r[0], r[1]) for r in rows]).encode()).hexdigest()[:12]
+    digest = _labels_digest(rows)
     if not rows:
         return None, digest
     vecs = {r[0]: np.frombuffer(r[1], np.float16).astype(np.float32) for r in conn.execute(
         "SELECT content_id, vector FROM embeddings WHERE model=? AND content_id IN (SELECT value FROM json_each(?))",
         (model, json.dumps([r[0] for r in rows])))}
     attr_map = {"garment": "garment", "garment_type": "garment_type", "dye": "dye", "composition": "composition",
-                "graphic_type": "graphic_type"}
+                "graphic_type": "graphic_type", **{k: k for k in A if k not in ATTRIBUTES}}
     by_attr: dict = {}
     for cid, raw in rows:
         label = json.loads(raw)
         if cid not in vecs:
             continue
         v = vecs[cid] / max(float(np.linalg.norm(vecs[cid])), 1e-8)
-        person = label.get("person")
+        person = label.get("person") or legacy_person(label.get("person_presence"))
         if person in ("person", "body_part"):
             by_attr.setdefault("person_split", []).append((cid, v, 0 if person == "person" else 1))
         for la, attr in attr_map.items():
             value = label.get(la)
-            names = [x for x, _, _ in ATTRIBUTES[attr]]
+            names = [x for x, _, _ in A[attr]]
             if value in names:
                 by_attr.setdefault(attr, []).append((cid, v, names.index(value)))
     refs = References({a: (np.array([x[0] for x in xs]), np.stack([x[1] for x in xs]), np.array([x[2] for x in xs]))
@@ -463,21 +572,23 @@ def load_references(conn, model: str) -> tuple[References | None, str]:
     return refs, digest
 
 
-def _space(conn, need_model: bool):
+def _space(conn, need_model: bool, attrs: dict | None = None):
     from . import service
     model = service.embedding_key(conn)
     params = service._logit_cache(conn, need_model=need_model)
-    vectors = service._text_vectors(conn, prompt_texts(), need_model=need_model)
+    vectors = service._text_vectors(conn, prompt_texts(attrs), need_model=need_model)
     if params is None or vectors is None:
         raise RuntimeError("Prompt embeddings are not cached yet; run the hierarchy evaluation once with the model")
     return model, vectors, float(params[0]), float(params[1])
 
 
-def classify_chunk(conn, ids: list[int], emb: np.ndarray, vectors, scale, bias, refs) -> list[dict]:
-    logits = knn_adjust(attribute_logits(emb, vectors, scale, bias), emb, ids, refs)
+def classify_chunk(conn, ids: list[int], emb: np.ndarray, vectors, scale, bias, refs,
+                   attrs: dict | None = None, gt_parents: dict | None = None) -> list[dict]:
+    logits = knn_adjust(attribute_logits(emb, vectors, scale, bias, attrs), emb, ids, refs)
     probs = {a: _softmax(l) for a, l in logits.items()}
     det = _detected(conn, ids)
-    return [classify_one(det.get(cid, Detected()), {a: p[i] for a, p in probs.items()}) for i, cid in enumerate(ids)]
+    return [classify_one(det.get(cid, Detected()), {a: p[i] for a, p in probs.items()}, attrs, gt_parents)
+            for i, cid in enumerate(ids)]
 
 
 def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> dict:
@@ -485,18 +596,26 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
     write ``hierarchy_results`` + automatic taxonomy assignments (``source='hier'``)."""
     from .service import iter_embeddings
     nodes = ensure_taxonomy(conn)
-    model, vectors, scale, bias = _space(conn, need_model)
-    refs, label_digest = load_references(conn, model)
-    digest = taxonomy_digest(label_digest)
+    attrs, gtp = attributes_for(conn)
+    model, vectors, scale, bias = _space(conn, need_model, attrs)
+    refs, label_digest = load_references(conn, model, attrs)
+    digest = taxonomy_digest(label_digest, attrs, gtp)
+    try:                                   # layout evidence from app-owned thumbnails (cheap, cached)
+        from ..config import get_settings
+        from .layout import ensure as ensure_layout
+        ensure_layout(conn, get_settings().data_dir, None if content_ids is None else list(content_ids))
+    except Exception:                      # missing thumbnails / settings: classify without layout evidence
+        pass
     total = conn.execute("SELECT count(*) FROM embeddings WHERE model=?", (model,)).fetchone()[0]
     counts = {"specific": 0, "broad": 0, "ambiguous": 0}
     done = 0
     tax_ids = json.dumps(list(nodes.values()))
+    photo_keys = [k for k in attrs if k not in ATTRIBUTES]
     for ids, mat in iter_embeddings(conn, chunk=1024, content_ids=content_ids):
         if ctx is not None:
             ctx.check()
         ids = [int(i) for i in ids]
-        results = classify_chunk(conn, ids, np.asarray(mat, np.float32), vectors, scale, bias, refs)
+        results = classify_chunk(conn, ids, np.asarray(mat, np.float32), vectors, scale, bias, refs, attrs, gtp)
         now = utcnow()
         with transaction(conn):
             conn.executemany(
@@ -519,6 +638,16 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
                         rows.append((cid, nodes[key], r["confidence"], now))
             conn.executemany("""INSERT INTO content_categories(content_id,category_id,score,source,state,updated_at)
                                 VALUES (?,?,?,'hier','auto',?) ON CONFLICT(content_id,category_id) DO NOTHING""", rows)
+            # automatic garment types; manual ('user') rows from confirmed labels are kept as they are
+            conn.execute("""DELETE FROM content_garment_types WHERE source='auto'
+                            AND content_id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),))
+            conn.executemany("""INSERT INTO content_garment_types(content_id,type_key,source,level,confidence,updated_at)
+                                VALUES (?,?,'auto',?,?,?) ON CONFLICT(content_id) DO NOTHING""",
+                             [(cid, r["garment_type"]["key"], r["garment_type"]["level"],
+                               r["garment_type"]["confidence"], now)
+                              for cid, r in zip(ids, results) if r["garment_type"].get("key")])
+            from .photo_attributes import write_auto
+            write_auto(conn, ids, results, photo_keys, now)
         done += len(ids)
         if ctx is not None:
             ctx.progress(done, total, stage="hierarchy")
@@ -567,15 +696,30 @@ def seed_calibration(conn, challenge: list[int] | None = None, random_size: int 
     return {"added": len(rows), "total": conn.execute("SELECT count(*) FROM calibration_items").fetchone()[0]}
 
 
-def _clean_label(label: dict) -> dict:
+def _clean_label(label: dict, conn=None) -> dict:
     out = {}
     for k, allowed in LABEL_VALUES.items():
         v = label.get(k)
         if v in (None, "", "unsure"):
             continue
+        if k == "garment_type" and conn is not None:
+            from .garments import resolve_key
+            key = resolve_key(conn, v) if isinstance(v, str) else None
+            if key is None:
+                raise ValueError(f"Unknown garment type {v!r}; add it first")
+            out[k] = key
+            continue
         if v not in allowed:
             raise ValueError(f"{k} must be one of {allowed} or unsure")
         out[k] = v
+    if conn is not None:
+        from .photo_attributes import clean_label_values, legacy_person
+        out.update(clean_label_values(conn, label))
+        implied = legacy_person(out.get("person_presence"))
+        if implied:
+            out["person"] = implied                 # keeps the whole-person / body-part split learning
+        elif "person_presence" in label:
+            out.pop("person", None)                 # uncertain / custom presence: no legacy implication
     node = label.get("node")
     if node not in (None, "", "unsure"):
         if node not in NODES and node != "review":
@@ -592,7 +736,7 @@ def save_label(conn, content_ids: list[int], label: dict, *, status: str = "conf
     automatic prediction is kept separately for evaluation."""
     if status not in ("confirmed", "skipped", "pending"):
         raise ValueError("status must be confirmed, skipped or pending")
-    clean = _clean_label(label or {})
+    clean = _clean_label(label or {}, conn)
     nodes = node_ids(conn) or ensure_taxonomy(conn)
     now = utcnow()
     n = 0
@@ -607,6 +751,8 @@ def save_label(conn, content_ids: list[int], label: dict, *, status: str = "conf
                                 VALUES (?,'manual','calibration',?,'pending',?)""", (cid, pos, now))
                 row = (None,)
             merged = {**(json.loads(row[0]) if (merge and row[0]) else {}), **clean}
+            if "person_presence" in clean and "person" not in clean:
+                merged.pop("person", None)          # e.g. presence -> 'uncertain': drop the stale legacy implication
             conn.execute("UPDATE calibration_items SET label_json=?, status=?, updated_at=? WHERE content_id=?",
                          (json.dumps(merged) if merged else None, status, now, cid))
             # manual taxonomy decision mirrors the confirmed node label
@@ -620,8 +766,30 @@ def save_label(conn, content_ids: list[int], label: dict, *, status: str = "conf
                                     VALUES (?,?,NULL,'user','confirmed',?) ON CONFLICT(content_id,category_id) DO UPDATE
                                     SET source='user',state='confirmed',updated_at=excluded.updated_at""",
                                  (cid, nodes[key], now))
+            _sync_manual_garment(conn, cid, merged.get("garment_type") if status == "confirmed" else None, now)
+            from .photo_attributes import sync_manual
+            sync_manual(conn, cid, merged if status == "confirmed" else None, now)
             n += 1
     return n
+
+
+def _sync_manual_garment(conn, cid: int, key: str | None, now: str) -> None:
+    """A confirmed garment type label is a manual assignment that re-evaluation never replaces; removing the
+    label restores the automatic decision stored with the last evaluation."""
+    conn.execute("DELETE FROM content_garment_types WHERE content_id=? AND source='user'", (cid,))
+    if key:
+        conn.execute("""INSERT INTO content_garment_types(content_id,type_key,source,level,confidence,updated_at)
+                        VALUES (?,?,'user','type',NULL,?) ON CONFLICT(content_id) DO UPDATE SET
+                        type_key=excluded.type_key, source='user', level='type', confidence=NULL,
+                        updated_at=excluded.updated_at""", (cid, key, now))
+        return
+    row = conn.execute("SELECT json_extract(result_json,'$.garment_type') FROM hierarchy_results WHERE content_id=?",
+                       (cid,)).fetchone()
+    g = json.loads(row[0]) if row and row[0] else None
+    if g and g.get("key"):
+        conn.execute("""INSERT INTO content_garment_types(content_id,type_key,source,level,confidence,updated_at)
+                        VALUES (?,?,'auto',?,?,?) ON CONFLICT(content_id) DO NOTHING""",
+                     (cid, g["key"], g.get("level"), g.get("confidence"), now))
 
 
 def _destination_for(conn, cid: int, archive) -> str | None:
@@ -661,7 +829,8 @@ def calibration_items(conn, *, sample: str | None = None, split: str | None = No
         items.append({"content_id": r["content_id"], "sample": r["sample"], "split": r["split"],
                       "position": r["position"], "status": r["status"],
                       "label": json.loads(r["label_json"]) if r["label_json"] else None,
-                      "prediction": result, "decided": decided_attributes(result["attributes"]) if result else None,
+                      "prediction": result,
+                      "decided": decided_attributes(result["attributes"], result.get("garment_type")) if result else None,
                       "categories": evid.get(r["content_id"], []),
                       "destination": {"rel_dir": d.get("rel_dir"), "reason": d.get("reason"),
                                       "primary": d.get("primary_name"), "sub": d.get("sub_name")},
@@ -713,12 +882,17 @@ def metrics(conn) -> dict:
                 "organized_share": round((lib.get("specific", 0) + lib.get("broad", 0)) / total, 4) if total else None,
                 "specific_share": round(lib.get("specific", 0) / total, 4) if total else None}
     groups = {}
-    for name, where in (("holdout", "ci.split='holdout'"), ("challenge", "ci.sample='challenge'"),
-                        ("random_calibration", "ci.sample='random' AND ci.split='calibration'")):
+    for name, where in (("holdout", "ci.split='holdout' AND ci.sample<>'fresh'"), ("challenge", "ci.sample='challenge'"),
+                        ("random_calibration", "ci.sample='random' AND ci.split='calibration'"),
+                        ("fresh_holdout", "ci.sample='fresh'"), ("targeted", "ci.sample IN ('targeted','manual')")):
         rows = conn.execute(f"""SELECT ci.label_json, h.result_json FROM calibration_items ci
                                 JOIN hierarchy_results h ON h.content_id=ci.content_id
                                 WHERE ci.status='confirmed' AND ci.label_json IS NOT NULL AND {where}""").fetchall()
         root_pairs, leaf_pairs, attr = [], [], {}
+        from .garments import ancestors, parents as _gparents
+        from .photo_attributes import label_only
+        gpm = _gparents(conn)
+        unsure = label_only(conn)
         for lab, res in rows:
             lab, res = json.loads(lab), json.loads(res)
             node = lab.get("node")
@@ -727,12 +901,18 @@ def metrics(conn) -> dict:
                 root_pairs.append((res["root"], truth_root))
                 pred_leaf = res["sub"] or res["root"]
                 leaf_pairs.append((pred_leaf, node))
-            dec = decided_attributes(res["attributes"])
-            for a in LABEL_VALUES:
-                if a in lab:
+            dec = decided_attributes(res["attributes"], res.get("garment_type"))
+            for a in [*LABEL_VALUES, *(k for k in dec if k not in LABEL_VALUES)]:
+                if a in lab and (a, lab[a]) not in unsure:
                     pv = dec.get(a)
                     s = attr.setdefault(a, {"labelled": 0, "correct": 0, "uncertain": 0})
                     s["labelled"] += 1
+                    if a == "garment_type":
+                        # a predicted type under a labelled parent category is correct; a predicted parent of the
+                        # labelled type is a correct-but-broad abstention (counted as uncertain, not correct)
+                        s["correct"] += pv == lab[a] or (pv is not None and lab[a] in ancestors(pv, gpm))
+                        s["uncertain"] += pv in (None, "uncertain") or (pv in ancestors(lab[a], gpm))
+                        continue
                     s["correct"] += pv == lab[a]
                     s["uncertain"] += pv in (None, "uncertain")
         for s in attr.values():
@@ -742,7 +922,9 @@ def metrics(conn) -> dict:
                         "automatic": len(auto), "abstained": len(leaf_pairs) - len(auto),
                         "root": _pr(root_pairs, ROOTS), "node": _pr(leaf_pairs, list(NODES)),
                         "attributes": attr}
+    from .calibration_review import CONTAMINATION_KEY, _settings_get
     return {"state": st, "coverage": coverage, "samples": groups,
+            "holdout_used_for_selection": _settings_get(conn, CONTAMINATION_KEY),
             "note": "Precision and recall are measured only from human-confirmed labels. Held-out items are never "
                     "used as reference examples; challenge-set figures describe boundary cases, not the library."}
 

@@ -51,7 +51,7 @@ export interface ImageQuery {
   origin?: Origin[] | null; min_origin_score?: number | null;
   include_excluded?: boolean; excluded_only?: boolean; dup_status?: DupStatus;
   categories_all?: number[] | null; categories_any?: number[] | null; categories_none?: number[] | null;
-  face_cluster_ids?: number[] | null; decode_status?: string[] | null;
+  face_cluster_ids?: number[] | null; decode_status?: string[] | null; garment_types?: string[] | null; photo_attributes?: string[] | null;
   sort?: SortKey; offset?: number; limit?: number;
 }
 export interface ImageItem {

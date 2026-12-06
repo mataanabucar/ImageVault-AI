@@ -1,4 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
+import { useGarmentTypes } from "./GarmentTypes";
+import { usePhotoAttributes } from "./PhotoAttributes";
 import { api } from "../api/client";
 import type { DupStatus, ImageQuery, Origin, SortKey } from "../api/types";
 
@@ -56,6 +58,16 @@ export function CategoryLogic({ q, onChange }: { q: ImageQuery; onChange: (q: Im
 
 export default function FilterPanel({ q, onChange, hideSort, hideText }: { q: ImageQuery; onChange: (q: ImageQuery) => void; hideSort?: boolean; hideText?: boolean }) {
   const sources = useQuery({ queryKey: ["sources"], queryFn: api.sources, retry: false });
+  const garments = useGarmentTypes();
+  const photoAttributes = usePhotoAttributes();
+  const photoRows = (photoAttributes.data?.attributes ?? []).filter((attribute) => attribute.enabled).map((attribute) => ({
+    attribute,
+    values: attribute.values.map((value) => {
+      const key = attribute.key + ":" + value.key;
+      const count = (value.images?.auto ?? 0) + (value.images?.user ?? 0);
+      return { key, name: value.name, count, selected: q.photo_attributes?.includes(key) ?? false, merged: !!value.merged_into };
+    }).filter(({ count, selected, merged }) => selected || (!merged && count > 0)),
+  })).filter(({ values }) => values.length > 0);
   const set = (patch: Partial<ImageQuery>) => onChange({ ...q, ...patch });
   return (
     <div className="filters">
@@ -116,6 +128,33 @@ export default function FilterPanel({ q, onChange, hideSort, hideText }: { q: Im
       </div>
       <h3>Categories</h3>
       <CategoryLogic q={q} onChange={onChange} />
+      <h3>Garment type</h3>
+      <div className="chips" data-testid="garment-filter">
+        {(garments.data?.types ?? []).filter((t) => t.enabled && (t.images.auto + t.images.user > 0 || q.garment_types?.includes(t.key))).map((t) => (
+          <span key={t.key} className={`chip ${q.garment_types?.includes(t.key) ? "on" : ""}`} style={t.has_children ? { fontWeight: 600 } : undefined}
+            title={t.has_children ? "Includes its subtypes" : t.synonyms.join(", ")} onClick={() => set({ garment_types: toggle(q.garment_types, t.key) })}>
+            {t.name} <span className="faint">{t.images.auto + t.images.user}</span></span>))}
+        {garments.isSuccess && !garments.data.types.some((t) => t.images.auto + t.images.user > 0) && <span className="faint">No garment types assigned yet (run Re-evaluate on the Calibration page)</span>}
+      </div>
+      <h3>Photo attributes</h3>
+      <div className="col" data-testid="photo-attributes-filter">
+        {photoRows.map(({ attribute, values }) => (
+          <div key={attribute.key} className="col" style={{ gap: 2 }}>
+            <span className="faint">{attribute.name}</span>
+            <div className="chips" role="group" aria-label={attribute.name}>
+              {values.map(({ key, name, count, selected }) => (
+                <button key={key} type="button" className={'chip' + (selected ? ' on' : '')} aria-pressed={selected}
+                  onClick={() => set({ photo_attributes: toggle(q.photo_attributes, key) })}>
+                  {name} <span className="faint">({count})</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+        {photoAttributes.isSuccess && !photoRows.some(({ values }) => values.some(({ count }) => count > 0)) &&
+          <span className="faint">No photo attributes assigned yet (run Re-evaluate on the Calibration page)</span>}
+        {photoAttributes.isError && <span className="faint">Photo attributes unavailable.</span>}
+      </div>
       <label className="chk"><input type="checkbox" checked={!!q.include_excluded} onChange={(e) => set({ include_excluded: e.target.checked })} /> Include excluded files</label>
       <button className="btn sm" onClick={() => onChange({ sort: q.sort })}>Reset filters</button>
     </div>

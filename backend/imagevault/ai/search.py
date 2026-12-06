@@ -129,6 +129,21 @@ def _search(conn, q, modes, filters, limit, offset, min_rel, relevance, referenc
                            OR instr(lower(coalesce(camera_make,'') || ' ' || coalesce(camera_model,'') ||
                                           ' ' || coalesce(lens,'') || ' ' || coalesce(capture_time,'')),lower(?))>0
                         ON CONFLICT(id,reason) DO UPDATE SET score=max(score,excluded.score)""", (q, q, q))
+    if "metadata" in modes and q:
+        # photography attribute values and garment types named in the query ("flat lay", "back view", "kimono")
+        from .photo_attributes import search_values
+        for attr, value, name in search_values(conn, q):
+            conn.execute("""INSERT INTO search_matches SELECT content_id,'metadata',?,? FROM content_photo_attributes
+                            WHERE attribute_key=? AND value_key=?
+                            ON CONFLICT(id,reason) DO UPDATE SET score=max(score,excluded.score)""",
+                         (0.8, name, attr, value))
+        words = " " + " ".join(re.findall(r"[a-z0-9]+", q.casefold())) + " "
+        for key, name in conn.execute("SELECT key, name FROM garment_types WHERE enabled=1 AND merged_into IS NULL"):
+            t = " ".join(re.findall(r"[a-z0-9]+", name.casefold()))
+            if len(t) >= 4 and f" {t} " in words:
+                conn.execute("""INSERT INTO search_matches SELECT content_id,'metadata',0.8,? FROM content_garment_types
+                                WHERE type_key=? ON CONFLICT(id,reason) DO UPDATE SET score=max(score,excluded.score)""",
+                             (name, key))
     flags, flag_args = [], []
     reference = reference_vector is not None or filters.similar_to_content_id is not None
     if ("visual" in modes and q) or filters.semantic or reference:

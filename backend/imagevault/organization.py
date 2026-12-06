@@ -143,7 +143,7 @@ DEFAULT_TEMPLATE = "{primary}/{sub}"
 # "hierarchy" = the hierarchical taxonomy (ai/hierarchy.py, kind 'taxonomy'); other categories become tags.
 BASES = ("categories", "hierarchy")
 DEFAULT_FALLBACK = "Unsorted"
-TEMPLATE_FIELDS = ("primary", "sub", "year", "month", "person", "source_folder")
+TEMPLATE_FIELDS = ("primary", "sub", "year", "month", "person", "source_folder", "garment_type")
 MAX_TAG = 100
 _TIER = {"strong": 0, "possible": 1}
 
@@ -331,6 +331,10 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
                 WHERE f.content_id IN ({marks}) AND length(trim(coalesce(fc.name,'')))>0
                 ORDER BY f.content_id,f.user_assigned DESC,fc.name,fc.id""", chunk):
             people.setdefault(r["content_id"], r["name"])
+    garment_names: dict[int, str] = {}
+    if "garment_type" in templates_need:
+        from .ai.garments import garment_names_for
+        garment_names = garment_names_for(conn, chunk)
 
     hier: dict[int, dict] = {}
     if basis == "hierarchy":
@@ -379,7 +383,8 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
                 tags.append({"tag": meta[r["category_id"]]["name"], "source": "category"})
         frow = files.get(cid)
         values = {"primary": meta[primary]["name"] if primary else "", "sub": meta[sub]["name"] if sub else "",
-                  "person": people.get(cid, "Unknown person"), "year": "", "month": "", "source_folder": ""}
+                  "person": people.get(cid, "Unknown person"), "year": "", "month": "", "source_folder": "",
+                  "garment_type": garment_names.get(cid, "")}
         if frow is not None:
             stamp = capture_datetime(frow["capture_time"], frow["mtime_ns"] or 0)
             values.update(year=f"{stamp.year:04}", month=f"{stamp.month:02}",

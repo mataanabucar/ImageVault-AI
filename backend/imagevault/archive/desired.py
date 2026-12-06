@@ -186,6 +186,8 @@ class _Namer:
         fast = _descriptions(self.conn, ids, describe.FAST_GENERATOR) if options.mode == "detailed" else main
         cats = primary_categories(self.conn, ids)
         people = identified_people(self.conn, ids)
+        from ..ai.garments import garment_names_for
+        garments = garment_names_for(self.conn, ids) if "{garment_type}" in template else {}
         if "{description}" in template or "{text}" in template:     # same text sources as naming.apply_names
             for key in ids:
                 if key in main and main[key]["status"] == "error":
@@ -205,7 +207,7 @@ class _Namer:
                     "blake3": row["blake3"],
                     "dest_path": str(Path(self.root, *PurePosixPath(dest.dir).parts, dest.base_name))}
             # {sequence} is the content id: stable across plans, so adding images never renames others.
-            name, _source = _name_for(fake, template, options, main, fast, cats, people, str(key).zfill(6))
+            name, _source = _name_for(fake, template, options, main, fast, cats, people, str(key).zfill(6), garments)
             name = org.safe_component(_component(name))
             out[key] = (name, _digest(self.options_key, name))
         return out

@@ -41,6 +41,8 @@ class ImageQueryV031(ImageQuery):
     category_ids: Optional[list[int]] = None          # any of these (merged with categories_any)
     exclude_category_ids: Optional[list[int]] = None  # none of these (merged with categories_none)
     people: Optional[PeopleFilter] = None
+    garment_types: Optional[list[str]] = None         # garment type keys; a parent category includes its subtypes
+    photo_attributes: Optional[list[str]] = None      # "attribute:value"; OR within an attribute, AND across them
 
 
 class Scope(BaseModel):
@@ -182,6 +184,20 @@ def _filters(query):
             add(f"(SELECT count(*) {restriction})=?", json.dumps(values), len(values))
         else:
             add(f"{match.upper()} (SELECT 1 {restriction})", json.dumps(values))
+    garment_keys = getattr(query, "garment_types", None)
+    if garment_keys:
+        add("""EXISTS (SELECT 1 FROM content_garment_types g WHERE g.content_id=c.id AND g.type_key IN (
+               WITH RECURSIVE t(k) AS (SELECT value FROM json_each(?)
+                 UNION SELECT gt.key FROM garment_types gt JOIN t ON gt.parent_key=t.k AND gt.merged_into IS NULL)
+               SELECT k FROM t))""", json.dumps(sorted(set(garment_keys))))
+    by_attr: dict[str, list[str]] = {}
+    for item in getattr(query, "photo_attributes", None) or []:
+        attr, _, value = item.partition(":")
+        if attr and value:
+            by_attr.setdefault(attr, []).append(value)
+    for attr, values in sorted(by_attr.items()):
+        add("""EXISTS (SELECT 1 FROM content_photo_attributes pa WHERE pa.content_id=c.id AND pa.attribute_key=?
+               AND pa.value_key IN (SELECT value FROM json_each(?)))""", attr, json.dumps(sorted(set(values))))
     if query.face_cluster_ids:
         add("""EXISTS (SELECT 1 FROM faces WHERE content_id=c.id
                AND cluster_id IN (SELECT value FROM json_each(?)))""", json.dumps(query.face_cluster_ids))
