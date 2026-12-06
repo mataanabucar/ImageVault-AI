@@ -34,6 +34,7 @@ def _setting(conn, key):
 
 def _evaluate(conn):
     attrs, _ = H.attributes_for(conn)
+    service._text_vectors(conn, H.prompt_texts(H.D.scoring_attributes()), need_model=True)
     # Populate the cache with the fixture's fake text encoder. Evaluation reads the real cache.
     service._text_vectors(conn, H.prompt_texts(attrs), need_model=True)
     service._logit_cache(conn, need_model=True)

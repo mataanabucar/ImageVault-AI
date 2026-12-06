@@ -33,8 +33,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..db.database import transaction, utcnow
+from . import domains as D
 
-HIERARCHY_VERSION = 3       # 2: photography attributes; focus decides body / detail crops; 3: layout evidence
+HIERARCHY_VERSION = 5
 SUB_MIN = 0.60            # a specific child needs this confidence
 ROOT_MIN = 0.55           # a broad parent needs this confidence ...
 ROOT_MARGIN = 0.15        # ... and this lead over the next parent
@@ -152,6 +153,11 @@ TAXONOMY: list[Node] = [
     Node("graphics_marketing/marketing", "Marketing Compositions", "graphics_marketing", "Marketing Compositions"),
     Node("other", "Other Images", None, "04 Other Images"),
 ]
+_LEGACY_ROOTS = {n.key for n in TAXONOMY if n.parent is None}
+TAXONOMY.extend(Node(key, title, None, title) for key, title in D.DOMAIN_NAMES.items()
+                if key not in _LEGACY_ROOTS and key != "fashion")
+TAXONOMY.extend(Node(f"{root}/{key}", title, root, title) for root, children in D.CHILDREN.items()
+                for key, title, _ in children)
 NODES = {n.key: n for n in TAXONOMY}
 ROOTS = [n.key for n in TAXONOMY if n.parent is None]
 
@@ -181,9 +187,10 @@ def prompt_texts(attrs: dict | None = None) -> list[str]:
     return list(dict.fromkeys(p for vals in (attrs or ATTRIBUTES).values() for _, _, ps in vals for p in ps))
 
 
-def taxonomy_digest(label_digest: str = "", attrs: dict | None = None, gt_parents: dict | None = None) -> str:
+def taxonomy_digest(label_digest: str = "", attrs: dict | None = None, gt_parents: dict | None = None,
+                    profile: dict | None = None) -> str:
     payload = {"v": HIERARCHY_VERSION, "attrs": attrs or ATTRIBUTES, "gtp": gt_parents or {},
-               "nodes": [n.__dict__ for n in TAXONOMY],
+               "nodes": [n.__dict__ for n in TAXONOMY], "profile": profile,
                "thr": [SUB_MIN, ROOT_MIN, ROOT_MARGIN, KNN_SCALE, DETAIL_FOCUS_FULL, LAYOUT_SEAM_MIN], "labels": label_digest}
     return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
@@ -197,13 +204,19 @@ class Detected:
     faces: int = 0
     caption: str | None = None
     panel_seam: float | None = None              # layout evidence; None = not measured
+    objects: dict | None = None
+    categories: dict | None = None
+    ocr: str | None = None
+    mask: bool = False
+    camera: bool = False
 
     def as_dict(self) -> dict:
         strong = [s for s, _ in (self.person_boxes or []) if s >= 0.6]
         weak = [s for s, _ in (self.person_boxes or []) if s < 0.6]
         return {"people_count": self.people_count, "person_score": round(max(strong), 3) if strong else None,
                 "uncertain_person_boxes": len(weak), "faces": self.faces, "caption": self.caption,
-                "panel_seam": self.panel_seam}
+                "panel_seam": self.panel_seam, "ocr_excerpt": self.ocr[:360] if self.ocr else None,
+                "mask_geometry": self.mask, "objects": self.objects or {}}
 
 
 def _softmax(x: np.ndarray) -> np.ndarray:
@@ -230,13 +243,15 @@ def attribute_logits(emb: np.ndarray, vectors: dict[str, np.ndarray], scale: flo
 class References:
     """Confirmed calibration examples: attribute -> (content ids (R,), embeddings (R, D), value index (R,))."""
     by_attr: dict
+    domains: dict | None = None
 
     @property
     def count(self) -> int:
         return len({int(i) for ids, _, _ in self.by_attr.values() for i in ids})
 
 
-def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], refs: References | None) -> dict:
+def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], refs: References | None,
+               scopes: list[str] | None = None) -> dict:
     """Shift attribute logits towards the values of visually similar confirmed examples (leave-one-out)."""
     if refs is None:
         return logits
@@ -245,8 +260,11 @@ def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], r
         if attr not in out or len(rids) < 2 or len(set(rval.tolist())) < 2:
             continue
         sims = emb @ remb.T                                     # (N, R)
-        same = np.asarray(ids)[:, None] == np.asarray(rids)[None, :]
-        sims = np.where(same, -np.inf, sims)
+        allowed = np.asarray(ids)[:, None] != np.asarray(rids)[None, :]
+        if scopes is not None:
+            example_scopes = [refs.domains.get(int(cid)) if refs.domains else None for cid in rids]
+            allowed &= np.asarray(scopes, dtype=object)[:, None] == np.asarray(example_scopes, dtype=object)[None, :]
+        sims = np.where(allowed, sims, -np.inf)
         V = out[attr].shape[1]
         s = np.full((len(emb), V), np.nan)
         for v in range(V):
@@ -262,11 +280,12 @@ def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], r
         have = ~np.isnan(s)
         if have.sum(axis=1).max(initial=0) < 2:
             continue
-        neutral = np.nanmean(np.where(have, s, np.nan), axis=1, keepdims=True)
+        eligible = have.sum(axis=1) >= 2
+        neutral = np.divide(np.nansum(s, axis=1, keepdims=True), np.maximum(have.sum(axis=1, keepdims=True), 1))
         s = np.where(have, s, neutral)
         s = np.nan_to_num(s - np.nanmax(s, axis=1, keepdims=True), nan=0.0)
         weight = min(1.0, len(rids) / KNN_FULL_WEIGHT_AT)
-        out[attr] = out[attr] + weight * KNN_SCALE * s
+        out[attr] = out[attr] + weight * KNN_SCALE * np.where(eligible[:, None], s, 0)
     return out
 
 
@@ -304,7 +323,7 @@ def _top(d: dict[str, float]) -> tuple[str, float]:
 
 
 def classify_one(det: Detected, probs: dict[str, np.ndarray], attrs_def: dict | None = None,
-                 gt_parents: dict | None = None) -> dict:
+                 gt_parents: dict | None = None, profile: dict | None = None) -> dict:
     """Layers 2-3 for one content from its attribute distributions (rows of attribute softmaxes)."""
     A = attrs_def or ATTRIBUTES
 
@@ -358,7 +377,7 @@ def classify_one(det: Detected, probs: dict[str, np.ndarray], attrs_def: dict | 
     attrs = {"person": person, "garment": garment, "garment_type": gtype, "dye": dye, "composition": comp,
              "graphic_type": graphic}
     # --- photography attributes (user-configurable); they describe the photo and never change ``present``
-    photo = {k: _dist(k, probs[k]) for k in A if k not in ATTRIBUTES and k in probs}
+    photo = {k: _dist(k, probs[k]) for k in A if k not in ATTRIBUTES and k not in D.SCORING_ATTRIBUTES and k in probs}
     if photo:
         from .photo_attributes import evidence_adjust
         n_people = max(len(strong), det.people_count or 0)
@@ -367,6 +386,10 @@ def classify_one(det: Detected, probs: dict[str, np.ndarray], attrs_def: dict | 
     focus = attrs.get("focus")
     detail_focus = (sum(focus.get(v, 0.0) for v in ("body_feature", "garment_detail"))
                     if focus and ("body_feature" in focus or "garment_detail" in focus) else None)
+    universal = profile is not None and not profile["legacy_fashion"] and "broad_domain" in probs
+    if universal:
+        from . import domain_routing
+        return domain_routing.route(det, probs, A, attrs, exclusions, present, person_note, gt_parents, profile)
     # --- layer 3: broad parents (exclusive by construction)
     g = comp["graphic"] + comp["collage"]
     roots = {
@@ -504,6 +527,27 @@ def _detected(conn, ids: list[int]) -> dict[int, Detected]:
     js = json.dumps(ids)
     out = {r[0]: Detected(r[1], []) for r in conn.execute(
         "SELECT id, people_count FROM contents WHERE id IN (SELECT value FROM json_each(?))", (js,))}
+    for cid, exif in conn.execute(
+        "SELECT id, exif_json FROM contents WHERE exif_json IS NOT NULL AND id IN (SELECT value FROM json_each(?))", (js,)
+    ):
+        meta = json.loads(exif)
+        out[cid].camera = bool(meta and (meta.get("DateTimeOriginal") or (meta.get("Make") and meta.get("Model"))))
+    for cid, label, score in conn.execute(
+        """SELECT content_id,label,max(score) FROM detections WHERE label<>'person' AND score>=0.45
+           AND content_id IN (SELECT value FROM json_each(?)) GROUP BY content_id,label""", (js,)
+    ):
+        if out[cid].objects is None:
+            out[cid].objects = {}
+        out[cid].objects[label] = float(score)
+    for cid, name, score in conn.execute(
+        """SELECT cc.content_id,c.name,max(cc.score)
+           FROM content_categories cc JOIN categories c ON c.id=cc.category_id
+           WHERE c.kind='builtin' AND c.enabled=1 AND cc.state IN ('auto','confirmed')
+           AND cc.content_id IN (SELECT value FROM json_each(?)) GROUP BY cc.content_id,c.name""", (js,)
+    ):
+        if out[cid].categories is None:
+            out[cid].categories = {}
+        out[cid].categories[name] = float(score if score is not None else 1.0)
     for cid, score, bbox in conn.execute(
             """SELECT content_id, score, bbox_json FROM detections WHERE label='person' AND score>=0.3
                AND content_id IN (SELECT value FROM json_each(?))""", (js,)):
@@ -516,6 +560,7 @@ def _detected(conn, ids: list[int]) -> dict[int, Detected]:
     for cid in ids:
         if cid in out:
             out[cid].caption = cached_text(conn, cid, "caption", any_model=True)
+            out[cid].ocr = cached_text(conn, cid, "ocr", any_model=True)
     from .layout import seams
     for cid, s in seams(conn, ids).items():
         if cid in out:
@@ -535,8 +580,9 @@ def _labels_digest(rows) -> str:
 
 def current_digest(conn) -> str:
     """The digest an evaluation would write now (taxonomy, garment types, prompts, calibration labels)."""
-    attrs, gtp = attributes_for(conn)
-    return taxonomy_digest(_labels_digest(_label_rows(conn, "calibration")), attrs, gtp)
+    profile = D.load_profile(conn)
+    attrs, gtp = evaluation_attributes(conn, profile)
+    return taxonomy_digest(_labels_digest(_label_rows(conn, "calibration")), attrs, gtp, profile)
 
 
 def load_references(conn, model: str, attrs: dict | None = None) -> tuple[References | None, str]:
@@ -554,10 +600,18 @@ def load_references(conn, model: str, attrs: dict | None = None) -> tuple[Refere
     attr_map = {"garment": "garment", "garment_type": "garment_type", "dye": "dye", "composition": "composition",
                 "graphic_type": "graphic_type", **{k: k for k in A if k not in ATTRIBUTES}}
     by_attr: dict = {}
+    scopes = {}
     for cid, raw in rows:
         label = json.loads(raw)
-        if cid not in vecs:
+        if label.get("_provenance") == "ai_assisted" or cid not in vecs:
             continue
+        scope = label.get("broad_domain")
+        node = NODES.get(label.get("node"))
+        if not scope and node:
+            scope = node.parent or node.key
+        if scope in D.FASHION_ROOTS or (not scope and (label.get("garment_type") or label.get("dye"))):
+            scope = "fashion"
+        scopes[cid] = scope
         v = vecs[cid] / max(float(np.linalg.norm(vecs[cid])), 1e-8)
         person = label.get("person") or legacy_person(label.get("person_presence"))
         if person in ("person", "body_part"):
@@ -568,7 +622,7 @@ def load_references(conn, model: str, attrs: dict | None = None) -> tuple[Refere
             if value in names:
                 by_attr.setdefault(attr, []).append((cid, v, names.index(value)))
     refs = References({a: (np.array([x[0] for x in xs]), np.stack([x[1] for x in xs]), np.array([x[2] for x in xs]))
-                       for a, xs in by_attr.items()})
+                       for a, xs in by_attr.items()}, scopes)
     return refs, digest
 
 
@@ -576,19 +630,54 @@ def _space(conn, need_model: bool, attrs: dict | None = None):
     from . import service
     model = service.embedding_key(conn)
     params = service._logit_cache(conn, need_model=need_model)
-    vectors = service._text_vectors(conn, prompt_texts(attrs), need_model=need_model)
+    attrs = attrs or ATTRIBUTES
+    domain_keys = D.SCORING_ATTRIBUTES.keys()
+    base = {key: values for key, values in attrs.items() if key not in domain_keys}
+    domain = {key: values for key, values in attrs.items() if key not in base}
+    vectors = service._text_vectors(conn, prompt_texts(base), need_model=need_model)
+    if vectors is not None and domain:
+        more = service._text_vectors(conn, prompt_texts(domain), need_model=need_model)
+        vectors = None if more is None else {**vectors, **more}
     if params is None or vectors is None:
         raise RuntimeError("Prompt embeddings are not cached yet; run the hierarchy evaluation once with the model")
     return model, vectors, float(params[0]), float(params[1])
 
 
+def evaluation_attributes(conn, profile):
+    attrs, parents = attributes_for(conn)
+    if not profile["legacy_fashion"]:
+        attrs.update(D.SCORING_ATTRIBUTES)
+    return attrs, parents
+
+
 def classify_chunk(conn, ids: list[int], emb: np.ndarray, vectors, scale, bias, refs,
-                   attrs: dict | None = None, gt_parents: dict | None = None) -> list[dict]:
-    logits = knn_adjust(attribute_logits(emb, vectors, scale, bias, attrs), emb, ids, refs)
-    probs = {a: _softmax(l) for a, l in logits.items()}
-    det = _detected(conn, ids)
-    return [classify_one(det.get(cid, Detected()), {a: p[i] for a, p in probs.items()}, attrs, gt_parents)
-            for i, cid in enumerate(ids)]
+                   attrs: dict | None = None, gt_parents: dict | None = None,
+                   profile: dict | None = None, *, compare=False):
+    from ..config import get_settings
+    logits = attribute_logits(emb, vectors, scale, bias, attrs)
+    detections = _detected(conn, ids)
+    universal = profile is not None and not profile["legacy_fashion"]
+    if universal:
+        candidates = [cid for cid, score in zip(ids, _softmax(logits["visual_representation"]))
+                      if score[1] >= 0.12 or (cid in detections and detections[cid].people_count)]
+        for cid, mask in D.thumbnail_masks(conn, candidates, get_settings().data_dir).items():
+            if cid in detections:
+                detections[cid].mask = mask
+
+    def score(raw):
+        probabilities = {a: _softmax(values) for a, values in raw.items()}
+        return [classify_one(detections.get(cid, Detected()), {a: p[i] for a, p in probabilities.items()},
+                             attrs, gt_parents, profile) for i, cid in enumerate(ids)]
+
+    zero = score(logits) if universal or compare else None
+    if universal:
+        scopes = [r["broad_domain"] for r in zero]
+        if not refs or "reference_learning" not in profile["rules"]:
+            return (zero, zero) if compare else zero
+    else:
+        scopes = None
+    adjusted = score(knn_adjust(logits, emb, ids, refs, scopes))
+    return (adjusted, zero) if compare else adjusted
 
 
 def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> dict:
@@ -596,10 +685,11 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
     write ``hierarchy_results`` + automatic taxonomy assignments (``source='hier'``)."""
     from .service import iter_embeddings
     nodes = ensure_taxonomy(conn)
-    attrs, gtp = attributes_for(conn)
+    profile = D.load_profile(conn)
+    attrs, gtp = evaluation_attributes(conn, profile)
     model, vectors, scale, bias = _space(conn, need_model, attrs)
     refs, label_digest = load_references(conn, model, attrs)
-    digest = taxonomy_digest(label_digest, attrs, gtp)
+    digest = taxonomy_digest(label_digest, attrs, gtp, profile)
     try:                                   # layout evidence from app-owned thumbnails (cheap, cached)
         from ..config import get_settings
         from .layout import ensure as ensure_layout
@@ -610,12 +700,13 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
     counts = {"specific": 0, "broad": 0, "ambiguous": 0}
     done = 0
     tax_ids = json.dumps(list(nodes.values()))
-    photo_keys = [k for k in attrs if k not in ATTRIBUTES]
+    domain_keys = D.SCORING_ATTRIBUTES.keys()
+    photo_keys = [k for k in attrs if k not in ATTRIBUTES and k not in domain_keys]
     for ids, mat in iter_embeddings(conn, chunk=1024, content_ids=content_ids):
         if ctx is not None:
             ctx.check()
         ids = [int(i) for i in ids]
-        results = classify_chunk(conn, ids, np.asarray(mat, np.float32), vectors, scale, bias, refs, attrs, gtp)
+        results = classify_chunk(conn, ids, np.asarray(mat, np.float32), vectors, scale, bias, refs, attrs, gtp, profile)
         now = utcnow()
         with transaction(conn):
             conn.executemany(
@@ -652,7 +743,8 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
         if ctx is not None:
             ctx.progress(done, total, stage="hierarchy")
     state = {"digest": digest, "model": model, "evaluated_at": utcnow(), "images": done, "counts": counts,
-             "reference_examples": refs.count if refs else 0}
+             "reference_examples": refs.count if refs and "reference_learning" in profile["rules"] else 0,
+             "profiles": profile["selected"]}
     from .service import _cache_put
     _cache_put(conn, "hierarchy_state", state)
     return state
@@ -666,6 +758,23 @@ def state(conn) -> dict | None:
 # ----------------------------------------------------------------------------- calibration set
 CHALLENGE_SET = [3, 14, 26, 61, 42, 56, 162, 163, 167, 169, 175, 180, 161, 174, 178, 179, 313, 484, 618, 823,
                  177, 168, 171, 173, 25, 220, 326, 780]
+
+
+def prepare_supervised_trial(conn, ids):
+    """Tag an existing set of pending learning items without changing their split or labels."""
+    from .service import _cache_put
+    ids = [int(cid) for cid in ids]
+    if not 12 <= len(ids) <= 20 or len(set(ids)) != len(ids):
+        raise ValueError("Select 12 to 20 distinct trial images")
+    with transaction(conn):
+        eligible = {r[0] for r in conn.execute(
+            """SELECT content_id FROM calibration_items
+               WHERE split='calibration' AND status='pending' AND content_id IN (SELECT value FROM json_each(?))""",
+            (json.dumps(ids),))}
+        if eligible != set(ids):
+            raise ValueError("Trial images must be pending learning items")
+        _cache_put(conn, "calibration_supervised_trial", ids)
+    return len(ids)
 
 
 def seed_calibration(conn, challenge: list[int] | None = None, random_size: int = 60, seed: int = 4041) -> dict:
@@ -714,12 +823,24 @@ def _clean_label(label: dict, conn=None) -> dict:
         out[k] = v
     if conn is not None:
         from .photo_attributes import clean_label_values, legacy_person
-        out.update(clean_label_values(conn, label))
+        out.update(clean_label_values(conn, {key: value for key, value in label.items()
+                                           if key != "broad_domain" and key not in D.LABELS}))
         implied = legacy_person(out.get("person_presence"))
         if implied:
             out["person"] = implied                 # keeps the whole-person / body-part split learning
         elif "person_presence" in label:
             out.pop("person", None)                 # uncertain / custom presence: no legacy implication
+    broad = label.get("broad_domain")
+    if broad not in (None, "", "unsure"):
+        if broad not in D.DOMAIN_NAMES and broad != "review":
+            raise ValueError("Unknown broad content type")
+        out["broad_domain"] = broad
+    for key, values in D.LABELS.items():
+        value = label.get(key)
+        if value not in (None, "", "unsure"):
+            if value not in values:
+                raise ValueError(f"Unknown value for {key}")
+            out[key] = value
     node = label.get("node")
     if node not in (None, "", "unsure"):
         if node not in NODES and node != "review":
@@ -730,29 +851,40 @@ def _clean_label(label: dict, conn=None) -> dict:
     return out
 
 
-def save_label(conn, content_ids: list[int], label: dict, *, status: str = "confirmed", merge: bool = False) -> int:
+def save_label(conn, content_ids: list[int], label: dict, *, status: str = "confirmed", merge: bool = False,
+               provenance: str = "human") -> int:
     """Store a human label (one or many items: bulk). Confirmed node labels become manual taxonomy decisions
     (``content_categories`` source 'user', state 'confirmed') that the archive organization honours; the
     automatic prediction is kept separately for evaluation."""
     if status not in ("confirmed", "skipped", "pending"):
         raise ValueError("status must be confirmed, skipped or pending")
     clean = _clean_label(label or {}, conn)
-    nodes = node_ids(conn) or ensure_taxonomy(conn)
+    if provenance not in ("human", "ai_assisted"):
+        raise ValueError("Unknown label provenance")
+    nodes = node_ids(conn)
+    if not nodes.keys() >= NODES.keys():
+        nodes = ensure_taxonomy(conn)
     now = utcnow()
     n = 0
     with transaction(conn):
         for cid in dict.fromkeys(int(c) for c in content_ids):
-            row = conn.execute("SELECT label_json FROM calibration_items WHERE content_id=?", (cid,)).fetchone()
+            row = conn.execute("SELECT label_json,split FROM calibration_items WHERE content_id=?", (cid,)).fetchone()
             if row is None:
                 if not conn.execute("SELECT 1 FROM contents WHERE id=?", (cid,)).fetchone():
                     raise KeyError(cid)
                 pos = conn.execute("SELECT coalesce(max(position),0)+1 FROM calibration_items").fetchone()[0]
                 conn.execute("""INSERT INTO calibration_items(content_id,sample,split,position,status,updated_at)
                                 VALUES (?,'manual','calibration',?,'pending',?)""", (cid, pos, now))
-                row = (None,)
+                row = (None, "calibration")
+            if provenance == "ai_assisted" and row[1] == "holdout":
+                raise ValueError("Held-out labels require independent human verification")
             merged = {**(json.loads(row[0]) if (merge and row[0]) else {}), **clean}
             if "person_presence" in clean and "person" not in clean:
                 merged.pop("person", None)          # e.g. presence -> 'uncertain': drop the stale legacy implication
+            if provenance == "ai_assisted":
+                merged["_provenance"] = provenance
+            elif not merge:
+                merged.pop("_provenance", None)
             conn.execute("UPDATE calibration_items SET label_json=?, status=?, updated_at=? WHERE content_id=?",
                          (json.dumps(merged) if merged else None, status, now, cid))
             # manual taxonomy decision mirrors the confirmed node label
@@ -801,6 +933,12 @@ def calibration_items(conn, *, sample: str | None = None, split: str | None = No
                       archive=None, limit: int = 200, offset: int = 0) -> dict:
     """Items with prediction, decided attributes, exclusion reasons, custom-category evidence and destination."""
     where, args = ["1=1"], []
+    trial_sample = sample == "trial"
+    if trial_sample:
+        from .service import _cache_get
+        where.append("ci.split='calibration' AND ci.content_id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(_cache_get(conn, "calibration_supervised_trial") or []))
+        sample = None
     for col, val in (("sample", sample), ("split", split), ("status", status)):
         if val:
             where.append(f"ci.{col}=?")
@@ -824,20 +962,41 @@ def calibration_items(conn, *, sample: str | None = None, split: str | None = No
                                               "score": r[4], "hard_reasons": format_reasons(r[5])})
     items = []
     for r in rows:
-        result = json.loads(r["result_json"]) if r["result_json"] else None
-        d = dest.get(r["content_id"], {})
+        blind = r["split"] == "holdout" and r["status"] != "confirmed"
+        result = json.loads(r["result_json"]) if r["result_json"] and not blind else None
+        d = {} if blind else dest.get(r["content_id"], {})
         items.append({"content_id": r["content_id"], "sample": r["sample"], "split": r["split"],
                       "position": r["position"], "status": r["status"],
-                      "label": json.loads(r["label_json"]) if r["label_json"] else None,
+                      "label": {k: v for k, v in json.loads(r["label_json"]).items() if not k.startswith("_")}
+                               if r["label_json"] else None,
+                      "provenance": (json.loads(r["label_json"]).get("_provenance", "human")
+                                     if r["label_json"] and r["status"] == "confirmed" else None),
                       "prediction": result,
-                      "decided": decided_attributes(result["attributes"], result.get("garment_type")) if result else None,
-                      "categories": evid.get(r["content_id"], []),
+                      "decided": decision_for(result) if result else None,
+                      "categories": [] if blind else evid.get(r["content_id"], []),
                       "destination": {"rel_dir": d.get("rel_dir"), "reason": d.get("reason"),
                                       "primary": d.get("primary_name"), "sub": d.get("sub_name")},
                       "thumb_url": f"/api/thumbs/{r['content_id']}",
                       "preview_url": f"/api/contents/{r['content_id']}/preview"})
-    progress = {k: v for k, v in conn.execute("SELECT status, count(*) FROM calibration_items GROUP BY status")}
+    if trial_sample:
+        progress = {k: v for k, v in conn.execute(
+            "SELECT status,count(*) FROM calibration_items WHERE content_id IN (SELECT value FROM json_each(?)) GROUP BY status",
+            (args[0],))}
+    else:
+        progress = {k: v for k, v in conn.execute("SELECT status, count(*) FROM calibration_items GROUP BY status")}
     return {"items": items, "total": total, "limit": limit, "offset": offset, "progress": progress}
+
+
+def decision_for(result, *, scoped=True):
+    decided = decided_attributes(result["attributes"], result.get("garment_type"))
+    if "broad_domain" in result:
+        domain = result["broad_domain"]
+        group = D.GROUP_BY_DOMAIN.get(domain)
+        allowed = {"person", *D.GROUPS["universal"], *D.GROUPS.get(group, ())}
+        if scoped:
+            decided = {key: value for key, value in decided.items() if key in allowed or key.startswith("x_")}
+        decided.update(result.get("context_attributes", {}), broad_domain=domain)
+    return decided
 
 
 def format_reasons(raw) -> list[str]:
@@ -895,13 +1054,15 @@ def metrics(conn) -> dict:
         unsure = label_only(conn)
         for lab, res in rows:
             lab, res = json.loads(lab), json.loads(res)
+            if lab.get("_provenance") == "ai_assisted":
+                continue
             node = lab.get("node")
             if node:
                 truth_root = "review" if node == "review" else (NODES[node].parent or node)
-                root_pairs.append((res["root"], truth_root))
-                pred_leaf = res["sub"] or res["root"]
+                root_pairs.append((res["root"] or "review", truth_root))
+                pred_leaf = res["sub"] or res["root"] or "review"
                 leaf_pairs.append((pred_leaf, node))
-            dec = decided_attributes(res["attributes"], res.get("garment_type"))
+            dec = decision_for(res, scoped=False)
             for a in [*LABEL_VALUES, *(k for k in dec if k not in LABEL_VALUES)]:
                 if a in lab and (a, lab[a]) not in unsure:
                     pv = dec.get(a)
@@ -917,10 +1078,11 @@ def metrics(conn) -> dict:
                     s["uncertain"] += pv in (None, "uncertain")
         for s in attr.values():
             s["accuracy"] = round(s["correct"] / s["labelled"], 4) if s["labelled"] else None
-        auto = [p for p, _ in leaf_pairs if p]
-        groups[name] = {"confirmed": len(rows), "labelled_nodes": len(leaf_pairs),
+        auto = [p for p, _ in leaf_pairs if p and p != "review"]
+        groups[name] = {"confirmed": sum(json.loads(r[0]).get("_provenance") != "ai_assisted" for r in rows),
+                        "ai_assisted": sum(json.loads(r[0]).get("_provenance") == "ai_assisted" for r in rows), "labelled_nodes": len(leaf_pairs),
                         "automatic": len(auto), "abstained": len(leaf_pairs) - len(auto),
-                        "root": _pr(root_pairs, ROOTS), "node": _pr(leaf_pairs, list(NODES)),
+                        "root": _pr(root_pairs, [*ROOTS, "review"]), "node": _pr(leaf_pairs, [*NODES, "review"]),
                         "attributes": attr}
     from .calibration_review import CONTAMINATION_KEY, _settings_get
     return {"state": st, "coverage": coverage, "samples": groups,

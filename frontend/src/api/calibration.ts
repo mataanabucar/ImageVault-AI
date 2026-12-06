@@ -4,24 +4,29 @@ import type { HardReason, Job } from "./types";
 export type AttrDist = Record<string, number>;
 export interface HierarchyPrediction {
   root: string | null; sub: string | null; status: "specific" | "broad" | "ambiguous"; confidence: number;
-  root_candidate: string; root_scores: Record<string, number>; child_scores: Record<string, number>;
+  broad_domain?: string; root_candidate: string; root_scores: Record<string, number>; child_scores: Record<string, number>;
   attributes: Record<string, AttrDist>; reason: string; person_note: string; exclusions: Record<string, string[]>;
   garment_type?: { key: string | null; level: "type" | "group" | "uncertain" | "none"; confidence: number | null; best_type?: string };
-  detected: { people_count: number | null; person_score: number | null; uncertain_person_boxes: number; faces: number; caption: string | null };
+  detected: { people_count: number | null; person_score: number | null; uncertain_person_boxes: number; faces: number; caption: string | null; ocr_excerpt?: string | null; mask_geometry?: boolean };
 }
 /** Built-in keys plus photography attribute keys (person_presence, framing, focus, view_angle, presentation, face, x_...). */
 export interface CalibrationLabel { person?: string; person_presence?: string; garment?: string; garment_type?: string; dye?: string; composition?: string; graphic_type?: string; node?: string; note?: string; [attr: string]: string | undefined }
 export interface CalibrationItem {
   content_id: number; sample: string; split: "calibration" | "holdout"; position: number; status: "pending" | "confirmed" | "skipped";
-  label: CalibrationLabel | null; prediction: HierarchyPrediction | null; decided: Record<string, string | null> | null;
+  provenance?: "human" | "ai_assisted" | null; label: CalibrationLabel | null; prediction: HierarchyPrediction | null; decided: Record<string, string | null> | null;
   categories: { category_id: number; name: string; decision: string; score: number | null; hard_reasons: HardReason[] }[];
   destination: { rel_dir: string | null; reason: string | null; primary: string | null; sub: string | null };
   thumb_url: string; preview_url: string;
 }
 export interface TaxonomyNode { key: string; name: string; parent: string | null; folder: string; category_id: number | null }
-export interface Taxonomy { nodes: TaxonomyNode[]; labels: Record<string, { value: string; label: string }[]>; basis: string; thresholds: Record<string, number> }
+export interface ProfileSettings {
+  selected: string[]; priorities: string[]; groups: string[]; rules: string[]; legacy_fashion?: boolean;
+}
+export interface Taxonomy { attribute_groups: Record<string, string[]>; domain_groups: Record<string, string>;
+  profile: ProfileSettings; profile_groups: string[]; profiles: { key: string; label: string }[]; profile_rules: string[];
+  trial_size: number; nodes: TaxonomyNode[]; labels: Record<string, { value: string; label: string }[]>; basis: string; thresholds: Record<string, number> }
 export interface PR { class: string; name: string; correct: number; predicted: number; actual: number; precision: number | null; recall: number | null }
-export interface SampleMetrics { confirmed: number; labelled_nodes: number; automatic: number; abstained: number; root: PR[]; node: PR[]; attributes: Record<string, { labelled: number; correct: number; uncertain: number; accuracy: number | null }> }
+export interface SampleMetrics { confirmed: number; ai_assisted?: number; labelled_nodes: number; automatic: number; abstained: number; root: PR[]; node: PR[]; attributes: Record<string, { labelled: number; correct: number; uncertain: number; accuracy: number | null }> }
 export interface Metrics {
   state: { evaluated_at?: string; images?: number; counts?: Record<string, number>; reference_examples?: number } | null;
   coverage: { images: number; specific: number; broad: number; ambiguous: number; organized_share: number | null; specific_share: number | null };
@@ -50,11 +55,12 @@ const qs = (o: Record<string, unknown>) => {
 
 export const calibrationApi = {
   taxonomy: () => call<Taxonomy>("GET", "/hierarchy/taxonomy"),
+  profiles: (b: ProfileSettings) => call<ProfileSettings>("PUT", "/hierarchy/profiles", b),
   items: (p: { sample?: string; split?: string; status?: string; archive_id?: number | null; limit?: number }) =>
     call<{ items: CalibrationItem[]; total: number; progress: Record<string, number> }>("GET", "/calibration/items" + qs({ ...p, limit: p.limit ?? 1000 })),
   seed: (random_size = 60) => call<{ added: number; total: number }>("POST", "/calibration/seed", { random_size }),
-  label: (cid: number, label: CalibrationLabel, status: "confirmed" | "skipped" | "pending" = "confirmed") =>
-    call<unknown>("PUT", `/calibration/items/${cid}`, { label, status }),
+  label: (cid: number, label: CalibrationLabel, status: "confirmed" | "skipped" | "pending" = "confirmed", provenance: "human" | "ai_assisted" = "human") =>
+    call<unknown>("PUT", `/calibration/items/${cid}`, { label, status, provenance }),
   bulk: (b: { content_ids: number[]; label: CalibrationLabel; status?: "confirmed" | "skipped" | "pending"; merge?: boolean }) =>
     call<{ updated: number }>("POST", "/calibration/bulk", b),
   metrics: () => call<Metrics>("GET", "/calibration/metrics"),

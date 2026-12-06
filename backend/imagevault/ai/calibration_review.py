@@ -28,7 +28,7 @@ import random
 import numpy as np
 
 from ..db.database import transaction, utcnow
-from . import hierarchy as H
+from . import domains as D, hierarchy as H
 
 MIN_REFS = 3          # learning examples of a value below which references are "insufficient"
 SIMILAR = 0.80        # image-image cosine above which a differently-labelled example counts as "very similar"
@@ -56,10 +56,11 @@ def _settings_get(conn, key):
 
 
 def _context(conn):
-    attrs, gtp = H.attributes_for(conn)
+    profile = D.load_profile(conn)
+    attrs, gtp = H.evaluation_attributes(conn, profile)
     model, vectors, scale, bias = H._space(conn, False, attrs)
     refs, _ = H.load_references(conn, model, attrs)
-    return {"attrs": attrs, "gtp": gtp, "model": model, "vectors": vectors, "scale": scale, "bias": bias, "refs": refs}
+    return {"attrs": attrs, "gtp": gtp, "model": model, "vectors": vectors, "scale": scale, "bias": bias, "refs": refs, "profile": profile}
 
 
 def _emb(conn, ids) -> tuple[list[int], np.ndarray]:
@@ -79,6 +80,7 @@ def _learning(conn, model):
     """Calibration-split confirmed items (the learning examples): ids, unit embeddings, labels."""
     rows = H._label_rows(conn, "calibration")
     labels = {r[0]: json.loads(r[1]) for r in rows}
+    labels = {cid: label for cid, label in labels.items() if label.get("_provenance") != "ai_assisted"}
     ids, mat = _emb(conn, list(labels))
     return ids, _unit(mat) if len(ids) else mat, labels
 
@@ -179,11 +181,8 @@ def review(conn, *, split: str | None = None, sample: str | None = None, attribu
     attrs, gtp, refs = ctx["attrs"], ctx["gtp"], ctx["refs"]
     ids, emb = _emb(conn, [r[0] for r in rows])
     pos = {c: i for i, c in enumerate(ids)}
-    zl = H.attribute_logits(emb, ctx["vectors"], ctx["scale"], ctx["bias"], attrs)
-    al = H.knn_adjust(zl, emb, ids, refs)
-    zp = {a: H._softmax(v) for a, v in zl.items()}
-    ap = {a: H._softmax(v) for a, v in al.items()}
-    det = H._detected(conn, ids)
+    adjusted, zero = H.classify_chunk(conn, ids, emb, ctx["vectors"], ctx["scale"], ctx["bias"],
+                                      refs, attrs, gtp, ctx["profile"], compare=True) if ids else ([], [])
     l_ids, l_emb, l_labels = _learning(conn, ctx["model"])
     uemb = _unit(emb)
     sims = uemb @ l_emb.T if len(l_ids) else np.zeros((len(ids), 0))
@@ -201,11 +200,10 @@ def review(conn, *, split: str | None = None, sample: str | None = None, attribu
             continue
         i = pos[cid]
         lab = json.loads(r[3])
-        dt = det.get(cid, H.Detected())
-        res = H.classify_one(dt, {a: p[i] for a, p in ap.items()}, attrs, gtp)
-        zres = H.classify_one(dt, {a: p[i] for a, p in zp.items()}, attrs, gtp)
-        dec = H.decided_attributes(res["attributes"], res.get("garment_type"))
-        zdec = H.decided_attributes(zres["attributes"], zres.get("garment_type"))
+        if lab.get("_provenance") == "ai_assisted":
+            continue
+        res, zres = adjusted[i], zero[i]
+        dec, zdec = H.decision_for(res, scoped=False), H.decision_for(zres, scoped=False)
         order = np.argsort(-sims[i]) if sims.shape[1] else []
         nbrs = []
         for j in order:

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from ... import organization as org
+from ...ai import domains as D
 from ...ai import garments as G
 from ...ai import hierarchy as H
 from ...ai import photo_attributes as PA
@@ -25,6 +26,7 @@ class LabelIn(BaseModel):
     label: dict = Field(default_factory=dict)
     status: Literal["confirmed", "skipped", "pending"] = "confirmed"
     merge: bool = False
+    provenance: Literal["human", "ai_assisted"] = "human"
 
 
 class BulkLabelIn(LabelIn):
@@ -34,6 +36,13 @@ class BulkLabelIn(LabelIn):
 class SeedIn(BaseModel):
     random_size: int = Field(60, ge=0, le=1000)
     challenge: Optional[list[int]] = None
+
+
+class ProfilesIn(BaseModel):
+    selected: list[str] = Field(min_length=1, max_length=6)
+    priorities: list[str] = Field(default_factory=list, max_length=17)
+    groups: list[str] = Field(default_factory=list, max_length=5)
+    rules: list[str] = Field(default_factory=lambda: list(D.ALL_RULES), max_length=4)
 
 
 class BasisIn(BaseModel):
@@ -57,10 +66,21 @@ def _archive(conn, archive_id: Optional[int], basis: Optional[str] = None):
 
 @router.get("/hierarchy/taxonomy")
 def taxonomy(conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai.service import _cache_get
     ids = H.node_ids(conn)
+    profile = D.load_profile(conn)
     return {"nodes": [{"key": n.key, "name": n.name, "parent": n.parent, "folder": n.folder,
                        "category_id": ids.get(n.key)} for n in H.TAXONOMY],
-            "labels": {**{a: [{"value": v, "label": H.VALUE_LABELS.get(a, {}).get(v, v)} for v in vals]
+            "attribute_groups": D.GROUPS, "domain_groups": D.GROUP_BY_DOMAIN,
+            "profile": profile, "profile_groups": D.groups_for(profile),
+            "profiles": [{"key": key, "label": value[0]} for key, value in D.PROFILES.items()],
+            "profile_rules": D.ALL_RULES,
+            "trial_size": len(_cache_get(conn, "calibration_supervised_trial") or []),
+            "labels": {"broad_domain": [{"value": key, "label": label}
+                                         for key, label in {**D.DOMAIN_NAMES, "review": "Needs Review"}.items()],
+                       **{key: [{"value": value, "label": value} for value in values]
+                          for key, values in D.LABELS.items()},
+                       **{a: [{"value": v, "label": H.VALUE_LABELS.get(a, {}).get(v, v)} for v in vals]
                           for a, vals in H.LABEL_VALUES.items()},
                        "garment_type": [{"value": t["key"], "label": t["name"], "parent": t["parent_key"],
                                          "depth": t["depth"]} for t in G.listing(conn) if t["enabled"]],
@@ -68,6 +88,14 @@ def taxonomy(conn: sqlite3.Connection = Depends(get_conn)):
                           for a in PA.active(conn)}},
             "thresholds": {"sub_min": H.SUB_MIN, "root_min": H.ROOT_MIN, "root_margin": H.ROOT_MARGIN},
             "basis": org.library_basis(conn)}
+
+
+@router.put("/hierarchy/profiles")
+def put_profiles(body: ProfilesIn, conn: sqlite3.Connection = Depends(get_conn)):
+    try:
+        return D.save_profile(conn, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.get("/hierarchy/state")
@@ -112,7 +140,7 @@ def content(content_id: int, archive_id: Optional[int] = None, conn: sqlite3.Con
     dest = {b: org.resolve(conn, [content_id], _archive(conn, archive_id, b)).get(content_id, {})
             for b in ("hierarchy", "categories")}
     return {"content_id": content_id, "prediction": result,
-            "decided": H.decided_attributes(result["attributes"], result.get("garment_type")),
+            "decided": H.decision_for(result),
             "destinations": {b: {"rel_dir": d.get("rel_dir"), "reason": d.get("reason")} for b, d in dest.items()}}
 
 
@@ -140,7 +168,7 @@ def items(sample: Optional[str] = None, split: Optional[str] = None, status: Opt
 @router.put("/calibration/items/{content_id}")
 def label(content_id: int, body: LabelIn, conn: sqlite3.Connection = Depends(get_conn)):
     try:
-        H.save_label(conn, [content_id], body.label, status=body.status, merge=body.merge)
+        H.save_label(conn, [content_id], body.label, status=body.status, merge=body.merge, provenance=body.provenance)
     except KeyError:
         raise HTTPException(404, "content not found") from None
     except ValueError as exc:
@@ -151,7 +179,7 @@ def label(content_id: int, body: LabelIn, conn: sqlite3.Connection = Depends(get
 @router.post("/calibration/bulk")
 def bulk(body: BulkLabelIn, conn: sqlite3.Connection = Depends(get_conn)):
     try:
-        n = H.save_label(conn, body.content_ids, body.label, status=body.status, merge=body.merge)
+        n = H.save_label(conn, body.content_ids, body.label, status=body.status, merge=body.merge, provenance=body.provenance)
     except KeyError as exc:
         raise HTTPException(404, f"content {exc.args[0]} not found") from None
     except ValueError as exc:

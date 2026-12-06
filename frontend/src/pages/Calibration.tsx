@@ -1,8 +1,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, previewUrl } from "../api/client";
-import { calibrationApi, photoAttrApi, type CalibrationItem, type CalibrationLabel, type Metrics, type SampleMetrics, type Taxonomy } from "../api/calibration";
+import { api } from "../api/client";
+import { calibrationApi, photoAttrApi, type CalibrationItem, type CalibrationLabel, type Metrics, type ProfileSettings, type SampleMetrics, type Taxonomy } from "../api/calibration";
 import CalibrationErrors from "../components/CalibrationErrors";
 import { Badge, Bar, Dialog, NotReady, PageHead, errMsg, fmtNum, reasonText, useToast } from "../components/common";
 import { GARMENT_KEY, GarmentTypePicker, useGarmentTypes } from "../components/GarmentTypes";
@@ -14,6 +14,21 @@ const ATTRS: AttrRow[] = [
   { key: "composition", label: "Composition", hotkey: "m" }, { key: "graphic_type", label: "Graphic type", hotkey: "h" },
 ];
 /** Hotkeys of the built-in photography attributes (optional "photography details" section). */
+const FIELD_NAMES: Record<string, string> = {
+  broad_domain: "Broad content type", image_origin: "Image origin", environment: "Environment",
+  human_representation: "Human representation", garment_visibility: "Garment visibility",
+  activity: "Activity or event", graphic_subject: "Graphic subject", object_type: "Object type",
+  product_presentation: "Product presentation", equipment: "Equipment category", reference_detail: "Detail or reference photography",
+  digital_type: "Document or digital type", text_presence: "Text presence",
+};
+const GROUP_NAMES: Record<string, string> = {
+  fashion: "Fashion and apparel", personal: "Personal photography", graphics: "Graphics and design",
+  products: "Products and technology", digital: "Documents and digital reference",
+};
+const RULE_NAMES: Record<string, string> = {
+  catalog_context: "Fashion catalog context", digital_context: "OCR and digital context",
+  object_context: "Object detection context", reference_learning: "Domain-specific reference learning",
+};
 const DETAIL_KEYS: Record<string, string> = { framing: "f", focus: "o", view_angle: "v", presentation: "r", face: "e" };
 const SHORTCUTS: [string, string][] = [
   ["j / Right", "Next image"], ["k / Left", "Previous image"], ["a", "Copy the AI prediction into the label"],
@@ -23,9 +38,9 @@ const SHORTCUTS: [string, string][] = [
 ];
 const pct = (v: number | null | undefined) => (v == null ? "-" : `${(v * 100).toFixed(1)}%`);
 
-function predictedLabel(i: CalibrationItem): CalibrationLabel {
+function predictedLabel(i: CalibrationItem, allowed: Set<string>): CalibrationLabel {
   const out: CalibrationLabel = {};
-  for (const [k, v] of Object.entries(i.decided ?? {})) if (v && v !== "uncertain" && k !== "person") out[k] = v;
+  for (const [k, v] of Object.entries(i.decided ?? {})) if (v && v !== "uncertain" && allowed.has(k)) out[k] = v;
   const node = i.prediction?.sub ?? i.prediction?.root;
   out.node = node ?? "review";
   return out;
@@ -40,12 +55,55 @@ function folderFor(tax: Taxonomy | undefined, node: string | undefined, fallback
   return n.parent ? `${root?.folder}/${n.folder}` : n.folder;
 }
 
+function ProfileDialog({ tax, close, saved }: { tax: Taxonomy; close: () => void; saved: () => void }) {
+  const [draft, setDraft] = useState<ProfileSettings>(tax.profile);
+  const [busy, setBusy] = useState(false);
+  const toast = useToast();
+  const toggle = (field: "selected" | "priorities" | "groups" | "rules", key: string) =>
+    setDraft((value) => ({ ...value, [field]: value[field].includes(key)
+      ? value[field].filter((v) => v !== key) : [...value[field], key] }));
+  const save = async () => {
+    setBusy(true);
+    const custom = draft.selected.includes("custom");
+    try {
+      await calibrationApi.profiles(custom ? draft : { ...draft, priorities: [], groups: [], rules: tax.profile_rules });
+      saved();
+      close();
+    } catch (e) {
+      toast("err", errMsg(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return <Dialog title="Classification profiles" onClose={close}>
+    <div className="col" style={{ gap: 12 }}>
+      <div className="muted">Combine profiles for mixed collections. Profiles prioritize content and configure calibration fields.</div>
+      {tax.profile.legacy_fashion && <div className="notice">This library uses its existing fashion routing. Saving profiles enables the universal hierarchy for the next evaluation.</div>}
+      {tax.profiles.map((item) => <label key={item.key} className="row">
+        <input type="checkbox" checked={draft.selected.includes(item.key)} onChange={() => toggle("selected", item.key)} /> {item.label}
+      </label>)}
+      {draft.selected.includes("custom") && <>
+        <fieldset><legend>Priority domains</legend>{(tax.labels.broad_domain ?? []).filter((item) => item.value !== "review").map((item) =>
+          <label key={item.value} className="row"><input type="checkbox" checked={draft.priorities.includes(item.value)}
+            onChange={() => toggle("priorities", item.value)} /> {item.label}</label>)}</fieldset>
+        <fieldset><legend>Additional attribute groups</legend>{Object.entries(GROUP_NAMES).map(([key, name]) =>
+          <label key={key} className="row"><input type="checkbox" checked={draft.groups.includes(key)}
+            onChange={() => toggle("groups", key)} /> {name}</label>)}</fieldset>
+        <fieldset><legend>Classification rules</legend>{tax.profile_rules.map((key) =>
+          <label key={key} className="row"><input type="checkbox" checked={draft.rules.includes(key)}
+            onChange={() => toggle("rules", key)} /> {RULE_NAMES[key]}</label>)}</fieldset>
+      </>}
+      <button className="btn primary" disabled={busy || !draft.selected.length} onClick={() => void save()}>Save profiles</button>
+    </div>
+  </Dialog>;
+}
+
 function PRTable({ title, s }: { title: string; s?: SampleMetrics }) {
   if (!s) return null;
   return (
     <div className="col" style={{ gap: 4 }}>
       <b>{title}</b>
-      <span className="muted">{s.confirmed} confirmed; {s.labelled_nodes} with a destination label; {s.automatic} automatic, {s.abstained} abstained (ambiguous)</span>
+      <span className="muted">{s.confirmed} human-confirmed{Boolean(s.ai_assisted) && ` ? ${s.ai_assisted} AI-assisted`}; {s.labelled_nodes} with a destination label; {s.automatic} automatic, {s.abstained} abstained (ambiguous)</span>
       {s.labelled_nodes === 0 ? <span className="faint">No human-confirmed labels yet: precision and recall are not measured.</span> : (
         <table className="tbl"><thead><tr><th>Destination</th><th>Correct</th><th>Predicted</th><th>Actual</th><th>Precision</th><th>Recall</th></tr></thead>
           <tbody>{[...s.root.map((r) => ({ ...r, broad: true })), ...s.node.filter((r) => r.class.includes("/")).map((r) => ({ ...r, broad: false }))].map((r) => (
@@ -79,17 +137,20 @@ export default function Calibration() {
   const qc = useQueryClient();
   const [sp, setSp] = useSearchParams();
   const [sample, setSample] = useState(sp.get("sample") ?? "");
+  const [split, setSplit] = useState(sp.get("split") ?? "");
   const [status, setStatus] = useState(sp.get("status") ?? "");
   const archives = useQuery({ queryKey: ["archives"], queryFn: api.archives, retry: false });
   const organized = (archives.data ?? []).filter((a) => (a.organization as { layout?: string } | null)?.layout === "organized");
   const archiveId = sp.get("archive") ? Number(sp.get("archive")) : (organized.at(-1)?.id ?? null);
   const fallback = ((organized.find((a) => a.id === archiveId)?.organization as { fallback?: string } | null)?.fallback) ?? "Unsorted";
   const tax = useQuery({ queryKey: ["taxonomy"], queryFn: calibrationApi.taxonomy, retry: false });
-  const items = useQuery({ queryKey: ["calibration-items", sample, status, archiveId], queryFn: () => calibrationApi.items({ sample, status, archive_id: archiveId }), retry: false });
+  const items = useQuery({ queryKey: ["calibration-items", sample, split, status, archiveId], queryFn: () => calibrationApi.items({ sample, split, status, archive_id: archiveId }), retry: false });
   const metrics = useQuery({ queryKey: ["calibration-metrics"], queryFn: calibrationApi.metrics, retry: false });
   const list = items.data?.items ?? [];
-  const [idx, setIdx] = useState(() => Number(localStorage.getItem("iv.calibration.idx") ?? 0));
+  const [idx, setIdx] = useState(() => sample === "trial" ? 0 : Number(localStorage.getItem("iv.calibration.idx") ?? 0));
   const [draft, setDraft] = useState<CalibrationLabel>({});
+  const [assisted, setAssisted] = useState(false);
+  const [showProfiles, setShowProfiles] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [busy, setBusy] = useState(false);
   const [job, setJob] = useState<number | null>(null);
@@ -102,19 +163,62 @@ export default function Calibration() {
   const photo = useQuery({ queryKey: ["photo-attributes"], queryFn: photoAttrApi.list, retry: false, refetchInterval: (q) => (q.state.data?.stale ? 5000 : false) });
   const [showDetails, setShowDetails] = useState(() => localStorage.getItem("iv.calibration.details.v2") !== "0");
   useEffect(() => { localStorage.setItem("iv.calibration.details.v2", showDetails ? "1" : "0"); }, [showDetails]);
-  const detailRows: AttrRow[] = useMemo(() => (photo.data?.attributes ?? []).filter((a) => a.enabled && a.optional)
+  const detailRows: AttrRow[] = useMemo(() => (photo.data?.attributes ?? []).filter((a) => a.enabled && (a.optional || a.key.startsWith("x_")))
     .map((a) => ({ key: a.key, label: a.name, hotkey: DETAIL_KEYS[a.key], hint: a.description ?? undefined })), [photo.data]);
-  const allRows = useMemo(() => [...ATTRS, ...detailRows], [detailRows]);
+
   const valueName = useCallback((attr: string, v?: string | null) => (v ? tax.data?.labels[attr]?.find((x) => x.value === v)?.label ?? v : "n/a"), [tax.data]);
   const garmentName = (k?: string | null) => (garments.data?.types.find((t) => t.key === k)?.name ?? k ?? "n/a");
   const preview = useQuery({ queryKey: ["hierarchy-preview", archiveId], queryFn: () => calibrationApi.preview(archiveId), enabled: showPreview, retry: false });
   const jobQ = useQuery({ queryKey: ["job", job], queryFn: () => api.job(job!), enabled: job != null, refetchInterval: 1000 });
   const cur = list[Math.min(idx, Math.max(0, list.length - 1))];
   const nodes = tax.data?.nodes ?? [];
-  const nodeChoices = useMemo(() => [...nodes.map((n) => n.key), "review"], [nodes]);
+  const allNodes = [...nodes.map((n) => n.key), "review"];
+  const legacy = Boolean(tax.data?.profile.legacy_fashion);
+  const blind = cur?.split === "holdout" && cur.status !== "confirmed";
+  const currentPrediction = blind ? null : cur?.prediction;
+  const nodeDomain = (key?: string | null) => {
+    const node = nodes.find((n) => n.key === key);
+    const root = node?.parent ?? node?.key;
+    return root === "garment_products" || root === "people_apparel" ? "fashion" : root;
+  };
+  const domain = draft.broad_domain ?? (draft.node === "review" ? "review" : nodeDomain(draft.node))
+    ?? currentPrediction?.broad_domain ?? nodeDomain(currentPrediction?.root);
+  const contextGroup = tax.data?.domain_groups[domain ?? ""];
+  const universalRows = tax.data?.attribute_groups.universal ?? [];
+  const rowFor = (key: string): AttrRow => [...ATTRS, ...detailRows].find((row) => row.key === key)
+    ?? { key, label: FIELD_NAMES[key] ?? key };
+  const extraGroups = tax.data?.profile_groups ?? [];
+  const [showExtraGroups, setShowExtraGroups] = useState(false);
+  const relevantKeys = new Set([...universalRows, ...(contextGroup ? tax.data?.attribute_groups[contextGroup] ?? [] : [])]);
+  const legacyDetailRows = detailRows.filter((row) => !row.key.startsWith("x_"));
+  const additionalKeys = extraGroups.filter((group) => group !== contextGroup)
+    .flatMap((group) => tax.data?.attribute_groups[group] ?? []).filter((key) => !relevantKeys.has(key));
+  const customRows = detailRows.filter((row) => row.key.startsWith("x_"));
+  const rows = legacy ? ATTRS : universalRows.map(rowFor);
+  const contextRows = legacy ? legacyDetailRows : [...relevantKeys].filter((key) => !universalRows.includes(key)).map(rowFor);
+  const allRows = [...rows, ...contextRows, ...(showExtraGroups ? [...new Set(additionalKeys)].map(rowFor) : []), ...customRows];
+  const nodeChoices = legacy ? allNodes : [...nodes.filter((n) => nodeDomain(n.key) === domain).map((n) => n.key), "review"];
+  const fromPrediction = useCallback((item: CalibrationItem) => {
+    const group = tax.data?.domain_groups[item.prediction?.broad_domain ?? ""];
+    const keys = legacy ? [...ATTRS, ...detailRows].map((row) => row.key) : [
+      "broad_domain", ...(tax.data?.attribute_groups.universal ?? []),
+      ...(group ? tax.data?.attribute_groups[group] ?? [] : []), ...customRows.map((row) => row.key),
+    ];
+    return predictedLabel(item, new Set(keys));
+  }, [tax.data, legacy, detailRows, customRows]);
+  const copyPrediction = useCallback((item: CalibrationItem) => {
+    if (item.split === "holdout" || !item.prediction) return;
+    setAssisted(true);
+    setDraft(fromPrediction(item));
+  }, [fromPrediction]);
 
   useEffect(() => { localStorage.setItem("iv.calibration.idx", String(idx)); }, [idx]);
-  useEffect(() => { setDraft(cur?.label ?? {}); }, [cur?.content_id, cur?.label]);
+  useEffect(() => {
+    setDraft(cur?.label ?? {});
+    setAssisted(cur?.provenance === "ai_assisted");
+    setShowExtraGroups(false);
+  }, [cur?.content_id, cur?.label, cur?.provenance]);
+  useEffect(() => { setSelected(new Set()); }, [sample, split, status]);
   useEffect(() => {
     const st = jobQ.data?.state;
     if (st && !["queued", "running", "paused", "cancelling"].includes(st)) {
@@ -133,16 +237,25 @@ export default function Calibration() {
   const save = useCallback(async (st: "confirmed" | "skipped") => {
     if (!cur) return;
     setBusy(true);
-    try { await calibrationApi.label(cur.content_id, st === "confirmed" ? draft : (cur.label ?? {}), st); refresh(); go(1); }
+    try { await calibrationApi.label(cur.content_id, st === "confirmed" ? draft : (cur.label ?? {}), st, assisted ? "ai_assisted" : "human"); refresh(); go(1); }
     catch (e) { toast("err", errMsg(e)); }
     setBusy(false);
-  }, [cur, draft, refresh, go, toast]);
+  }, [cur, draft, assisted, refresh, go, toast]);
   /** Set one attribute; choosing a person presence replaces the legacy whole-person label (the server derives it). */
   const setAttr = useCallback((key: string, v: string | undefined) => setDraft((d) => {
     const n: CalibrationLabel = { ...d, [key]: v };
     if (key === "person_presence") delete n.person;
+    if (key === "broad_domain") {
+      delete n.node;
+      const keep = new Set([...(tax.data?.attribute_groups.universal ?? []),
+        ...(tax.data?.attribute_groups[tax.data?.domain_groups[v ?? ""] ?? ""] ?? [])]);
+      for (const group of Object.values(tax.data?.attribute_groups ?? {})) {
+        for (const attribute of group) if (!keep.has(attribute)) delete n[attribute];
+      }
+      if (v === "review") n.node = "review";
+    }
     return n;
-  }), []);
+  }), [tax.data]);
   const cycle = useCallback((key: string) => {
     const values = (tax.data?.labels[key] ?? []).map((v) => v.value);
     setDraft((d) => {
@@ -162,8 +275,9 @@ export default function Calibration() {
   const acceptSelected = async () => {
     setBusy(true);
     try {
-      for (const it of list.filter((i) => selected.has(i.content_id))) await calibrationApi.label(it.content_id, predictedLabel(it), "confirmed");
-      toast("ok", `${selected.size} confirmed as predicted`); setSelected(new Set()); refresh();
+      const eligible = list.filter((i) => selected.has(i.content_id) && i.split === "calibration" && i.prediction);
+      for (const it of eligible) await calibrationApi.label(it.content_id, fromPrediction(it), "confirmed", "ai_assisted");
+      toast("ok", `${eligible.length} saved as AI-assisted`); setSelected(new Set()); refresh();
     } catch (e) { toast("err", errMsg(e)); }
     setBusy(false);
   };
@@ -183,24 +297,24 @@ export default function Calibration() {
       else if (k === "k" || k === "ArrowLeft") { e.preventDefault(); go(-1); }
       else if (k === "Enter") { e.preventDefault(); void save("confirmed"); }
       else if (k === "s") void save("skipped");
-      else if (k === "a" && cur) setDraft(predictedLabel(cur));
-      else if (k === "x" && cur) setSelected((s) => { const n = new Set(s); if (n.has(cur.content_id)) n.delete(cur.content_id); else n.add(cur.content_id); return n; });
+      else if (k === "a" && cur) copyPrediction(cur);
+      else if (k === "x" && cur && cur.split !== "holdout") setSelected((s) => { const n = new Set(s); if (n.has(cur.content_id)) n.delete(cur.content_id); else n.add(cur.content_id); return n; });
       else if (k === "?") setShowHelp(true);
-      else if (k === "t") { e.preventDefault(); setGarmentOpen((n) => n + 1); }
+      else if (k === "t" && allRows.some((row) => row.key === "garment_type")) { e.preventDefault(); setGarmentOpen((n) => n + 1); }
       else if (k === "d") setShowDetails((v) => !v);
       else if (/^[0-9]$/.test(k)) { const n = k === "0" ? "review" : nodeChoices[Number(k) - 1]; if (n) setDraft((d) => ({ ...d, node: n })); }
       else {
         const a = allRows.find((x) => x.hotkey === k);
-        if (a) { if (detailRows.includes(a)) setShowDetails(true); cycle(a.key); }
+        if (a) { if (legacy && detailRows.some((row) => row.key === a.key)) setShowDetails(true); cycle(a.key); }
       }
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [go, save, cur, cycle, nodeChoices, busy, allRows, detailRows, showErrors]);
+  }, [go, save, cur, cycle, nodeChoices, busy, allRows, detailRows, showErrors, copyPrediction, legacy]);
 
   const progress = items.data?.progress ?? {};
   const totalItems = Object.values(progress).reduce((a, b) => a + b, 0);
-  const pred = cur?.prediction;
+  const pred = currentPrediction;
   const predNode = pred ? (pred.sub ?? pred.root ?? "review") : undefined;
   const nodeName = (k?: string | null) => (k === "review" ? "Needs category review" : nodes.find((n) => n.key === k)?.name ?? k ?? "-");
   const renderAttr = (a: AttrRow) => {
@@ -212,12 +326,12 @@ export default function Calibration() {
       const g = pred?.garment_type;
       return (
         <div key={a.key} className="col" style={{ gap: 2, marginBottom: 4 }}>
-          <span><b>{a.label}</b> {kb} <span className="faint">AI: {cur.decided?.garment_type ? (cur.decided.garment_type === "uncertain" ? "uncertain" : garmentName(cur.decided.garment_type)) : "n/a"}
+          <span><b>{a.label}</b> {kb} <span className="faint">AI: {!blind && cur.decided?.garment_type ? (cur.decided.garment_type === "uncertain" ? "uncertain" : garmentName(cur.decided.garment_type)) : "n/a"}
             {g?.level === "group" ? " (category level - exact type uncertain)" : ""}{top.length ? ` (${top.map(([k, v]) => `${garmentName(k)} ${v.toFixed(2)}`).join(", ")})` : ""}</span></span>
           <GarmentTypePicker value={draft.garment_type} openSignal={garmentOpen} onChange={(k) => setDraft((d) => ({ ...d, garment_type: k }))} />
         </div>);
     }
-    const ai = cur.decided?.[a.key];
+    const ai = blind ? null : cur.decided?.[a.key];
     return (
       <div key={a.key} className="col" style={{ gap: 2, marginBottom: 4 }} title={a.hint}>
         <span><b>{a.label}</b> {kb} <span className="faint">AI: {ai == null ? "n/a" : ai === "uncertain" ? "uncertain" : valueName(a.key, ai)}{top.length ? ` (${top.map(([k, v]) => `${valueName(a.key, k)} ${v.toFixed(2)}`).join(", ")})` : ""}</span></span>
@@ -234,6 +348,7 @@ export default function Calibration() {
         <PageHead title="Classification calibration">
           <span className="muted">{fmtNum(progress.confirmed ?? 0)} confirmed, {fmtNum(progress.skipped ?? 0)} skipped of {fmtNum(totalItems)}</span>
           <div style={{ width: 140 }}><Bar done={(progress.confirmed ?? 0) + (progress.skipped ?? 0)} total={totalItems} /></div>
+          {tax.data && <button className="btn sm" onClick={() => setShowProfiles(true)}>Classification profiles</button>}
           <button className="btn sm" onClick={() => setShowMetrics(true)} disabled={!metrics.data}>Measured results</button>
           <button className={`btn sm${showErrors ? " primary" : ""}`} aria-pressed={showErrors} onClick={() => setShowErrors((v) => !v)}
             onKeyDown={(e) => { if (e.key === "Enter") e.stopPropagation(); }}>Error review</button>
@@ -247,7 +362,10 @@ export default function Calibration() {
             {" "}<button className="btn sm" onClick={reevaluate}>Re-evaluate now</button> <span className="faint">(cached evidence, no rescan; new types and values join AI scoring and your confirmed examples become references)</span></div>)}
         {!showErrors && !items.isError && <div className="toolbar">
           <label className="row" style={{ gap: 4 }}>Sample <select value={sample} onChange={(e) => { setSample(e.target.value); setIdx(0); setSp((p) => { p.set("sample", e.target.value); return p; }); }}>
-            <option value="">All</option><option value="challenge">Challenge set (28)</option><option value="random">Random sample</option><option value="manual">Added from review</option><option value="targeted">Targeted learning examples</option><option value="fresh">Fresh held-out sample</option></select></label>
+            <option value="">All</option>{Boolean(tax.data?.trial_size) && <option value="trial">Supervised trial ({tax.data?.trial_size})</option>}<option value="challenge">Boundary cases</option><option value="random">Random sample</option><option value="manual">Added from review</option><option value="targeted">Targeted learning examples</option><option value="fresh">Fresh held-out sample</option></select></label>
+          {sample === "trial" && <span className="muted">Review the trial before continuing with the other learning images.</span>}
+          <label className="row" style={{ gap: 4 }}>Split <select value={split} onChange={(e) => { setSplit(e.target.value); setIdx(0); }}>
+            <option value="">All</option><option value="calibration">Learning</option><option value="holdout">Held-out evaluation</option></select></label>
           <label className="row" style={{ gap: 4 }}>Status <select value={status} onChange={(e) => { setStatus(e.target.value); setIdx(0); }}>
             <option value="">All</option><option value="pending">Pending</option><option value="confirmed">Confirmed</option><option value="skipped">Skipped</option></select></label>
           <label className="row" style={{ gap: 4 }}>Archive <select value={archiveId ?? ""} onChange={(e) => setSp((p) => { if (e.target.value) p.set("archive", e.target.value); else p.delete("archive"); return p; })}>
@@ -256,7 +374,7 @@ export default function Calibration() {
           <span style={{ flex: 1 }} />
           {selected.size > 0 && (<>
             <b>{selected.size} selected</b>
-            <button className="btn sm" disabled={busy} onClick={acceptSelected}>Confirm as predicted</button>
+            <button className="btn sm" disabled={busy || !list.some((i) => selected.has(i.content_id) && i.split === "calibration" && i.prediction)} onClick={acceptSelected}>Save predictions as AI-assisted</button>
             <select disabled={busy} value="" onChange={(e) => e.target.value && void bulk({ node: e.target.value })} aria-label="Set destination for selected">
               <option value="">Set destination...</option>{nodeChoices.map((k) => <option key={k} value={k}>{nodeName(k)}</option>)}</select>
             <select disabled={busy} value="" onChange={(e) => { const [a, v] = e.target.value.split("="); if (a) void bulk({ [a]: v } as CalibrationLabel); }} aria-label="Set attribute for selected">
@@ -285,7 +403,7 @@ export default function Calibration() {
           {list.map((i, n) => (
             <div key={i.content_id} onClick={() => setIdx(n)} style={{ position: "relative", marginBottom: 4, cursor: "pointer", outline: n === idx ? "2px solid var(--accent)" : undefined }}>
               <img src={i.thumb_url} alt="" loading="lazy" style={{ width: "100%", height: 90, objectFit: "cover", opacity: i.status === "pending" ? 1 : 0.55 }} />
-              <input type="checkbox" checked={selected.has(i.content_id)} aria-label="Select" onClick={(e) => e.stopPropagation()}
+              <input type="checkbox" checked={selected.has(i.content_id)} aria-label="Select" disabled={i.split === "holdout"} onClick={(e) => e.stopPropagation()}
                 onChange={() => setSelected((s) => { const x = new Set(s); if (x.has(i.content_id)) x.delete(i.content_id); else x.add(i.content_id); return x; })}
                 style={{ position: "absolute", top: 2, left: 2 }} />
               <span style={{ position: "absolute", bottom: 2, left: 2 }}><Badge kind={i.status === "confirmed" ? "ok" : i.status === "skipped" ? undefined : "warn"}>{i.status === "confirmed" ? "✓" : i.status === "skipped" ? "skip" : i.split === "holdout" ? "eval" : "cal"}</Badge></span>
@@ -293,7 +411,7 @@ export default function Calibration() {
           {items.isSuccess && !list.length && <div className="empty">No items.</div>}
         </nav>
         <main style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", justifyContent: "center", background: "var(--bg3)" }}>
-          {cur ? <img key={cur.content_id} src={previewUrl(cur.content_id, 1600)} alt={`Image ${cur.content_id}`} style={{ maxWidth: "100%", maxHeight: "calc(100vh - 170px)", objectFit: "contain" }} />
+          {cur ? <img key={cur.content_id} src={cur.thumb_url} alt={`Image ${cur.content_id}`} style={{ maxWidth: "100%", maxHeight: "calc(100vh - 170px)", objectFit: "contain" }} />
             : <div className="empty">{items.isLoading ? "Loading..." : "Nothing to calibrate."}</div>}
         </main>
         {cur && (
@@ -302,7 +420,9 @@ export default function Calibration() {
               <b>#{cur.content_id}</b>
               <span><Badge>{cur.sample}</Badge> <Badge kind={cur.split === "holdout" ? "info" : undefined}>{cur.split === "holdout" ? "held-out evaluation" : "calibration example"}</Badge></span>
             </div>
-            <Link to={`/library?content=${cur.content_id}`} className="faint">Open in library</Link>
+            {cur.provenance && <div className="faint">{cur.provenance === "ai_assisted" ? "AI-assisted label" : "Human-confirmed label"}</div>}
+            {!blind && <Link to={`/library?content=${cur.content_id}`} className="faint">Open in library</Link>}
+            {blind ? <div className="notice">Predictions are hidden while you label this independent evaluation image.</div> : <>
             <h4 style={{ margin: "8px 0 2px" }}>AI prediction</h4>
             {pred ? (<>
               <div><Badge kind={pred.status === "specific" ? "ok" : pred.status === "broad" ? "info" : "warn"}>{pred.status}</Badge> {nodeName(predNode)} <span className="faint">({pred.confidence.toFixed(2)} model score)</span></div>
@@ -310,36 +430,48 @@ export default function Calibration() {
               <h4 style={{ margin: "8px 0 2px" }}>Detected</h4>
               <div className="faint">Detector: {pred.detected.people_count ?? "not run"} person(s){pred.detected.person_score != null ? ` (best ${pred.detected.person_score})` : ""}; {pred.detected.uncertain_person_boxes} uncertain box(es); {pred.detected.faces} face(s)</div>
               {pred.detected.caption && <div className="faint">Caption: "{pred.detected.caption}"</div>}
-            </>) : <div className="faint">Not evaluated yet. Use Re-evaluate.</div>}
+            </>) : <div className="faint">Use Re-evaluate to generate a prediction.</div>}</>}
+            {!legacy && <label className="col" style={{ gap: 3, marginTop: 8 }}>Broad content type
+              <select value={draft.broad_domain ?? ""} onChange={(e) => setAttr("broad_domain", e.target.value || undefined)}>
+                <option value="">Choose a content type</option>
+                {(tax.data?.labels.broad_domain ?? []).map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+              </select>
+            </label>}
             <h4 style={{ margin: "8px 0 2px" }}>Attributes <span className="faint">(AI value · your label)</span></h4>
-            {ATTRS.map(renderAttr)}
+            {rows.map(renderAttr)}
             {draft.person && !draft.person_presence && (
               <div className="faint" data-testid="legacy-person">Earlier label: <b>{draft.person === "person" ? "Whole person / model" : draft.person === "body_part" ? "Body part only" : "No person"}</b>
                 {draft.person === "person" ? " - choose Single or Multiple people above (framing was not recorded)." : ""}</div>)}
-            <div className="row" style={{ justifyContent: "space-between", marginTop: 6 }}>
+            {legacy ? <>
               <button className="btn sm ghost" onClick={() => setShowDetails((v) => !v)} aria-expanded={showDetails} data-testid="details-toggle">
-                {showDetails ? "▾" : "▸"} Photography details <span className="faint">(optional{detailRows.some((r) => draft[r.key]) ? `, ${detailRows.filter((r) => draft[r.key]).length} set` : ""})</span> <kbd>d</kbd></button>
-            </div>
-            {showDetails && (
-              <div className="col" style={{ gap: 0, paddingLeft: 6, borderLeft: "2px solid var(--line)" }} data-testid="photo-details">
-                <span className="faint" style={{ marginBottom: 4 }}>Fill in only what helps; unselected attributes are simply not labelled.</span>
-                {detailRows.map(renderAttr)}
-                {!detailRows.length && <span className="faint">No optional attributes are enabled (Settings → Photo attributes).</span>}
-              </div>)}
+                Photography details <span className="faint">(optional)</span> <kbd>d</kbd>
+              </button>
+              {showDetails && <div className="col" data-testid="photo-details">{contextRows.map(renderAttr)}</div>}
+            </> : contextRows.length > 0 && <section aria-label={contextGroup ? GROUP_NAMES[contextGroup] : undefined}>
+              <h4 style={{ margin: "8px 0 2px" }}>{contextGroup && GROUP_NAMES[contextGroup]}</h4>
+              {contextRows.map(renderAttr)}
+              {contextGroup === "digital" && pred?.detected.ocr_excerpt && <details><summary>Cached OCR evidence</summary>
+                <div className="faint" style={{ whiteSpace: "pre-wrap" }}>{pred.detected.ocr_excerpt}</div></details>}
+            </section>}
+            {!legacy && additionalKeys.length > 0 && <>
+              <button className="btn sm ghost" onClick={() => setShowExtraGroups((value) => !value)} aria-expanded={showExtraGroups}>
+                Additional attributes
+              </button>
+              {showExtraGroups && [...new Set(additionalKeys)].map((key) => renderAttr(rowFor(key)))}
+            </>}
+            {customRows.length > 0 && <details><summary>Custom attributes</summary>{customRows.map(renderAttr)}</details>}
             <h4 style={{ margin: "8px 0 2px" }}>Organizational destination</h4>
-            <div className="row" style={{ flexWrap: "wrap", gap: 3 }}>
-              {nodeChoices.map((k, n) => (
-                <button key={k} className={`btn sm${draft.node === k ? " primary" : ""}`} style={tax.data?.nodes.find((x) => x.key === k)?.parent ? { marginLeft: 10 } : undefined}
-                  onClick={() => setDraft((d) => ({ ...d, node: d.node === k ? undefined : k }))}>
-                  <kbd>{k === "review" ? 0 : n + 1}</kbd> {nodeName(k)}</button>))}
-            </div>
-            <div className="faint" style={{ marginTop: 4 }}>Now: <b>{cur.destination.rel_dir ?? "-"}</b>{cur.destination.reason ? ` (${cur.destination.reason})` : ""}</div>
+            <select aria-label="Organizational destination" value={draft.node ?? ""} onChange={(e) => setAttr("node", e.target.value || undefined)}>
+              <option value="">Choose a destination</option>
+              {nodeChoices.map((k) => <option key={k} value={k}>{nodeName(k)}</option>)}
+            </select>
+            {!blind && <div className="faint" style={{ marginTop: 4 }}>Now: <b>{cur.destination.rel_dir ?? "-"}</b>{cur.destination.reason ? ` (${cur.destination.reason})` : ""}</div>}
             {draft.node && <div className="faint">With your label: <b>{folderFor(tax.data, draft.node, fallback)}</b></div>}
             {pred && Object.keys(pred.exclusions).length > 0 && (<>
               <h4 style={{ margin: "8px 0 2px" }}>Exclusion reasons</h4>
               {Object.entries(pred.exclusions).map(([k, v]) => <div key={k} className="faint"><b>{nodeName(k)}</b>: {v.join("; ")}</div>)}
             </>)}
-            {cur.categories.length > 0 && (<>
+            {!blind && cur.categories.length > 0 && (<>
               <h4 style={{ margin: "8px 0 2px" }}>Custom category rules (descriptive)</h4>
               {cur.categories.map((c) => <div key={c.category_id} className="faint">{c.name}: <Badge kind={c.decision === "strong" || c.decision === "possible" ? "ok" : c.decision === "review" ? "warn" : undefined}>{c.decision}</Badge>
                 {c.hard_reasons.length > 0 && <> {reasonText(c.hard_reasons)}</>}</div>)}
@@ -347,8 +479,11 @@ export default function Calibration() {
             <label className="col" style={{ gap: 2, marginTop: 6 }}>Note
               <input value={draft.note ?? ""} onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))} placeholder="Uncertainty, e.g. brand provenance unknown" /></label>
             <div className="row" style={{ gap: 4, marginTop: 8, flexWrap: "wrap" }}>
-              <button className="btn sm" onClick={() => setDraft(predictedLabel(cur))}>Use AI prediction <kbd>a</kbd></button>
-              <button className="btn sm primary" disabled={busy} onClick={() => void save("confirmed")}>Confirm and next <kbd>Enter</kbd></button>
+              {cur.split !== "holdout" && pred && <button className="btn sm" onClick={() => copyPrediction(cur)}>Use AI prediction <kbd>a</kbd></button>}
+              {assisted && <button className="btn sm" onClick={() => { setAssisted(false); setDraft({}); }}>Start manual label</button>}
+              <button className="btn sm primary" disabled={busy} onClick={() => void save("confirmed")}>
+                {assisted ? "Save AI-assisted and next" : "Confirm and next"} <kbd>Enter</kbd>
+              </button>
               <button className="btn sm" disabled={busy} onClick={() => void save("skipped")}>Skip <kbd>s</kbd></button>
             </div>
             <div className="faint" style={{ marginTop: 6 }}>Leave an attribute unselected when unsure. Labels describe what is visible; they never establish brand ownership.</div>
@@ -361,6 +496,10 @@ export default function Calibration() {
           </dl>
         </Dialog>)}
       </>}
+      {showProfiles && tax.data && <ProfileDialog tax={tax.data} close={() => setShowProfiles(false)} saved={() => {
+        void qc.invalidateQueries({ queryKey: ["taxonomy"] });
+        toast("ok", "Profiles saved. Re-evaluate to apply them to the library.");
+      }} />}
       {showMetrics && metrics.data && <MetricsDialog m={metrics.data} onClose={() => setShowMetrics(false)} />}
     </div>
   );

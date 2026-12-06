@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useState, type ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { ApiError, api } from "../api/client";
 import type { FsBrowse } from "../api/types";
@@ -98,6 +98,7 @@ export function Sparkline({ data, max, color = "var(--accent)", w = 120, h = 28 
 }
 
 export function Dialog({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+  const titleId = useId();
   useEffect(() => {
     const h = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); } };
     window.addEventListener("keydown", h, true);
@@ -105,8 +106,8 @@ export function Dialog({ title, onClose, children, footer, wide }: { title: stri
   }, [onClose]);
   return (
     <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className={`dialog ${wide ? "wide" : ""}`} role="dialog" aria-modal="true">
-        <div className="dh"><span className="grow">{title}</span><button className="btn ghost sm" onClick={onClose} aria-label="Close"><X size={14} /></button></div>
+      <div className={`dialog ${wide ? "wide" : ""}`} role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <div className="dh"><span className="grow" id={titleId}>{title}</span><button className="btn ghost sm" onClick={onClose} aria-label="Close"><X size={14} /></button></div>
         <div className="db">{children}</div>
         {footer && <div className="df">{footer}</div>}
       </div>

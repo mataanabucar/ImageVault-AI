@@ -356,7 +356,8 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
         elif candidates:
             primary = candidates[0]["category_id"]
             top = candidates[0]
-            if len(candidates) > 1 and _rank(candidates[1], meta[candidates[1]["category_id"]])[:3] \
+            if basis != "hierarchy" and len(candidates) > 1 \
+                    and _rank(candidates[1], meta[candidates[1]["category_id"]])[:3] \
                     == _rank(top, meta[primary])[:3]:
                 conflict = True                         # decided by score / id only
             how = "user-confirmed" if (top["source"] == "user" or top["state"] == "confirmed") \
@@ -369,6 +370,11 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
             else:
                 children = [r for r in candidates if meta[r["category_id"]]["parent_id"] == primary]
                 sub = children[0]["category_id"] if children else None
+        if basis == "hierarchy" and candidates and reason != "manual override":
+            chain = {primary, sub, meta[primary]["parent_id"]}
+            best_rank = _rank(candidates[0], meta[primary])[:3]
+            conflict = any(r["category_id"] not in chain
+                           and _rank(r, meta[r["category_id"]])[:3] == best_rank for r in candidates[1:])
         tags, seen = [], set()
         for r in user_tags.get(cid, []):
             if r["tag_key"] not in seen:
