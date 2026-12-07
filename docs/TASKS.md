@@ -7,6 +7,7 @@
 - M3 organizational categories and mappings feed managed archive plans.
 - M4 projects, workspace navigation and the Review center are integrated and browser-tested.
 - Universal classification, context-sensitive calibration and cloud-only source protection are in the isolated preview. The 18-image supervised trial and [general-purpose acceptance results](GENERAL-ACCEPTANCE-RESULTS-v0.4.0.md) are ready for review.
+- Reference learning and organizational correctness (Dec 7, 2026): confirmed destinations are authoritative everywhere, explicit Unknown / Not applicable label states, a verified broad-domain learning stage, positive-only correction suggestions and learning diagnostics. The configuration is frozen for the independent held-out evaluation. See [reference learning](REFERENCE-LEARNING-v0.4.0.md).
 - Production promotion is pending explicit acceptance. See docs/RELEASE-v0.4.0.md for validation and limits.
 
 ## Status (release 0.3.0)

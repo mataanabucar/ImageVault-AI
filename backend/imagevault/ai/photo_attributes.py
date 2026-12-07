@@ -374,18 +374,19 @@ def decided(result_attrs: dict, keys) -> dict[str, tuple[str, float]]:
     return out
 
 
-def write_auto(conn, ids: list[int], results: list[dict], keys, now: str) -> None:
-    """Replace this chunk's automatic rows (user rows are kept)."""
+def write_auto(conn, ids: list[int], results: list[dict], keys, now: str, suppress=frozenset()) -> None:
+    """Replace this chunk's automatic rows (user rows are kept). ``suppress`` = (content_id, attribute) pairs a
+    reviewer marked unknown / not applicable: no automatic value is stored for them."""
     js = json.dumps(ids)
     conn.execute("DELETE FROM content_photo_attributes WHERE source='auto' "
                  "AND content_id IN (SELECT value FROM json_each(?))", (js,))
     conn.executemany("""INSERT INTO content_photo_attributes(content_id,attribute_key,value_key,source,confidence,
                         updated_at) VALUES (?,?,?,'auto',?,?) ON CONFLICT(content_id,attribute_key) DO NOTHING""",
                      [(cid, a, v, c, now) for cid, r in zip(ids, results)
-                      for a, (v, c) in decided(r["attributes"], keys).items()])
+                      for a, (v, c) in decided(r["attributes"], keys).items() if (cid, a) not in suppress])
 
 
-def sync_manual(conn, cid: int, label: dict | None, now: str) -> None:
+def sync_manual(conn, cid: int, label: dict | None, now: str, suppress=frozenset()) -> None:
     """Confirmed attribute labels are manual rows; attributes without a label fall back to the stored automatic
     decision of the last evaluation."""
     keys = [r[0] for r in conn.execute("SELECT key FROM photo_attributes")]
@@ -395,7 +396,10 @@ def sync_manual(conn, cid: int, label: dict | None, now: str) -> None:
                         updated_at) VALUES (?,?,?,'user',NULL,?) ON CONFLICT(content_id,attribute_key) DO UPDATE SET
                         value_key=excluded.value_key, source='user', confidence=NULL, updated_at=excluded.updated_at""",
                      [(cid, k, label[k], now) for k in keys if label.get(k)])
-    missing = [k for k in keys if not label.get(k)]
+    if suppress:
+        conn.execute("DELETE FROM content_photo_attributes WHERE content_id=? AND attribute_key IN "
+                     "(SELECT value FROM json_each(?))", (cid, json.dumps(sorted(suppress))))
+    missing = [k for k in keys if not label.get(k) and k not in suppress]
     row = conn.execute("SELECT json_extract(result_json,'$.attributes') FROM hierarchy_results WHERE content_id=?",
                        (cid,)).fetchone()
     if missing and row and row[0]:

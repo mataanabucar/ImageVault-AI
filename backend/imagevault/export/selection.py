@@ -222,11 +222,22 @@ def check_indexed_file(row, full_hash=False):
 
 
 def categories(conn, key):
-    return [r[0] for r in conn.execute("""
-        SELECT c.name FROM content_categories a JOIN categories c ON c.id=a.category_id
+    """Category names for the category / custom layouts. Taxonomy rows follow the same human hierarchy decisions
+    as ``organization.resolve`` (ai/manual_decisions.py): e.g. a confirmed Needs category review keeps an
+    automatic taxonomy prediction from naming the folder."""
+    from ..ai import manual_decisions as MD
+    rows = conn.execute("""
+        SELECT c.name,c.kind,c.description,(a.source='user' OR a.state='confirmed') FROM content_categories a
+        JOIN categories c ON c.id=a.category_id
         WHERE a.content_id=? AND a.state<>'rejected' AND c.enabled=1
         ORDER BY (a.source='user') DESC,(a.state='confirmed') DESC, a.score DESC,c.name,c.id
-    """, (key,))]
+    """, (key,)).fetchall()
+    decision = MD.load(conn, [key]).get(key)
+    if decision is None:
+        return [r[0] for r in rows]
+    tree = MD.parents(conn)
+    return [r[0] for r in rows                       # automatic taxonomy rows only; manual rows always count
+            if r[3] or MD.allowed(decision, MD.node_key({"kind": r[1], "description": r[2]}), tree)]
 
 
 def person(conn, key):

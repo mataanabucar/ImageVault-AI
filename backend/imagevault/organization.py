@@ -214,7 +214,7 @@ def _template_needs(template: str) -> set[str]:
 
 def _category_meta(conn) -> dict[int, dict]:
     return {r["id"]: dict(r) for r in conn.execute(
-        "SELECT id,name,kind,enabled,organizational,priority,parent_id FROM categories")}
+        "SELECT id,name,kind,enabled,organizational,priority,parent_id,description FROM categories")}
 
 
 def _eligible(meta: dict | None, basis: str | None = None) -> bool:
@@ -263,7 +263,8 @@ def _rank(row, meta) -> tuple:
 
 
 def resolve(conn, content_ids, archive=None, *, file_ids: dict[int, int] | None = None,
-            assume: tuple[int, dict[int, str | None]] | None = None, basis: str | None = None) -> dict[int, dict]:
+            assume: tuple[int, dict[int, str | None]] | None = None, basis: str | None = None,
+            automatic: bool = False) -> dict[int, dict]:
     """``{content_id: {primary_id, primary_name, sub_id, sub_name, tags: [{tag, source}], rel_dir, reason,
     conflict, file_id, file_name}}``.
 
@@ -271,7 +272,12 @@ def resolve(conn, content_ids, archive=None, *, file_ids: dict[int, int] | None 
     (manual-confirmed before AI, strong before possible) -> score -> category id -> archive fallback.
     Rejected assignments, system, disabled and non-organizational categories never decide a folder.
     ``assume=(category_id, {content_id: 'strong'|'possible'|None})`` evaluates a hypothetical automatic
-    assignment of one category (preview); manual rows of that category are kept. Batched per chunk."""
+    assignment of one category (preview); manual rows of that category are kept. Batched per chunk.
+
+    Human hierarchy decisions (confirmed calibration labels, ``ai/manual_decisions.py``) are authoritative for
+    taxonomy nodes: a confirmed subcategory, a fixed broad folder (no inferred child), a broad folder that permits
+    inference, or Needs category review (fallback folder). ``automatic=True`` resolves the automatic prediction
+    alone (``hierarchy_results`` + automatic category rows; no overrides or manual decisions) for comparison."""
     ids = list(dict.fromkeys(int(i) for i in content_ids))
     if not ids:
         return {}
@@ -282,14 +288,24 @@ def resolve(conn, content_ids, archive=None, *, file_ids: dict[int, int] | None 
     out: dict[int, dict] = {}
     for start in range(0, len(ids), _CHUNK):
         chunk = ids[start:start + _CHUNK]
-        out.update(_resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basis))
+        out.update(_resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basis, automatic))
     return out
 
 
-def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basis="categories") -> dict[int, dict]:
+def _manual(row) -> bool:
+    return row["source"] == "user" or row["state"] in ("confirmed", "rejected")
+
+
+def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basis="categories",
+                   automatic=False) -> dict[int, dict]:
+    from .ai import manual_decisions as MD
     marks = ",".join("?" * len(chunk))
-    overrides = {r["content_id"]: r for r in conn.execute(
+    overrides = {} if automatic else {r["content_id"]: r for r in conn.execute(
         f"SELECT * FROM content_organization WHERE content_id IN ({marks})", chunk)}
+    keys = {cid: MD.node_key(m) for cid, m in meta.items()}
+    by_key = {k: cid for cid, k in keys.items() if k}
+    parents = {k: keys.get(meta[cid]["parent_id"]) for cid, k in keys.items() if k}
+    decisions = {} if automatic else MD.load(conn, chunk)
     assigned: dict[int, list] = {}
     for r in conn.execute(f"""
             SELECT cc.content_id,cc.category_id,cc.score,cc.source,cc.state,ev.decision
@@ -299,7 +315,17 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
         if assume is not None and r["category_id"] == assume[0] and r["content_id"] in assume[1] \
                 and not (r["source"] == "user" or r["state"] == "confirmed"):
             continue                                   # replaced by the hypothetical decision below
+        if automatic and (_manual(r) or keys.get(r["category_id"])):
+            continue                                   # automatic view: AI rows only; taxonomy from hierarchy_results
         assigned.setdefault(r["content_id"], []).append(dict(r))
+    if automatic:
+        for r in conn.execute(f"""SELECT content_id,root_key,sub_key,confidence FROM hierarchy_results
+                                  WHERE content_id IN ({marks})""", chunk):
+            for key in (r["root_key"], r["sub_key"]):
+                if key in by_key:
+                    assigned.setdefault(r["content_id"], []).append(
+                        {"content_id": r["content_id"], "category_id": by_key[key], "score": r["confidence"],
+                         "source": "hier", "state": "auto", "decision": None})
     if assume is not None:
         manual_rows = {(r["content_id"]) for r in conn.execute(
             f"""SELECT content_id FROM content_categories WHERE category_id=? AND content_id IN ({marks})
@@ -342,8 +368,10 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
             f"SELECT content_id,status,reason FROM hierarchy_results WHERE content_id IN ({marks})", chunk)}
     out = {}
     for cid in chunk:
+        decision = decisions.get(cid)
         rows = [r for r in assigned.get(cid, []) if meta.get(r["category_id"]) and meta[r["category_id"]]["enabled"]
-                and meta[r["category_id"]]["kind"] != "system"]
+                and meta[r["category_id"]]["kind"] != "system"
+                and (_manual(r) or MD.allowed(decision, keys.get(r["category_id"]), parents))]
         candidates = sorted((r for r in rows if _eligible(meta[r["category_id"]], basis)),
                             key=lambda r: _rank(r, meta[r["category_id"]]))
         primary = sub = None
@@ -367,6 +395,8 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
             wanted_sub = override["subcategory_id"] if override is not None and reason == "manual override" else None
             if wanted_sub is not None and _eligible(meta.get(wanted_sub)) and meta[wanted_sub]["parent_id"] == primary:
                 sub = wanted_sub
+            elif reason == "manual override":
+                sub = None                             # a manual broad destination is fixed: no inferred child
             else:
                 children = [r for r in candidates if meta[r["category_id"]]["parent_id"] == primary]
                 sub = children[0]["category_id"] if children else None
@@ -402,14 +432,19 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
                 rel_dir = render_template(DEFAULT_TEMPLATE, values)
         if basis == "hierarchy" and primary is not None and reason != "manual override":
             h = hier.get(cid)
-            if candidates and (candidates[0]["source"] == "user" or candidates[0]["state"] == "confirmed"):
+            if decision is not None and keys.get(primary):
+                inferred = sub is not None and decision["node"] != keys.get(sub)
+                reason = MD.reason(decision, inferred)
+            elif candidates and (candidates[0]["source"] == "user" or candidates[0]["state"] == "confirmed"):
                 reason = "hierarchy: confirmed by you"
             elif h is not None:
                 reason = f"hierarchy {h['status']}: {h['reason']}"
         if not rel_dir:
             if primary is None:
                 h = hier.get(cid) if basis == "hierarchy" else None
-                if h is None:
+                if basis == "hierarchy" and decision is not None and decision["node"] == "review":
+                    reason = "fallback: " + MD.reason(decision, False)
+                elif h is None:
                     reason = ("fallback: not evaluated by the hierarchy" if basis == "hierarchy"
                               else "fallback: no organizational category assigned")
                 else:
@@ -418,6 +453,8 @@ def _resolve_chunk(conn, chunk, meta, mappings, fallback, file_ids, assume, basi
         out[cid] = {"content_id": cid, "primary_id": primary, "primary_name": values["primary"] or None,
                     "sub_id": sub, "sub_name": values["sub"] or None, "tags": tags, "rel_dir": rel_dir,
                     "reason": reason, "conflict": conflict, "basis": basis,
+                    "manual_decision": ({"node": decision["node"], "scope": decision["scope"]}
+                                        if decision is not None and basis == "hierarchy" else None),
                     "override": ({"primary_category_id": override["primary_category_id"],
                                   "subcategory_id": override["subcategory_id"]} if override is not None else None),
                     "file_id": frow["file_id"] if frow is not None else None,

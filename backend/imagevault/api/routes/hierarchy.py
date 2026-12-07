@@ -246,6 +246,54 @@ def calibration_fresh_holdout(body: FreshIn, conn: sqlite3.Connection = Depends(
     return CR.seed_fresh_holdout(conn, body.size, body.seed)
 
 
+
+class SuggestionDecisionIn(BaseModel):
+    action: Literal["approve", "dismiss"]
+    node: Optional[str] = None
+
+
+@router.get("/calibration/learning-diagnostics")
+def learning_diagnostics(conn: sqlite3.Connection = Depends(get_conn)):
+    """Reference participation, broad-stage effects, manual overrides and learning-set agreement history."""
+    from ...ai import calibration_review as CR
+    return CR.learning_diagnostics(conn)
+
+
+@router.get("/calibration/correction-suggestions")
+def correction_suggestions(min_sim: float = Query(0.90, ge=0.80, le=0.99), limit: int = Query(100, ge=1, le=500),
+                           conn: sqlite3.Connection = Depends(get_conn)):
+    """Positive-only matching (experimental): unlabelled images very close to a verified example but organized
+    differently. Review aid only - nothing changes until a suggestion is approved."""
+    from ...ai import calibration_review as CR
+    try:
+        return CR.correction_suggestions(conn, min_sim=min_sim, limit=limit)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@router.post("/calibration/correction-suggestions/{content_id}")
+def decide_correction(content_id: int, body: SuggestionDecisionIn, conn: sqlite3.Connection = Depends(get_conn)):
+    from ...ai import calibration_review as CR
+    if body.node is not None and body.node != "review" and body.node not in H.NODES:
+        raise HTTPException(422, "unknown destination")
+    try:
+        return CR.decide_suggestion(conn, content_id, body.action, body.node)
+    except KeyError:
+        raise HTTPException(404, "content not found") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/calibration/learning-freeze")
+def learning_freeze(conn: sqlite3.Connection = Depends(get_conn)):
+    """Record the learning configuration + learning-label digest used for the independent evaluation."""
+    from ...ai import calibration_review as CR
+    try:
+        return CR.freeze_learning(conn)
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
 # ----------------------------------------------------------------------------- garment taxonomy
 class GarmentIn(BaseModel):
     name: str

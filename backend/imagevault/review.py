@@ -92,7 +92,8 @@ def _hierarchy_kind(status: str) -> str:
                h.status AS sub, h.content_id AS tb1, 0 AS tb2
         FROM hierarchy_results h WHERE h.status='{status}'
           AND NOT EXISTS (SELECT 1 FROM content_categories a JOIN categories t ON t.id=a.category_id
-                          WHERE a.content_id=h.content_id AND t.kind='taxonomy' AND a.source='user')"""
+                          WHERE a.content_id=h.content_id AND t.kind='taxonomy' AND a.source='user'
+                            AND a.state='confirmed')"""
 
 
 def reason_text(raw) -> str:

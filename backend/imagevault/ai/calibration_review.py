@@ -191,7 +191,8 @@ def review(conn, *, split: str | None = None, sample: str | None = None, attribu
         for a, v in lab.items():
             ref_counts.setdefault(a, {}).setdefault(v, 0)
             ref_counts[a][v] += 1
-    unsure, gpm = label_only(conn), gparents(conn)
+    from .manual_decisions import UNKNOWN_VALUES
+    unsure, gpm = label_only(conn) | UNKNOWN_VALUES, gparents(conn)
     digest = H.current_digest(conn)
     items, summary = [], {"items": 0, "with_errors": 0, "by_attribute": {}, "by_node": {}, "by_cause": {}}
     for r in rows:
@@ -335,3 +336,198 @@ def seed_fresh_holdout(conn, size: int = 30, seed: int | None = None) -> dict:
                             VALUES (?,'fresh','holdout',?,'pending',?)""",
                          [(c, pos + i + 1, now) for i, c in enumerate(pick)])
     return {"added": len(pick), "fresh_total": have + len(pick)}
+
+
+# ----------------------------------------------------------------------------- learning diagnostics (v0.4.0)
+SUGGEST_MIN_SIM = 0.90      # experimental positive-only cutoff (Dec 7 mask audit); a review aid, never automatic
+DISMISSED_KEY = "correction_suggestions_dismissed"
+FROZEN_KEY = "hierarchy_learning_frozen"
+
+
+def _destination_key(res: dict | None) -> str:
+    if not res:
+        return "review"
+    return res.get("sub") or res.get("root") or "review"
+
+
+def learning_diagnostics(conn) -> dict:
+    """What the human-verified examples do: which are eligible, which contributed to the current evaluation and
+    which are excluded (and why); what the broad stage learned; where saved manual decisions differ from the
+    automatic prediction; agreement history. Reads stored results (no re-evaluation)."""
+    from .manual_decisions import UNKNOWN_VALUES
+    from .service import _cache_get
+    st = H.state(conn) or {}
+    profile = D.load_profile(conn)
+    current = H.current_digest(conn)
+    rows = conn.execute("SELECT content_id, split, status, label_json FROM calibration_items").fetchall()
+    have_emb = {r[0] for r in conn.execute("SELECT content_id FROM embeddings")}
+    contributing = set(st.get("reference_contributing") or [])
+    learning_on = "reference_learning" in profile["rules"] or profile["legacy_fashion"]
+    excluded, eligible, human = [], [], 0
+    split_counts = {"holdout_pending": 0, "holdout_confirmed": 0, "learning_pending": 0, "learning_skipped": 0}
+    states = {}
+    for cid, split, status, raw in rows:
+        label = json.loads(raw) if raw else {}
+        if split == "holdout":
+            split_counts["holdout_confirmed" if status == "confirmed" else "holdout_pending"] += 1
+            continue
+        if status != "confirmed" or not raw:
+            split_counts["learning_skipped" if status == "skipped" else "learning_pending"] += 1
+            continue
+        for field, state in (label.get("_field_states") or {}).items():
+            states.setdefault(field, {}).setdefault(state, 0)
+            states[field][state] += 1
+        for field, value in label.items():
+            if isinstance(value, str) and (field, value) in UNKNOWN_VALUES:
+                states.setdefault(field, {}).setdefault("unknown", 0)
+                states[field]["unknown"] += 1
+        if label.get("_provenance") == "ai_assisted":
+            excluded.append({"content_id": cid, "reason": "AI-assisted label (never a learning example)"})
+            continue
+        human += 1
+        if cid not in have_emb:
+            excluded.append({"content_id": cid, "reason": "no cached image embedding"})
+            continue
+        eligible.append(cid)
+        if learning_on and cid not in contributing:
+            excluded.append({"content_id": cid, "reason": "eligible; no contrasting example in its domain and "
+                                                          "not close enough to change a broad domain"})
+    if not learning_on:
+        excluded.append({"content_id": None, "reason": "reference learning is off in the classification profile"})
+    res = {r[0]: json.loads(r[1]) for r in conn.execute("SELECT content_id, result_json FROM hierarchy_results")}
+    broad = [{"content_id": cid, "domain": r["learning"]["broad"]["domain"],
+              "similarity": r["learning"]["broad"]["similarity"], "margin": r["learning"]["broad"]["margin"],
+              "examples": r["learning"]["broad"]["examples"], "destination": _destination_key(r),
+              "zero_shot_domain": r["learning"]["broad"].get("zero_shot_domain")}
+             for cid, r in res.items() if (r.get("learning") or {}).get("broad", {}).get("changed")]
+    reinforced = sum(1 for r in res.values() if (r.get("learning") or {}).get("broad")
+                     and not r["learning"]["broad"].get("changed"))
+    broad.sort(key=lambda b: -b["similarity"])
+    by_domain: dict[str, int] = {}
+    for b in broad:
+        by_domain[b["domain"]] = by_domain.get(b["domain"], 0) + 1
+    # saved manual decisions vs the automatic prediction
+    from .. import organization as org
+    decided = [r[0] for r in conn.execute("""SELECT content_id FROM calibration_items WHERE status='confirmed'
+                                              AND json_extract(label_json,'$.node') IS NOT NULL""")]
+    eff = org.resolve(conn, decided, basis="hierarchy") if decided else {}
+    auto = org.resolve(conn, decided, basis="hierarchy", automatic=True) if decided else {}
+    from . import manual_decisions as MD
+    prov = {cid: d["provenance"] for cid, d in MD.load(conn, decided).items()}
+    overrides = [{"content_id": cid, "decision": eff[cid].get("manual_decision"), "provenance": prov.get(cid, "human"),
+                  "automatic": auto[cid]["rel_dir"], "effective": eff[cid]["rel_dir"], "reason": eff[cid]["reason"]}
+                 for cid in decided if cid in eff and eff[cid]["rel_dir"] != auto[cid]["rel_dir"]]
+    frozen = _cache_get(conn, FROZEN_KEY)
+    return {
+        "evaluation": {"digest": st.get("digest"), "current_digest": current, "stale": st.get("digest") != current,
+                       "evaluated_at": st.get("evaluated_at"), "counts": st.get("counts")},
+        "profile": {"selected": profile["selected"], "legacy_fashion": profile["legacy_fashion"],
+                    "reference_learning": learning_on},
+        "config": {**H.learning_config(), "knn_scale": H.KNN_SCALE, "knn_top": H.KNN_TOP,
+                   "full_weight_at": H.KNN_FULL_WEIGHT_AT},
+        "references": {"human_verified": human, "eligible": len(eligible), "contributing": len(contributing & set(eligible)),
+                       "contributing_ids": sorted(contributing & set(eligible)), "excluded": excluded,
+                       "ai_assisted": sum(1 for e in excluded if e["reason"].startswith("AI-assisted")),
+                       **split_counts},
+        "field_states": states,
+        "broad_stage": {"enabled": H.BROAD_LEARNING and not profile["legacy_fashion"], "adjusted": len(broad), "reinforced": reinforced,
+                        "by_domain": by_domain, "items": broad[:200]},
+        "manual_overrides": overrides,
+        "learning_set": st.get("learning_set") or H.learning_agreement(conn),
+        "history": _cache_get(conn, H.HISTORY_KEY) or [],
+        "frozen": frozen,
+        "frozen_matches": bool(frozen) and frozen.get("config") == H.learning_config()
+                          and frozen.get("labels_digest") == H._labels_digest(H._label_rows(conn, "calibration")),
+        "independent_evaluation": {"holdout": split_counts["holdout_pending"] + split_counts["holdout_confirmed"],
+                                   "labelled": split_counts["holdout_confirmed"],
+                                   "url": "/calibration?sample=random&split=holdout"},
+        "note": "Learning-set agreement is measured on the examples themselves (leave-one-out): a development "
+                "figure, not library accuracy. Saved manual decisions change the effective destination only; "
+                "they are listed separately from automatic improvements.",
+    }
+
+
+def correction_suggestions(conn, *, min_sim: float = SUGGEST_MIN_SIM, limit: int = 100) -> dict:
+    """Positive-only matching for review (never applied automatically): unlabelled images whose closest
+    human-verified example (cosine >= ``min_sim``) is organized differently from the image's current automatic
+    destination. ``person_mask`` = an automatic person-versus-mask conflict next to a confirmed mask; the
+    person detection is never overridden - a human decides. Held-out and other calibration items are excluded."""
+    from .service import _cache_get, iter_embeddings
+    model = H.state(conn)["model"] if H.state(conn) else None
+    if model is None:
+        raise RuntimeError("Evaluate the hierarchy first")
+    ids, ref, labels = _learning(conn, model)
+    labels = {cid: lab for cid, lab in labels.items() if lab.get("node")}
+    keep = [i for i, cid in enumerate(ids) if cid in labels]
+    ids, ref = [ids[i] for i in keep], ref[keep] if keep else ref
+    if not ids:
+        return {"items": [], "min_sim": min_sim, "experimental": True}
+    skip = {r[0] for r in conn.execute("SELECT content_id FROM calibration_items")}
+    skip |= set(_cache_get(conn, DISMISSED_KEY) or [])
+    best: dict[int, tuple[float, int]] = {}
+    for cids, mat in iter_embeddings(conn, chunk=1024):
+        sim = _unit(np.asarray(mat, np.float32)) @ ref.T
+        j = sim.argmax(axis=1)
+        for k, cid in enumerate(int(x) for x in cids):
+            if cid not in skip and sim[k, j[k]] >= min_sim:
+                best[cid] = (float(sim[k, j[k]]), ids[j[k]])
+    res = {r[0]: json.loads(r[1]) for r in conn.execute(
+        "SELECT content_id, result_json FROM hierarchy_results WHERE content_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(list(best)),))}
+    out = []
+    for cid, (sim, rid) in best.items():
+        r = res.get(cid)
+        node = labels[rid]["node"]
+        current = _destination_key(r)
+        if current == node:
+            continue
+        reason = (r or {}).get("reason", "")
+        kind = ("person_mask" if node == "art/templates" and current == "review" and "Conflicting person" in reason
+                else "review" if current == "review" else "different_destination")
+        out.append({"content_id": cid, "kind": kind, "similarity": round(sim, 4), "current": current,
+                    "current_reason": reason, "suggested": node,
+                    "suggested_broad": labels[rid].get("broad_domain") or _root_of(node),
+                    "reference": rid, "reference_note": labels[rid].get("note"),
+                    "thumb_url": f"/api/thumbs/{cid}", "reference_thumb_url": f"/api/thumbs/{rid}"})
+    order = {"person_mask": 0, "review": 1, "different_destination": 2}
+    out.sort(key=lambda x: (order[x["kind"]], -x["similarity"]))
+    counts = {k: sum(1 for o in out if o["kind"] == k) for k in order}
+    return {"items": out[:limit], "total": len(out), "counts": counts, "min_sim": min_sim, "experimental": True,
+            "note": "Suggestions need approval. Approving saves an AI-assisted destination (it never teaches); "
+                    "a person detection is never overridden automatically."}
+
+
+def decide_suggestion(conn, content_id: int, action: str, node: str | None = None) -> dict:
+    """approve -> an AI-assisted confirmed destination for this image (manual 'calibration' item; excluded from
+    learning and accuracy); dismiss -> hidden from future suggestions."""
+    from .service import _cache_get, _cache_put
+    if action == "dismiss":
+        with transaction(conn):
+            dismissed = set(_cache_get(conn, DISMISSED_KEY) or []) | {int(content_id)}
+            _cache_put(conn, DISMISSED_KEY, sorted(dismissed))
+        return {"dismissed": int(content_id)}
+    if action != "approve" or not node:
+        raise ValueError("approve needs a destination node; or dismiss")
+    row = conn.execute("SELECT split, status FROM calibration_items WHERE content_id=?", (content_id,)).fetchone()
+    if row is not None:
+        raise ValueError("This image is already in the calibration set; label it there")
+    label = {"node": node}
+    if node in H.NODES:
+        root = H.NODES[node].parent or node
+        label["broad_domain"] = "fashion" if root in D.FASHION_ROOTS else root
+    H.save_label(conn, [int(content_id)], label, provenance="ai_assisted")
+    return {"approved": int(content_id), "node": node, "provenance": "ai_assisted"}
+
+
+def freeze_learning(conn) -> dict:
+    """Record the learning configuration and the learning-label digest used for the independent evaluation."""
+    from .service import _cache_put
+    st = H.state(conn) or {}
+    if st.get("digest") != H.current_digest(conn):
+        raise RuntimeError("Re-evaluate before freezing: the stored evaluation is out of date")
+    value = {"frozen_at": utcnow(), "config": H.learning_config(), "digest": st["digest"],
+             "labels_digest": H._labels_digest(H._label_rows(conn, "calibration")),
+             "references": st.get("reference_examples"), "learning_set": st.get("learning_set")}
+    with transaction(conn):
+        _cache_put(conn, FROZEN_KEY, value)
+    return value

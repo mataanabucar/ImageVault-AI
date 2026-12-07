@@ -34,6 +34,7 @@ import numpy as np
 
 from ..db.database import transaction, utcnow
 from . import domains as D
+from . import manual_decisions as MD
 
 HIERARCHY_VERSION = 5
 SUB_MIN = 0.60            # a specific child needs this confidence
@@ -48,6 +49,21 @@ KNN_TOP = 3
 KNN_FULL_WEIGHT_AT = 12   # examples per attribute for full calibration weight
 DETAIL_FOCUS_FULL = 0.5   # body / detail focus at which a partial body counts fully as a body / detail crop
 LAYOUT_SEAM_MIN = 0.75    # a multi-photo layout (collage) needs a full-length panel seam (ai/layout.py)
+# Reference learning (confirmed calibration-split examples; held-out labels never teach). Frozen configuration
+# of the December 7, 2026 learning review (docs/REFERENCE-LEARNING-v0.4.0.md); evaluated alternatives are kept
+# switchable for diagnostics. Universal profiles only; the legacy fashion profile keeps its original learning.
+KNN_MIN_SIM = 0.0         # absolute similarity gate (0 = off; 0.60-0.75 lost the recovered garment cutouts)
+KNN_LOCAL_SUPPORT = False # domain-local weighting (moved fabric swatches into Hand-Dyed Garments; not adopted)
+COMPOSITION_WEIGHT = 1.0  # bounded composition learning (0.25-0.5 moved swatches into Hand-Dyed; not adopted)
+LEARNING_MAPPINGS: tuple[str, ...] = ("digital_type",)   # descriptive fields that also teach scorer targets
+BROAD_LEARNING = True     # broad-domain stage: confirmed examples of *any* domain may correct the broad domain
+BROAD_MIN_SIM = 0.75      # ... only from a close example (cosine)
+BROAD_MARGIN = 0.05       # ... that is clearly closer than the best example of any other domain (else abstain)
+BROAD_SUPPORT = 2         # ... with at least this many examples of the domain at or above BROAD_MIN_SIM
+BROAD_SCALE = 20.0        # logit shift per unit of margin
+BROAD_SEMANTIC_FLOOR = 0.0  # zero-shot plausibility gate (did not separate good from bad matches; off)
+BROAD_TYPICAL_SINGLE = True   # one example suffices when it is *typical* (its own zero-shot semantics agree with
+                              # its label); a *corrective* example (label contradicts its look) needs BROAD_SUPPORT
 _PERSON_WORDS = re.compile(r"\b(person|people|man|men|woman|women|girl|boy|lady|guy|model|child|kid|baby|"
                            r"someone|wearing|selfie|portrait|hand|hands|arm|arms|leg|legs)s?\b", re.I)
 
@@ -161,6 +177,7 @@ TAXONOMY.extend(Node(key, title, None, title) for key, title in D.DOMAIN_NAMES.i
 TAXONOMY.extend(Node(f"{root}/{key}", title, root, title) for root, children in D.CHILDREN.items()
                 for key, title, _ in children)
 NODES = {n.key: n for n in TAXONOMY}
+A_BROAD_KEYS = [k for k, _, _ in D.SCORING_ATTRIBUTES["broad_domain"]]
 ROOTS = [n.key for n in TAXONOMY if n.parent is None]
 
 
@@ -189,12 +206,21 @@ def prompt_texts(attrs: dict | None = None) -> list[str]:
     return list(dict.fromkeys(p for vals in (attrs or ATTRIBUTES).values() for _, _, ps in vals for p in ps))
 
 
+def learning_config() -> dict:
+    return {"knn_min_sim": KNN_MIN_SIM, "local_support": KNN_LOCAL_SUPPORT, "composition_weight": COMPOSITION_WEIGHT,
+            "mappings": list(LEARNING_MAPPINGS), "broad": BROAD_LEARNING, "broad_min_sim": BROAD_MIN_SIM,
+            "broad_margin": BROAD_MARGIN, "broad_support": BROAD_SUPPORT, "broad_scale": BROAD_SCALE,
+            "broad_semantic_floor": BROAD_SEMANTIC_FLOOR, "broad_typical_single": BROAD_TYPICAL_SINGLE}
+
+
 def taxonomy_digest(label_digest: str = "", attrs: dict | None = None, gt_parents: dict | None = None,
                     profile: dict | None = None) -> str:
     payload = {"v": HIERARCHY_VERSION, "attrs": attrs or ATTRIBUTES, "gtp": gt_parents or {},
                "nodes": [n.__dict__ for n in TAXONOMY], "profile": profile,
                "thr": [SUB_MIN, ROOT_MIN, ROOT_MARGIN, UNIVERSAL_ROOT_MIN, UNIVERSAL_ROOT_MARGIN, KNN_SCALE,
                        DETAIL_FOCUS_FULL, LAYOUT_SEAM_MIN], "labels": label_digest}
+    if profile is not None and not profile.get("legacy_fashion"):
+        payload["learning"] = learning_config()                 # universal profiles only (fashion digests unchanged)
     return hashlib.sha1(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
@@ -242,31 +268,96 @@ def attribute_logits(emb: np.ndarray, vectors: dict[str, np.ndarray], scale: flo
     return out
 
 
+# Descriptive label fields -> scorer targets they also teach (attribute, value). A value the reviewer gave for the
+# scorer attribute itself always wins over a mapped one. ``node`` maps a confirmed subcategory to its child scorer.
+MAPPED_TARGETS: dict[str, dict[str, tuple[str, str]]] = {
+    "digital_type": {"Screenshot": ("child_screens", "screenshot"), "Digital reference": ("child_screens", "reference"),
+                     "Book page": ("child_documents", "book"), "Scanned document": ("child_documents", "scan"),
+                     "Diagram": ("child_documents", "diagram")},
+    "human_representation": {"Real person": ("visual_representation", "photograph"),
+                             "Visible body part": ("visual_representation", "photograph"),
+                             "Garment silhouette": ("visual_representation", "template"),
+                             "Template or mask": ("visual_representation", "template"),
+                             "Mannequin": ("visual_representation", "mannequin"),
+                             "Ghost mannequin": ("visual_representation", "ghost"),
+                             "Illustrated person": ("visual_representation", "graphic_person"),
+                             "Graphic representation": ("visual_representation", "graphic_person")},
+    # (Template / Illustration -> art children was evaluated and not adopted: it removed Illustrations from clear
+    # cartoon illustrations; templates stay decided by mask geometry.)
+    "graphic_subject": {"Logo": ("graphic_type", "logo"), "Marketing composition": ("graphic_type", "marketing"),
+                        "Texture": ("garment", "no")},                     # a fabric swatch is not a garment
+    "garment_visibility": {"Entire garment": ("garment", "yes"), "Most of garment": ("garment", "yes"),
+                           "Part of garment": ("garment", "yes")},
+    "product_presentation": {"Isolated product": ("composition", "isolated_product")},
+}
+
+
+def mapped_values(label: dict, enabled=None) -> dict[str, tuple[str, str]]:
+    """{scorer attribute: (scorer value, source field)} implied by descriptive fields and a confirmed subcategory."""
+    enabled = LEARNING_MAPPINGS if enabled is None else enabled
+    out: dict[str, tuple[str, str]] = {}
+    states = label.get("_field_states") or {}
+    for field in enabled:
+        if field == "node":
+            node = label.get("node")
+            if node in NODES and NODES[node].parent and f"child_{NODES[node].parent}" in D.SCORING_ATTRIBUTES:
+                out.setdefault(f"child_{NODES[node].parent}", (node.split("/", 1)[1], "node"))
+            continue
+        hit = MAPPED_TARGETS.get(field, {}).get(label.get(field)) if field not in states else None
+        if hit:
+            out.setdefault(hit[0], (hit[1], field))
+    return out
+
+
 @dataclass
 class References:
-    """Confirmed calibration examples: attribute -> (content ids (R,), embeddings (R, D), value index (R,))."""
+    """Confirmed calibration examples: attribute -> (content ids (R,), embeddings (R, D), value index (R,)).
+    ``domains`` = example scope; ``broad`` = (ids, embeddings, broad-domain value index) for the broad stage;
+    ``groups`` = duplicate groups per example (independent evaluation excludes same-group neighbours)."""
     by_attr: dict
     domains: dict | None = None
+    broad: tuple | None = None
+    groups: dict | None = None
+    sources: dict | None = None               # (cid, attr) -> label field that taught it (mapped targets)
 
     @property
     def count(self) -> int:
         return len({int(i) for ids, _, _ in self.by_attr.values() for i in ids})
 
 
+def _blocked(ids, rids, refs: References | None, independent: set | None) -> np.ndarray:
+    """(N, R) True where example r may not inform image n: the image itself and, for images under independent
+    evaluation (calibration items), examples from the same duplicate group."""
+    mask = np.asarray(ids)[:, None] == np.asarray(rids)[None, :]
+    groups = (refs.groups if refs else None) or {}
+    if independent and groups:
+        for i, cid in enumerate(ids):
+            mine = groups.get(int(cid)) if int(cid) in independent else None
+            if mine:
+                mask[i] |= np.array([bool(mine & groups.get(int(r), set())) for r in rids])
+    return mask
+
+
 def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], refs: References | None,
-               scopes: list[str] | None = None) -> dict:
-    """Shift attribute logits towards the values of visually similar confirmed examples (leave-one-out)."""
+               scopes: list[str] | None = None, *, independent: set | None = None, trace: dict | None = None) -> dict:
+    """Shift attribute logits towards the values of visually similar confirmed examples (leave-one-out).
+    ``trace`` (optional) collects {row: {attr: [example ids used]}} for diagnostics."""
     if refs is None:
         return logits
     out = dict(logits)
     for attr, (rids, remb, rval) in refs.by_attr.items():
-        if attr not in out or len(rids) < 2 or len(set(rval.tolist())) < 2:
+        if attr not in out or attr == "broad_domain" and refs.broad is not None:
+            continue                                            # the broad stage owns the broad domain
+        if len(rids) < 2 or len(set(rval.tolist())) < 2:
             continue
         sims = emb @ remb.T                                     # (N, R)
-        allowed = np.asarray(ids)[:, None] != np.asarray(rids)[None, :]
+        allowed = ~_blocked(ids, rids, refs, independent)
         if scopes is not None:
             example_scopes = [refs.domains.get(int(cid)) if refs.domains else None for cid in rids]
             allowed &= np.asarray(scopes, dtype=object)[:, None] == np.asarray(example_scopes, dtype=object)[None, :]
+        local = allowed.sum(axis=1)                             # examples available to each image (its domain)
+        if KNN_MIN_SIM > 0:
+            allowed &= sims >= KNN_MIN_SIM
         sims = np.where(allowed, sims, -np.inf)
         V = out[attr].shape[1]
         s = np.full((len(emb), V), np.nan)
@@ -287,9 +378,70 @@ def knn_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], r
         neutral = np.divide(np.nansum(s, axis=1, keepdims=True), np.maximum(have.sum(axis=1, keepdims=True), 1))
         s = np.where(have, s, neutral)
         s = np.nan_to_num(s - np.nanmax(s, axis=1, keepdims=True), nan=0.0)
-        weight = min(1.0, len(rids) / KNN_FULL_WEIGHT_AT)
+        if KNN_LOCAL_SUPPORT:
+            weight = np.minimum(1.0, local / KNN_FULL_WEIGHT_AT)[:, None]
+        else:
+            weight = min(1.0, len(rids) / KNN_FULL_WEIGHT_AT)
+        if attr == "composition":
+            weight = weight * COMPOSITION_WEIGHT
         out[attr] = out[attr] + weight * KNN_SCALE * np.where(eligible[:, None], s, 0)
+        if trace is not None:
+            for i in np.nonzero(eligible)[0]:
+                order = np.argsort(-sims[i])[:KNN_TOP * 2]
+                used = [int(rids[j]) for j in order if np.isfinite(sims[i, j])]
+                if used:
+                    trace.setdefault(int(i), {})[attr] = used
     return out
+
+
+def broad_reference_adjust(logits: dict[str, np.ndarray], emb: np.ndarray, ids: list[int], refs: References | None,
+                           *, independent: set | None = None, typical: np.ndarray | None = None
+                           ) -> tuple[dict, dict[int, dict]]:
+    """Broad-domain stage (before domain-specific refinement): a confirmed example of *any* domain can correct the
+    broad domain, but only when it is close (``BROAD_MIN_SIM``), supported (``BROAD_SUPPORT``) and clearly closer
+    than every example of another domain (``BROAD_MARGIN``); otherwise the stage abstains. It shifts the semantic
+    broad-domain logits only: detector-based person rules and other hard exclusions in the router still apply.
+    ``typical`` (R,) bool: the example's own zero-shot broad domain equals its label (see BROAD_TYPICAL_SINGLE).
+    Returns (logits, {row: {domain, similarity, margin, examples}})."""
+    if refs is None or refs.broad is None or "broad_domain" not in logits:
+        return logits, {}
+    rids, remb, rval = refs.broad
+    if len(rids) < 2:
+        return logits, {}
+    sims = np.where(_blocked(ids, rids, refs, independent), -np.inf, emb @ remb.T)
+    values = sorted(set(rval.tolist()))
+    best = np.full((len(ids), len(values)), -np.inf)
+    support = np.zeros((len(ids), len(values)), int)
+    typical_hit = np.zeros((len(ids), len(values)), bool)
+    for j, v in enumerate(values):
+        cols = sims[:, rval == v]
+        best[:, j] = cols.max(axis=1)
+        support[:, j] = (cols >= BROAD_MIN_SIM).sum(axis=1)
+        if typical is not None:
+            typical_hit[:, j] = ((cols >= BROAD_MIN_SIM) & typical[rval == v][None, :]).any(axis=1)
+    order = np.argsort(-best, axis=1)
+    semantic = _softmax(logits["broad_domain"])                # zero-shot plausibility of each domain
+    out = dict(logits)
+    shift = np.zeros_like(out["broad_domain"])
+    info: dict[int, dict] = {}
+    for i in range(len(ids)):
+        top = order[i, 0]
+        s1 = best[i, top]
+        s2 = best[i, order[i, 1]] if len(values) > 1 else -1.0
+        margin = s1 - (s2 if np.isfinite(s2) else -1.0)
+        enough = support[i, top] >= BROAD_SUPPORT or (BROAD_TYPICAL_SINGLE and typical_hit[i, top])
+        if not (np.isfinite(s1) and s1 >= BROAD_MIN_SIM and margin >= BROAD_MARGIN and enough):
+            continue
+        v = values[top]
+        if semantic[i, v] < BROAD_SEMANTIC_FLOOR:
+            continue                                            # unverified: the image itself does not look like it
+        shift[i, v] = BROAD_SCALE * margin
+        cols = np.nonzero(rval == v)[0]
+        near = cols[np.argsort(-sims[i, cols])][:3]
+        info[i] = {"domain": A_BROAD_KEYS[v] if v < len(A_BROAD_KEYS) else v, "similarity": round(float(s1), 4),
+                   "margin": round(float(margin), 4), "examples": [int(rids[j]) for j in near if sims[i, j] >= BROAD_MIN_SIM]}
+    out["broad_domain"] = out["broad_domain"] + shift
+    return out, info
 
 
 def _dist(attr: str, probs: np.ndarray, attrs: dict | None = None) -> dict[str, float]:
@@ -604,6 +756,9 @@ def load_references(conn, model: str, attrs: dict | None = None) -> tuple[Refere
                 "graphic_type": "graphic_type", **{k: k for k in A if k not in ATTRIBUTES}}
     by_attr: dict = {}
     scopes = {}
+    broad: list = []
+    sources: dict = {}
+    broad_keys = [x for x, _, _ in A["broad_domain"]] if "broad_domain" in A else []
     for cid, raw in rows:
         label = json.loads(raw)
         if label.get("_provenance") == "ai_assisted" or cid not in vecs:
@@ -619,13 +774,37 @@ def load_references(conn, model: str, attrs: dict | None = None) -> tuple[Refere
         person = label.get("person") or legacy_person(label.get("person_presence"))
         if person in ("person", "body_part"):
             by_attr.setdefault("person_split", []).append((cid, v, 0 if person == "person" else 1))
+        states = label.get("_field_states") or {}
+        taught = set()
         for la, attr in attr_map.items():
             value = label.get(la)
+            if la in states or (la, value) in MD.UNKNOWN_VALUES:
+                continue                         # unknown / not applicable never teaches
             names = [x for x, _, _ in A[attr]]
             if value in names:
+                if BROAD_LEARNING and attr == "broad_domain":
+                    continue                     # taught by the broad stage below
                 by_attr.setdefault(attr, []).append((cid, v, names.index(value)))
+                taught.add(attr)
+        for attr, (value, field) in mapped_values(label).items():
+            names = [x for x, _, _ in A.get(attr, ())]
+            if attr in taught or attr in states or value not in names:
+                continue                         # the reviewer's own value for the scorer attribute wins
+            by_attr.setdefault(attr, []).append((cid, v, names.index(value)))
+            sources[(cid, attr)] = field
+        domain = label.get("broad_domain")
+        if BROAD_LEARNING and domain in broad_keys:
+            broad.append((cid, v, broad_keys.index(domain)))
+    groups: dict = {}
+    for gid, member in conn.execute(
+            "SELECT group_id, content_id FROM dup_members WHERE content_id IN (SELECT value FROM json_each(?))",
+            (json.dumps([r[0] for r in rows]),)):
+        groups.setdefault(member, set()).add(gid)
     refs = References({a: (np.array([x[0] for x in xs]), np.stack([x[1] for x in xs]), np.array([x[2] for x in xs]))
-                       for a, xs in by_attr.items()}, scopes)
+                       for a, xs in by_attr.items()}, scopes,
+                      broad=(np.array([x[0] for x in broad]), np.stack([x[1] for x in broad]),
+                             np.array([x[2] for x in broad])) if broad else None,
+                      groups=groups, sources=sources)
     return refs, digest
 
 
@@ -673,14 +852,41 @@ def classify_chunk(conn, ids: list[int], emb: np.ndarray, vectors, scale, bias, 
                              attrs, gt_parents, profile) for i, cid in enumerate(ids)]
 
     zero = score(logits) if universal or compare else None
+    broad_info: dict = {}
+    trace: dict = {}
+    independent = _independent(conn, ids, refs) if universal else set()     # legacy fashion profile unchanged
     if universal:
-        scopes = [r["broad_domain"] for r in zero]
         if not refs or "reference_learning" not in profile["rules"]:
             return (zero, zero) if compare else zero
+        typical = None
+        if BROAD_LEARNING and refs.broad is not None and BROAD_TYPICAL_SINGLE:
+            own = attribute_logits(refs.broad[1], vectors, scale, bias, {"broad_domain": attrs["broad_domain"]})
+            typical = own["broad_domain"].argmax(axis=1) == refs.broad[2]
+        base, broad_info = broad_reference_adjust(logits, emb, ids, refs, independent=independent, typical=typical)
+        stage = score(base) if broad_info else zero         # the broad stage decides the scope of refinement
+        scopes = [r["broad_domain"] for r in stage]
     else:
-        scopes = None
-    adjusted = score(knn_adjust(logits, emb, ids, refs, scopes))
+        base, scopes = logits, None
+    adjusted = score(knn_adjust(base, emb, ids, refs, scopes, independent=independent, trace=trace))
+    for i, r in enumerate(adjusted):
+        learned = {}
+        if i in broad_info:
+            learned["broad"] = {**broad_info[i], "zero_shot_domain": zero[i]["broad_domain"],
+                                "changed": zero[i]["broad_domain"] != stage[i]["broad_domain"]}
+        if i in trace:
+            learned["attributes"] = trace[i]
+        if learned:
+            r["learning"] = learned
     return (adjusted, zero) if compare else adjusted
+
+
+def _independent(conn, ids, refs) -> set:
+    """Calibration items among ``ids``: their predictions are evaluation data, so same-duplicate-group examples
+    are excluded (the image itself always is)."""
+    if not refs or not refs.groups:
+        return set()
+    return {r[0] for r in conn.execute("SELECT content_id FROM calibration_items WHERE content_id IN "
+                                       "(SELECT value FROM json_each(?))", (json.dumps([int(i) for i in ids]),))}
 
 
 def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> dict:
@@ -701,6 +907,8 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
         pass
     total = conn.execute("SELECT count(*) FROM embeddings WHERE model=?", (model,)).fetchone()[0]
     counts = {"specific": 0, "broad": 0, "ambiguous": 0}
+    contributing: set[int] = set()
+    broad_adjusted = 0
     done = 0
     tax_ids = json.dumps(list(nodes.values()))
     domain_keys = D.SCORING_ATTRIBUTES.keys()
@@ -727,6 +935,13 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
             rows = []
             for cid, r in zip(ids, results):
                 counts[r["status"]] += 1
+                learned = r.get("learning") or {}
+                if (learned.get("broad") or {}).get("changed"):
+                    broad_adjusted += 1
+                if learned.get("broad"):
+                    contributing.update(learned["broad"].get("examples", ()))
+                for used in (learned.get("attributes") or {}).values():
+                    contributing.update(used)
                 for key in (r["root"], r["sub"]):
                     if key:
                         rows.append((cid, nodes[key], r["confidence"], now))
@@ -735,22 +950,67 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
             # automatic garment types; manual ('user') rows from confirmed labels are kept as they are
             conn.execute("""DELETE FROM content_garment_types WHERE source='auto'
                             AND content_id IN (SELECT value FROM json_each(?))""", (json.dumps(ids),))
+            hidden = MD.suppressed(conn, ids)
             conn.executemany("""INSERT INTO content_garment_types(content_id,type_key,source,level,confidence,updated_at)
                                 VALUES (?,?,'auto',?,?,?) ON CONFLICT(content_id) DO NOTHING""",
                              [(cid, r["garment_type"]["key"], r["garment_type"]["level"],
                                r["garment_type"]["confidence"], now)
-                              for cid, r in zip(ids, results) if r["garment_type"].get("key")])
+                              for cid, r in zip(ids, results)
+                              if r["garment_type"].get("key") and (cid, "garment_type") not in hidden])
             from .photo_attributes import write_auto
-            write_auto(conn, ids, results, photo_keys, now)
+            write_auto(conn, ids, results, photo_keys, now, suppress=hidden)
         done += len(ids)
         if ctx is not None:
             ctx.progress(done, total, stage="hierarchy")
+    learning_on = bool(refs) and ("reference_learning" in profile["rules"] or profile["legacy_fashion"])
     state = {"digest": digest, "model": model, "evaluated_at": utcnow(), "images": done, "counts": counts,
              "reference_examples": refs.count if refs and "reference_learning" in profile["rules"] else 0,
-             "profiles": profile["selected"]}
+             "reference_contributing": sorted(contributing) if learning_on else [],
+             "broad_adjusted": broad_adjusted, "profiles": profile["selected"],
+             "learning_config": learning_config() if not profile["legacy_fashion"] else None}
+    if content_ids is None:
+        state["learning_set"] = learning_agreement(conn)
     from .service import _cache_put
     _cache_put(conn, "hierarchy_state", state)
+    if content_ids is None:
+        _append_history(conn, state)
     return state
+
+
+HISTORY_KEY = "hierarchy_learning_history"
+
+
+def learning_agreement(conn) -> dict:
+    """Automatic agreement with the human-verified *learning* labels (calibration split, node labelled). Learning
+    items are predicted leave-one-out (never their own example), but these are development figures - not an
+    estimate of library accuracy (that needs the held-out sample)."""
+    rows = conn.execute("""SELECT ci.label_json, h.result_json FROM calibration_items ci
+                           JOIN hierarchy_results h ON h.content_id=ci.content_id
+                           WHERE ci.split='calibration' AND ci.status='confirmed' AND ci.label_json IS NOT NULL""").fetchall()
+    items = broad = domain = exact = 0
+    for lab, res in rows:
+        lab, res = json.loads(lab), json.loads(res)
+        node = lab.get("node")
+        if lab.get("_provenance") == "ai_assisted" or not node:
+            continue
+        items += 1
+        truth_root = "review" if node == "review" else (NODES[node].parent or node)
+        broad += (res["root"] or "review") == truth_root
+        exact += (res["sub"] or res["root"] or "review") == node
+        if "broad_domain" in res:
+            predicted = "review" if res["status"] == "ambiguous" else res["broad_domain"]
+            domain += predicted == (lab.get("broad_domain") or ("review" if node == "review" else
+                                    ("fashion" if truth_root in D.FASHION_ROOTS else truth_root)))
+    return {"items": items, "broad": broad, "domain": domain, "exact": exact}
+
+
+def _append_history(conn, state: dict) -> None:
+    from .service import _cache_get, _cache_put
+    hist = _cache_get(conn, HISTORY_KEY) or []
+    hist.append({k: state.get(k) for k in ("evaluated_at", "digest", "images", "counts", "reference_examples",
+                                           "broad_adjusted", "learning_set", "learning_config")}
+                | {"reference_contributing": len(state.get("reference_contributing") or [])})
+    _cache_put(conn, HISTORY_KEY, hist[-30:])
 
 
 def state(conn) -> dict | None:
@@ -808,7 +1068,36 @@ def seed_calibration(conn, challenge: list[int] | None = None, random_size: int 
     return {"added": len(rows), "total": conn.execute("SELECT count(*) FROM calibration_items").fetchone()[0]}
 
 
+def _label_fields(conn=None) -> set[str]:
+    fields = {*LABEL_VALUES, *D.LABELS}
+    if conn is not None:
+        from .photo_attributes import label_values
+        fields.update(label_values(conn))
+    return fields
+
+
 def _clean_label(label: dict, conn=None) -> dict:
+    """Validate a reviewer label. ``field_states`` = {field: 'unknown' | 'not_applicable'} (stored as
+    ``_field_states``; the field then has no value) and ``node_scope`` = 'fixed' | 'infer' for a broad destination
+    (stored as ``_node_scope``) are explicit; an omitted field stays unset (never read as unknown)."""
+    from . import manual_decisions as MD
+    label = dict(label or {})
+    states = label.pop("field_states", None) or {}
+    scope = label.pop("node_scope", None)
+    for reserved in [k for k in label if k.startswith("_")]:
+        label.pop(reserved)                      # provenance / states are only set through their own inputs
+    if not isinstance(states, dict):
+        raise ValueError("field_states must map fields to 'unknown' or 'not_applicable'")
+    fields = _label_fields(conn)
+    for k, v in states.items():
+        if k not in fields:
+            raise ValueError(f"Unknown label field {k!r}")
+        if v not in MD.FIELD_STATES:
+            raise ValueError(f"{k}: state must be one of {list(MD.FIELD_STATES)}")
+        if label.get(k) not in (None, "", "unsure"):
+            raise ValueError(f"{k} has both a value and the state {v!r}")
+    if scope not in (None, "", *MD.NODE_SCOPES):
+        raise ValueError(f"node_scope must be one of {list(MD.NODE_SCOPES)}")
     out = {}
     for k, allowed in LABEL_VALUES.items():
         v = label.get(k)
@@ -851,6 +1140,12 @@ def _clean_label(label: dict, conn=None) -> dict:
         out["node"] = node
     if label.get("note"):
         out["note"] = str(label["note"])[:500]
+    if states:
+        out["_field_states"] = dict(sorted(states.items()))
+        if "person_presence" in states:
+            out.pop("person", None)
+    if scope and out.get("node") in NODES and NODES[out["node"]].parent is None:
+        out["_node_scope"] = scope               # only meaningful for a broad (root) destination
     return out
 
 
@@ -881,18 +1176,39 @@ def save_label(conn, content_ids: list[int], label: dict, *, status: str = "conf
                 row = (None, "calibration")
             if provenance == "ai_assisted" and row[1] == "holdout":
                 raise ValueError("Held-out labels require independent human verification")
-            merged = {**(json.loads(row[0]) if (merge and row[0]) else {}), **clean}
+            old = json.loads(row[0]) if (merge and row[0]) else {}
+            merged = {**old, **clean}
             if "person_presence" in clean and "person" not in clean:
                 merged.pop("person", None)          # e.g. presence -> 'uncertain': drop the stale legacy implication
+            # explicit states and values exclude each other; the latest input wins per field
+            states = {k: v for k, v in (old.get("_field_states") or {}).items() if k not in clean}
+            states.update(clean.get("_field_states") or {})
+            for k in states:
+                merged.pop(k, None)
+            merged.pop("_field_states", None)
+            if states:
+                merged["_field_states"] = dict(sorted(states.items()))
+            if "node" in clean and "_node_scope" not in clean:
+                merged.pop("_node_scope", None)
+            if "person_presence" in states:
+                merged.pop("person", None)
             if provenance == "ai_assisted":
                 merged["_provenance"] = provenance
             elif not merge:
                 merged.pop("_provenance", None)
             conn.execute("UPDATE calibration_items SET label_json=?, status=?, updated_at=? WHERE content_id=?",
                          (json.dumps(merged) if merged else None, status, now, cid))
-            # manual taxonomy decision mirrors the confirmed node label
+            # manual taxonomy decision mirrors the confirmed node label; the automatic prediction of the last
+            # evaluation is restored underneath it (resolution filters it by the decision, ai/manual_decisions.py)
             conn.execute(f"""DELETE FROM content_categories WHERE content_id=? AND source='user'
                              AND category_id IN (SELECT value FROM json_each(?))""", (cid, json.dumps(list(nodes.values()))))
+            auto = conn.execute("SELECT root_key, sub_key, confidence FROM hierarchy_results WHERE content_id=?",
+                                (cid,)).fetchone()
+            for key in (auto[0], auto[1]) if auto else ():
+                if key in nodes:
+                    conn.execute("""INSERT INTO content_categories(content_id,category_id,score,source,state,updated_at)
+                                    VALUES (?,?,?,'hier','auto',?) ON CONFLICT(content_id,category_id) DO NOTHING""",
+                                 (cid, nodes[key], auto[2], now))
             node = merged.get("node") if status == "confirmed" else None
             if node and node in NODES:
                 chain = [node] + ([NODES[node].parent] if NODES[node].parent else [])
@@ -901,17 +1217,23 @@ def save_label(conn, content_ids: list[int], label: dict, *, status: str = "conf
                                     VALUES (?,?,NULL,'user','confirmed',?) ON CONFLICT(content_id,category_id) DO UPDATE
                                     SET source='user',state='confirmed',updated_at=excluded.updated_at""",
                                  (cid, nodes[key], now))
-            _sync_manual_garment(conn, cid, merged.get("garment_type") if status == "confirmed" else None, now)
+            states = (merged.get("_field_states") or {}) if status == "confirmed" else {}
+            _sync_manual_garment(conn, cid, merged.get("garment_type") if status == "confirmed" else None, now,
+                                 suppress="garment_type" in states)
             from .photo_attributes import sync_manual
-            sync_manual(conn, cid, merged if status == "confirmed" else None, now)
+            sync_manual(conn, cid, merged if status == "confirmed" else None, now, suppress=set(states))
             n += 1
     return n
 
 
-def _sync_manual_garment(conn, cid: int, key: str | None, now: str) -> None:
+def _sync_manual_garment(conn, cid: int, key: str | None, now: str, *, suppress: bool = False) -> None:
     """A confirmed garment type label is a manual assignment that re-evaluation never replaces; removing the
-    label restores the automatic decision stored with the last evaluation."""
+    label restores the automatic decision stored with the last evaluation. A garment type the reviewer marked
+    unknown / not applicable has no automatic value either (``suppress``)."""
     conn.execute("DELETE FROM content_garment_types WHERE content_id=? AND source='user'", (cid,))
+    if suppress:
+        conn.execute("DELETE FROM content_garment_types WHERE content_id=?", (cid,))
+        return
     if key:
         conn.execute("""INSERT INTO content_garment_types(content_id,type_key,source,level,confidence,updated_at)
                         VALUES (?,?,'user','type',NULL,?) ON CONFLICT(content_id) DO UPDATE SET
@@ -954,6 +1276,7 @@ def calibration_items(conn, *, sample: str | None = None, split: str | None = No
     from ..organization import resolve
     ids = [r["content_id"] for r in rows]
     dest = resolve(conn, ids, archive) if ids else {}
+    auto_dest = resolve(conn, ids, archive, automatic=True) if ids else {}
     evid: dict[int, list] = {}
     if ids:
         for r in conn.execute("""SELECT ce.content_id, c.id, c.name, ce.decision, ce.score, ce.hard_reasons_json
@@ -972,13 +1295,19 @@ def calibration_items(conn, *, sample: str | None = None, split: str | None = No
                       "position": r["position"], "status": r["status"],
                       "label": {k: v for k, v in json.loads(r["label_json"]).items() if not k.startswith("_")}
                                if r["label_json"] else None,
+                      "field_states": (json.loads(r["label_json"]).get("_field_states") or {}) if r["label_json"] else {},
+                      "node_scope": (json.loads(r["label_json"]).get("_node_scope") if r["label_json"] else None),
                       "provenance": (json.loads(r["label_json"]).get("_provenance", "human")
                                      if r["label_json"] and r["status"] == "confirmed" else None),
                       "prediction": result,
                       "decided": decision_for(result) if result else None,
                       "categories": [] if blind else evid.get(r["content_id"], []),
                       "destination": {"rel_dir": d.get("rel_dir"), "reason": d.get("reason"),
-                                      "primary": d.get("primary_name"), "sub": d.get("sub_name")},
+                                      "primary": d.get("primary_name"), "sub": d.get("sub_name"),
+                                      "manual_decision": d.get("manual_decision")},
+                      "automatic_destination": None if blind else {
+                          "rel_dir": auto_dest.get(r["content_id"], {}).get("rel_dir"),
+                          "reason": auto_dest.get(r["content_id"], {}).get("reason")},
                       "thumb_url": f"/api/thumbs/{r['content_id']}",
                       "preview_url": f"/api/contents/{r['content_id']}/preview"})
     if trial_sample:
@@ -1054,7 +1383,7 @@ def metrics(conn) -> dict:
         from .garments import ancestors, parents as _gparents
         from .photo_attributes import label_only
         gpm = _gparents(conn)
-        unsure = label_only(conn)
+        unsure = label_only(conn) | MD.UNKNOWN_VALUES
         for lab, res in rows:
             lab, res = json.loads(lab), json.loads(res)
             if lab.get("_provenance") == "ai_assisted":

@@ -2,8 +2,9 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api } from "../api/client";
-import { calibrationApi, photoAttrApi, type CalibrationItem, type CalibrationLabel, type Metrics, type ProfileSettings, type SampleMetrics, type Taxonomy } from "../api/calibration";
+import { calibrationApi, photoAttrApi, type CalibrationItem, type CalibrationLabel, type FieldState, type NodeScope, type Metrics, type ProfileSettings, type SampleMetrics, type Taxonomy } from "../api/calibration";
 import CalibrationErrors from "../components/CalibrationErrors";
+import LearningDiagnostics from "../components/LearningDiagnostics";
 import { Badge, Bar, Dialog, NotReady, PageHead, errMsg, fmtNum, reasonText, useToast } from "../components/common";
 import { GARMENT_KEY, GarmentTypePicker, useGarmentTypes } from "../components/GarmentTypes";
 
@@ -36,6 +37,12 @@ const SHORTCUTS: [string, string][] = [
   ["d", "Show / hide the optional photography details"], ["f o v r e", "Cycle framing / focus / view angle / presentation / face"],
   ["Enter", "Confirm and next"], ["s", "Skip"], ["x", "Select for bulk"], ["?", "This help"],
 ];
+const STATE_CHIPS: [FieldState, string][] = [["unknown", "Unknown"], ["not_applicable", "Not applicable"]];
+/** The server may echo field_states / node_scope inside the label; they are edited separately. */
+const stripMeta = (l: CalibrationLabel | null): CalibrationLabel => {
+  const { field_states: _f, node_scope: _n, ...rest } = (l ?? {}) as Record<string, unknown>;
+  return rest as CalibrationLabel;
+};
 const pct = (v: number | null | undefined) => (v == null ? "-" : `${(v * 100).toFixed(1)}%`);
 
 function predictedLabel(i: CalibrationItem, allowed: Set<string>): CalibrationLabel {
@@ -155,6 +162,9 @@ export default function Calibration() {
   const [busy, setBusy] = useState(false);
   const [job, setJob] = useState<number | null>(null);
   const [showErrors, setShowErrors] = useState(false);
+  const [showDiag, setShowDiag] = useState(false);
+  const [states, setStates] = useState<Record<string, FieldState>>({});
+  const [nodeScope, setNodeScope] = useState<NodeScope>("fixed");
   const [showHelp, setShowHelp] = useState(false);
   const [showMetrics, setShowMetrics] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
@@ -214,10 +224,12 @@ export default function Calibration() {
 
   useEffect(() => { localStorage.setItem("iv.calibration.idx", String(idx)); }, [idx]);
   useEffect(() => {
-    setDraft(cur?.label ?? {});
+    setDraft(stripMeta(cur?.label ?? null));
+    setStates((cur?.field_states ?? (cur?.label as { field_states?: Record<string, FieldState> } | null)?.field_states ?? {}));
+    setNodeScope(cur?.node_scope ?? "fixed");
     setAssisted(cur?.provenance === "ai_assisted");
     setShowExtraGroups(false);
-  }, [cur?.content_id, cur?.label, cur?.provenance]);
+  }, [cur?.content_id, cur?.label, cur?.provenance, cur?.field_states, cur?.node_scope]);
   useEffect(() => { setSelected(new Set()); }, [sample, split, status]);
   useEffect(() => {
     const st = jobQ.data?.state;
@@ -236,13 +248,20 @@ export default function Calibration() {
   const go = useCallback((d: number) => setIdx((i) => Math.max(0, Math.min(list.length - 1, i + d))), [list.length]);
   const save = useCallback(async (st: "confirmed" | "skipped") => {
     if (!cur) return;
-    if (st === "confirmed" && !Object.values(draft).some(Boolean)) {
+    if (st === "confirmed" && !Object.values(draft).some(Boolean) && !Object.keys(states).length) {
       toast("info", "Choose a content type, attribute, or destination first.");
       return;
     }
     setBusy(true);
     try {
-      await calibrationApi.label(cur.content_id, st === "confirmed" ? draft : (cur.label ?? {}), st, assisted ? "ai_assisted" : "human");
+      const body = st === "confirmed" ? { ...draft } : stripMeta(cur.label);
+      // A field with a value never carries a state; blank selects stay unset.
+      const fs = Object.fromEntries(Object.entries(st === "confirmed" ? states : (cur.field_states ?? {}))
+        .filter(([k]) => !(body as Record<string, unknown>)[k]));
+      const isRoot = nodes.find((n) => n.key === body.node)?.parent === null;
+      const scope = st === "confirmed" ? nodeScope : cur.node_scope;
+      await calibrationApi.label(cur.content_id, { ...body, ...(Object.keys(fs).length ? { field_states: fs } : {}),
+        ...(isRoot && scope ? { node_scope: scope } : {}) }, st, assisted ? "ai_assisted" : "human");
       refresh();
       if (!status || status === st) go(1);
     } catch (e) {
@@ -250,10 +269,11 @@ export default function Calibration() {
     } finally {
       setBusy(false);
     }
-  }, [cur, draft, assisted, status, refresh, go, toast]);
+  }, [cur, draft, states, nodeScope, nodes, assisted, status, refresh, go, toast]);
   /** Set one attribute; choosing a person presence replaces the legacy whole-person label (the server derives it). */
   const setAttr = useCallback((key: string, v: string | undefined) => setDraft((d) => {
     const n: CalibrationLabel = { ...d, [key]: v };
+    if (v) setStates((s) => { if (!(key in s)) return s; const { [key]: _x, ...rest } = s; return rest; });
     if (key === "person_presence") delete n.person;
     if (key === "broad_domain") {
       delete n.node;
@@ -271,6 +291,7 @@ export default function Calibration() {
     setDraft((d) => {
       const i = values.indexOf(d[key] ?? ""); const next = i + 1 >= values.length ? undefined : values[i + 1];
       const n: CalibrationLabel = { ...d, [key]: next };
+      if (next) setStates((s) => { if (!(key in s)) return s; const { [key]: _x, ...rest } = s; return rest; });
       if (key === "person_presence") delete n.person;
       return n;
     });
@@ -297,7 +318,7 @@ export default function Calibration() {
   };
 
   useEffect(() => {
-    if (showErrors) return;
+    if (showErrors || showDiag) return;
     const h = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement | null;
       if (e.ctrlKey || e.metaKey || e.altKey || busy) return;
@@ -321,13 +342,26 @@ export default function Calibration() {
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [go, save, cur, cycle, nodeChoices, busy, allRows, detailRows, showErrors, copyPrediction, legacy]);
+  }, [go, save, cur, cycle, nodeChoices, busy, allRows, detailRows, showErrors, showDiag, copyPrediction, legacy]);
 
   const progress = items.data?.progress ?? {};
   const totalItems = Object.values(progress).reduce((a, b) => a + b, 0);
   const pred = currentPrediction;
   const predNode = pred ? (pred.sub ?? pred.root ?? "review") : undefined;
   const nodeName = (k?: string | null) => (k === "review" ? "Needs category review" : nodes.find((n) => n.key === k)?.name ?? k ?? "-");
+  const stateChips = (key: string) => (
+    <span className="row" style={{ gap: 3 }}>
+      {STATE_CHIPS.map(([st, label]) => {
+        const on = states[key] === st && !draft[key];
+        return <button key={st} type="button" className={`btn sm${on ? " primary" : ""}`} aria-pressed={on} data-testid={`field-state-${key}-${st}`}
+          title={st === "unknown" ? "The value cannot be determined from the image" : "This attribute does not apply to this image"}
+          style={{ fontSize: 11, padding: "0 6px" }}
+          onClick={() => {
+            if (on) setStates((s) => { const { [key]: _x, ...rest } = s; return rest; });
+            else { setStates((s) => ({ ...s, [key]: st })); setDraft((d) => { const n = { ...d }; delete n[key]; if (key === "person_presence") delete n.person; return n; }); }
+          }}>{label}</button>;
+      })}
+    </span>);
   const renderAttr = (a: AttrRow) => {
     if (!cur) return null;
     const dist = pred?.attributes[a.key] ?? {};
@@ -339,7 +373,8 @@ export default function Calibration() {
         <div key={a.key} className="col" style={{ gap: 2, marginBottom: 4 }}>
           <span><b>{a.label}</b> {kb} <span className="faint">AI: {!blind && cur.decided?.garment_type ? (cur.decided.garment_type === "uncertain" ? "uncertain" : garmentName(cur.decided.garment_type)) : "n/a"}
             {g?.level === "group" ? " (category level - exact type uncertain)" : ""}{top.length ? ` (${top.map(([k, v]) => `${garmentName(k)} ${v.toFixed(2)}`).join(", ")})` : ""}</span></span>
-          <GarmentTypePicker value={draft.garment_type} openSignal={garmentOpen} onChange={(k) => setDraft((d) => ({ ...d, garment_type: k }))} />
+          <GarmentTypePicker value={draft.garment_type} openSignal={garmentOpen} onChange={(k) => { if (k) setStates((s) => { const { garment_type: _x, ...rest } = s; return rest; }); setDraft((d) => ({ ...d, garment_type: k })); }} />
+          {stateChips(a.key)}
         </div>);
     }
     const ai = blind ? null : cur.decided?.[a.key];
@@ -349,6 +384,7 @@ export default function Calibration() {
         <div className="row" style={{ flexWrap: "wrap", gap: 3 }}>
           {(tax.data?.labels[a.key] ?? []).map((v) => (
             <button key={v.value} className={`btn sm${draft[a.key] === v.value ? " primary" : ""}`} onClick={() => setAttr(a.key, draft[a.key] === v.value ? undefined : v.value)}>{v.label}</button>))}
+          {stateChips(a.key)}
         </div>
       </div>);
   };
@@ -361,17 +397,19 @@ export default function Calibration() {
           <div style={{ width: 140 }}><Bar done={(progress.confirmed ?? 0) + (progress.skipped ?? 0)} total={totalItems} /></div>
           {tax.data && <button className="btn sm" onClick={() => setShowProfiles(true)}>Classification profiles</button>}
           <button className="btn sm" onClick={() => setShowMetrics(true)} disabled={!metrics.data}>Measured results</button>
-          <button className={`btn sm${showErrors ? " primary" : ""}`} aria-pressed={showErrors} onClick={() => setShowErrors((v) => !v)}
+          <button className={`btn sm${showErrors ? " primary" : ""}`} aria-pressed={showErrors} onClick={() => { setShowErrors((v) => !v); setShowDiag(false); }}
             onKeyDown={(e) => { if (e.key === "Enter") e.stopPropagation(); }}>Error review</button>
-          {!showErrors && <button className="btn sm" onClick={() => setShowPreview((v) => !v)}>Archive impact</button>}
+          <button className={`btn sm${showDiag ? " primary" : ""}`} aria-pressed={showDiag} onClick={() => { setShowDiag((v) => !v); setShowErrors(false); }}
+            onKeyDown={(e) => { if (e.key === "Enter") e.stopPropagation(); }}>Learning diagnostics</button>
+          {!showErrors && !showDiag && <button className="btn sm" onClick={() => setShowPreview((v) => !v)}>Archive impact</button>}
           <button className="btn sm primary" disabled={job != null} onClick={reevaluate} title="Recompute attributes and destinations from cached embeddings, detections and captions">
             {job != null ? `Re-evaluating ${jobQ.data?.progress_done ?? 0}/${jobQ.data?.progress_total ?? "?"}` : "Re-evaluate (cached evidence)"}</button>
-          {!showErrors && <button className="btn sm" onClick={() => setShowHelp(true)}>?</button>}
+          {!showErrors && !showDiag && <button className="btn sm" onClick={() => setShowHelp(true)}>?</button>}
         </PageHead>
         {(garments.data?.stale || photo.data?.stale) && job == null && (
           <div className="notice" style={{ marginBottom: 6 }} data-testid="garment-stale">Garment types, photo attributes or calibration labels changed since the last evaluation.
             {" "}<button className="btn sm" onClick={reevaluate}>Re-evaluate now</button> <span className="faint">(cached evidence, no rescan; new types and values join AI scoring and your confirmed examples become references)</span></div>)}
-        {!showErrors && !items.isError && <div className="toolbar">
+        {!showErrors && !showDiag && !items.isError && <div className="toolbar">
           <label className="row" style={{ gap: 4 }}>Sample <select value={sample} onChange={(e) => { setSample(e.target.value); setIdx(0); setSp((p) => { p.set("sample", e.target.value); return p; }); }}>
             <option value="">All</option>{Boolean(tax.data?.trial_size) && <option value="trial">Supervised trial ({tax.data?.trial_size})</option>}<option value="challenge">Boundary cases</option><option value="random">Random sample</option><option value="manual">Added from review</option><option value="targeted">Targeted learning examples</option><option value="fresh">Fresh held-out sample</option></select></label>
           {sample === "trial" && <span className="muted">Review the trial before continuing with the other learning images.</span>}
@@ -396,6 +434,8 @@ export default function Calibration() {
       </div>
       {showErrors ? (
         <CalibrationErrors taxonomy={tax.data} photoAttributes={photo.data?.attributes} holdoutUsed={!!metrics.data?.holdout_used_for_selection} />
+      ) : showDiag ? (
+        <LearningDiagnostics taxonomy={tax.data} />
       ) : items.isError ? <NotReady error={items.error} /> : <>
       {showPreview && (
         <div className="notice" style={{ margin: "0 12px 6px" }} data-testid="archive-impact">
@@ -476,7 +516,19 @@ export default function Calibration() {
               <option value="">Choose a destination</option>
               {nodeChoices.map((k) => <option key={k} value={k}>{nodeName(k)}</option>)}
             </select>
-            {!blind && <div className="faint" style={{ marginTop: 4 }}>Now: <b>{cur.destination.rel_dir ?? "-"}</b>{cur.destination.reason ? ` (${cur.destination.reason})` : ""}</div>}
+            {nodes.find((n) => n.key === draft.node)?.parent === null && (
+              <div className="col" style={{ gap: 2, marginTop: 4 }} role="radiogroup" aria-label="Broad folder scope">
+                <label className="row" style={{ gap: 4 }}><input type="radio" name="node-scope" data-testid="node-scope-fixed" checked={nodeScope === "fixed"} onChange={() => setNodeScope("fixed")} />
+                  Exactly this broad folder (fixed)</label>
+                <label className="row" style={{ gap: 4 }}><input type="radio" name="node-scope" data-testid="node-scope-infer" checked={nodeScope === "infer"} onChange={() => setNodeScope("infer")} />
+                  Allow a confident subfolder</label>
+              </div>)}
+            {!blind && <div className="faint" style={{ marginTop: 4 }}>
+              {cur.status === "confirmed" ? "Effective" : "Now"}: <b>{cur.destination.rel_dir ?? "-"}</b>{cur.destination.reason ? ` \u2014 ${cur.destination.reason}` : ""}
+              {cur.destination.manual_decision && <> <Badge kind="info">saved manual decision</Badge></>}
+              {cur.automatic_destination && cur.automatic_destination.rel_dir !== cur.destination.rel_dir && (
+                <div className="muted" data-testid="automatic-destination">Automatic prediction: {cur.automatic_destination.rel_dir ?? "-"}{cur.automatic_destination.reason ? ` \u2014 ${cur.automatic_destination.reason}` : ""}</div>)}
+            </div>}
             {draft.node && <div className="faint">With your label: <b>{folderFor(tax.data, draft.node, fallback)}</b></div>}
             {pred && Object.keys(pred.exclusions).length > 0 && (<>
               <h4 style={{ margin: "8px 0 2px" }}>Exclusion reasons</h4>
@@ -491,7 +543,7 @@ export default function Calibration() {
               <input value={draft.note ?? ""} onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))} placeholder="Uncertainty, e.g. brand provenance unknown" /></label>
             <div className="row" style={{ gap: 4, marginTop: 8, flexWrap: "wrap" }}>
               {cur.split !== "holdout" && pred && <button className="btn sm" onClick={() => copyPrediction(cur)}>Use AI prediction <kbd>a</kbd></button>}
-              {assisted && <button className="btn sm" onClick={() => { setAssisted(false); setDraft({}); }}>Start manual label</button>}
+              {assisted && <button className="btn sm" onClick={() => { setAssisted(false); setDraft({}); setStates({}); }}>Start manual label</button>}
               <button className="btn sm primary" disabled={busy} onClick={() => void save("confirmed")}>
                 {assisted ? "Save AI-assisted and next" : "Confirm and next"} <kbd>Enter</kbd>
               </button>

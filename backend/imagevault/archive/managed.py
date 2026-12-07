@@ -459,6 +459,19 @@ def _organization_digest(conn, archive, h) -> None:
     )
     for sql, args in queries:
         _digest_rows(h, conn, sql, args)
+    # Hierarchy basis: human decisions (Needs review, fixed / inferable broad folders) decide folders beyond the
+    # assignment rows above, and an archive without its own basis follows the library setting.
+    data = org.options(archive)
+    basis = data.get("basis") if data.get("basis") in org.BASES else None
+    setting = conn.execute("SELECT value_json FROM settings WHERE key='organization_basis'").fetchone()
+    if basis is None and setting is not None:
+        h.update(b"basis:" + str(setting[0]).encode() + b"\x00")
+    if (basis or org.library_basis(conn)) == "hierarchy":
+        from ..ai.manual_decisions import digest_rows
+        for row in digest_rows(conn):
+            h.update(repr(tuple(row)).encode())
+            h.update(b"\x00")
+        h.update(b"\x01")
 
 
 def counts(conn, archive_id: int) -> dict:

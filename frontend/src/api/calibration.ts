@@ -11,11 +11,17 @@ export interface HierarchyPrediction {
 }
 /** Built-in keys plus photography attribute keys (person_presence, framing, focus, view_angle, presentation, face, x_...). */
 export interface CalibrationLabel { person?: string; person_presence?: string; garment?: string; garment_type?: string; dye?: string; composition?: string; graphic_type?: string; node?: string; note?: string; [attr: string]: string | undefined }
+export type FieldState = "unknown" | "not_applicable";
+export type NodeScope = "fixed" | "infer";
+/** Label body sent to the server: attribute values plus explicit field states and the broad-folder scope. */
+export type LabelPayload = Record<string, unknown> & { field_states?: Record<string, FieldState>; node_scope?: NodeScope };
 export interface CalibrationItem {
   content_id: number; sample: string; split: "calibration" | "holdout"; position: number; status: "pending" | "confirmed" | "skipped";
   provenance?: "human" | "ai_assisted" | null; label: CalibrationLabel | null; prediction: HierarchyPrediction | null; decided: Record<string, string | null> | null;
   categories: { category_id: number; name: string; decision: string; score: number | null; hard_reasons: HardReason[] }[];
-  destination: { rel_dir: string | null; reason: string | null; primary: string | null; sub: string | null };
+  destination: { rel_dir: string | null; reason: string | null; primary: string | null; sub: string | null; manual_decision?: { node: string; scope: string } };
+  field_states?: Record<string, FieldState>; node_scope?: NodeScope | null;
+  automatic_destination?: { rel_dir: string | null; reason: string | null } | null;
   thumb_url: string; preview_url: string;
 }
 export interface TaxonomyNode { key: string; name: string; parent: string | null; folder: string; category_id: number | null }
@@ -59,7 +65,7 @@ export const calibrationApi = {
   items: (p: { sample?: string; split?: string; status?: string; archive_id?: number | null; limit?: number }) =>
     call<{ items: CalibrationItem[]; total: number; progress: Record<string, number> }>("GET", "/calibration/items" + qs({ ...p, limit: p.limit ?? 1000 })),
   seed: (random_size = 60) => call<{ added: number; total: number }>("POST", "/calibration/seed", { random_size }),
-  label: (cid: number, label: CalibrationLabel, status: "confirmed" | "skipped" | "pending" = "confirmed", provenance: "human" | "ai_assisted" = "human") =>
+  label: (cid: number, label: LabelPayload, status: "confirmed" | "skipped" | "pending" = "confirmed", provenance: "human" | "ai_assisted" = "human") =>
     call<unknown>("PUT", `/calibration/items/${cid}`, { label, status, provenance }),
   bulk: (b: { content_ids: number[]; label: CalibrationLabel; status?: "confirmed" | "skipped" | "pending"; merge?: boolean }) =>
     call<{ updated: number }>("POST", "/calibration/bulk", b),
@@ -158,4 +164,39 @@ export const photoAttrApi = {
   patchValue: (k: string, v: string, b: PhotoValuePatch) => call<PhotoAttributeList & { value: PhotoValue }>("PATCH", `${pa(k)}/values/${encodeURIComponent(v)}`, b),
   mergeValue: (k: string, v: string, into: string, reevaluate = false) => call<PhotoAttributeList & { value: PhotoValue }>("POST", `${pa(k)}/values/${encodeURIComponent(v)}/merge`, { into, reevaluate }),
   removeValue: (k: string, v: string, reevaluate = false) => call<PhotoAttributeList>("DELETE", `${pa(k)}/values/${encodeURIComponent(v)}` + qs({ reevaluate })),
+};
+
+// ---------------------------------------------------------------- learning diagnostics
+export interface LearningDiagnostics {
+  evaluation: { digest: string | null; current_digest: string | null; stale: boolean; evaluated_at: string | null; counts: { specific: number; broad: number; ambiguous: number } } | null;
+  profile: { selected: string[]; legacy_fashion: boolean; reference_learning: boolean };
+  config: Record<string, unknown> & { mappings?: unknown[] };
+  references: { human_verified: number; eligible: number; contributing: number; contributing_ids: number[];
+    excluded: { content_id: number | null; reason: string }[]; ai_assisted: number; holdout_pending: number; holdout_confirmed: number;
+    learning_pending: number; learning_skipped: number };
+  field_states: Record<string, Record<string, number>>;
+  broad_stage: { enabled: boolean; adjusted: number; by_domain: Record<string, number>;
+    items: { content_id: number; domain: string; similarity: number; margin: number; examples: number[]; destination: string | null }[] };
+  manual_overrides: { content_id: number; decision: { node: string; scope: string }; provenance: string | null; automatic: string | null; effective: string | null; reason: string | null }[];
+  learning_set: { items: number; broad: number; domain: number; exact: number };
+  history: { evaluated_at: string; digest: string | null; images: number; counts: Record<string, number>; reference_examples: number;
+    reference_contributing: number; broad_adjusted: number; learning_set: { items: number; broad: number; domain: number; exact: number } | null; learning_config: unknown }[];
+  frozen: { frozen_at: string; config: unknown; digest: string | null; labels_digest: string | null; references: unknown; learning_set: unknown } | null;
+  frozen_matches: boolean;
+  independent_evaluation: { holdout: number; labelled: number; url: string };
+  note: string;
+}
+export type SuggestionKind = "person_mask" | "review" | "different_destination";
+export interface CorrectionSuggestion {
+  content_id: number; kind: SuggestionKind; similarity: number; current: string | null; current_reason: string | null;
+  suggested: string; suggested_broad: string | null; reference: number; reference_note: string | null; thumb_url: string; reference_thumb_url: string;
+}
+export interface CorrectionSuggestions { items: CorrectionSuggestion[]; total: number; counts: Record<string, number>; min_sim: number; experimental: boolean; note: string }
+
+export const diagnosticsApi = {
+  get: () => call<LearningDiagnostics>("GET", "/calibration/learning-diagnostics"),
+  freeze: () => call<unknown>("POST", "/calibration/learning-freeze"),
+  suggestions: (min_sim: number, limit = 100) => call<CorrectionSuggestions>("GET", "/calibration/correction-suggestions" + qs({ min_sim, limit })),
+  act: (id: number, b: { action: "approve"; node: string } | { action: "dismiss" }) =>
+    call<unknown>("POST", `/calibration/correction-suggestions/${id}`, b),
 };
