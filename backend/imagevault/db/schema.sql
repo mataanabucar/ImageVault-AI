@@ -858,3 +858,17 @@ CREATE TABLE IF NOT EXISTS external_assignments (
   updated_at      TEXT NOT NULL,
   PRIMARY KEY(content_id, taxonomy_version)
 );
+-- Owner edits of the proposed organization (made in the AI Organization page). Applied last by every
+-- regeneration, independent of taxonomy version and of the AI records; never written by automation.
+CREATE TABLE IF NOT EXISTS external_edits (
+  content_id      INTEGER PRIMARY KEY REFERENCES contents(id) ON DELETE CASCADE,
+  folder          TEXT,                        -- owner-chosen folder (NULL = keep the proposal)
+  file_stem       TEXT,                        -- owner-chosen filename stem (NULL = keep the proposal)
+  updated_at      TEXT NOT NULL
+);
+-- Owner folder renames (prefix -> prefix), applied to every proposed and owner-chosen folder.
+CREATE TABLE IF NOT EXISTS external_folder_renames (
+  from_path       TEXT PRIMARY KEY,
+  to_path         TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);

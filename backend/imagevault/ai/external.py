@@ -476,14 +476,70 @@ def _date_prefix(capture_time: str | None) -> str:
         return ""
 
 
+ACTIVE_KEY = "external_taxonomy_version"
+
+
+def active_version(conn) -> str | None:
+    row = conn.execute("SELECT value_json FROM settings WHERE key=?", (ACTIVE_KEY,)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def clean_folder(path: str) -> str:
+    """Validate an owner-supplied folder path (POSIX, relative, Windows-safe components)."""
+    from ..organization import reserved_component
+    if not isinstance(path, str):
+        raise ValueError("folder must be a string")
+    parts = [p.strip() for p in path.replace("\\", "/").split("/") if p.strip()]
+    if not parts or len(parts) > 8:
+        raise ValueError("folder must have 1-8 levels")
+    for part in parts:
+        why = reserved_component(part)
+        if why or len(part) > 80:
+            raise ValueError(f"invalid folder name {part!r}: {why or 'longer than 80 characters'}")
+    return "/".join(parts)
+
+
+def clean_stem(stem: str) -> str:
+    if not isinstance(stem, str):
+        raise ValueError("filename must be a string")
+    s = re.sub(r"\.(jpe?g|png|heic|webp|gif|tiff?)$", "", stem.strip(), flags=re.I)
+    s = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", s).strip(" .-")
+    if not s or len(s) > 120:
+        raise ValueError("filename must be 1-120 characters")
+    from ..organization import reserved_component
+    if reserved_component(s):
+        raise ValueError(f"invalid filename {s!r}")
+    return s
+
+
+def _renamer(conn):
+    renames = sorted(conn.execute("SELECT from_path, to_path FROM external_folder_renames").fetchall(),
+                     key=lambda r: -len(r[0]))
+
+    def apply(folder: str | None) -> str | None:
+        if not folder:
+            return folder
+        for old, new in renames:
+            if folder == old or folder.startswith(old + "/"):
+                return new + folder[len(old):]
+        return folder
+    return apply
+
+
 def assign(conn, data_dir: Path) -> dict:
-    """Apply taxonomy.json to the imported intelligence -> external_assignments (proposal only)."""
+    """Apply taxonomy.json (+ owner edits and folder renames) to the imported intelligence ->
+    external_assignments for the taxonomy version, which becomes the active one. Proposal only; the AI records in
+    external_analyses are never modified, so any number of re-assignments needs no new analysis."""
     tax = json.loads((work_dir(data_dir) / "taxonomy.json").read_text(encoding="utf-8"))
     version = tax["version"]
     cmap = {k.lower(): v for k, v in tax["map"].items()}
     overrides = {int(k): v for k, v in tax.get("overrides", {}).items()}
+    name_overrides = {int(k): v for k, v in tax.get("name_overrides", {}).items()}
+    private = tax.get("private_folder", "Private")
     recs = latest(conn)
     human = human_decisions(conn)
+    edits = {r["content_id"]: r for r in conn.execute("SELECT * FROM external_edits")}
+    rename = _renamer(conn)
     caps = dict(conn.execute("SELECT id, capture_time FROM contents"))
     man = load_manifest(data_dir)
     now = utcnow()
@@ -500,47 +556,136 @@ def assign(conn, data_dir: Path) -> dict:
                 status_ = "not_analysed"
                 reason = it.get("reason") or f"not analysed ({it['status']})"
             else:
-                stem = _date_prefix(caps.get(cid)) + rec["suggested_filename"]
+                date = _date_prefix(caps.get(cid))
+                stem = date + (name_overrides.get(cid) or rec["suggested_filename"])
                 ov = overrides.get(cid)
                 cat, sub = rec["category"], rec.get("subcategory") or ""
                 folder = ov or cmap.get(f"{cat}|{sub}".lower()) or cmap.get(f"{cat}|*".lower())
+                if rec.get("sensitivity"):
+                    stem = f"{date}private-{cid:04d}"          # neutral: no credential / medical / place words
                 if rec.get("sensitivity") and not ov:
-                    folder = tax.get("private_folder", "Private")
+                    folder = private
                     status_, reason = "assigned", f"private: {rec['sensitivity']}"
                 elif folder is None:
                     status_, reason = "unresolved", f"no folder for {cat} / {sub or '-'}"
                 elif rec["uncertainty"] == "high" and not ov:
                     status_, reason = "unresolved", "high uncertainty: " + (rec.get("uncertainty_note") or "")
                 else:
-                    status_, reason = "assigned", "override" if ov else f"{cat} / {sub or '-'}"
+                    status_, reason = "assigned", "consolidation override" if ov else f"{cat} / {sub or '-'}"
+            folder = rename(folder)
+            ed = edits.get(cid)
+            if ed is not None:                       # owner edits always win (and survive every regeneration)
+                if ed["folder"]:
+                    folder, status_ = rename(ed["folder"]), "assigned"
+                    reason = f"owner: moved here (was {reason})"
+                if ed["file_stem"]:
+                    stem = ed["file_stem"]
+            if status_ == "unresolved" and folder:
+                reason = f"{reason} | suggested: {folder}"
             conn.execute("INSERT INTO external_assignments VALUES (?,?,?,?,?,?,?)",
                          (cid, version, folder if status_ == "assigned" else None, status_, reason, stem, now))
             counts[status_] = counts.get(status_, 0) + 1
-            if status_ == "unresolved" and folder:
-                conn.execute("UPDATE external_assignments SET reason=? WHERE content_id=? AND taxonomy_version=?",
-                             (f"{reason} | suggested: {folder}", cid, version))
+        conn.execute("INSERT INTO settings(key,value_json) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET "
+                     "value_json=excluded.value_json", (ACTIVE_KEY, json.dumps(version)))
     return {"version": version, **counts}
 
 
+def set_destination(conn, content_ids: list[int], folder: str | None) -> int:
+    """Owner: move images (individually or as a group) to ``folder``; None restores the proposal."""
+    folder = clean_folder(folder) if folder is not None else None
+    now = utcnow()
+    with transaction(conn):
+        for cid in content_ids:
+            conn.execute("""INSERT INTO external_edits(content_id,folder,file_stem,updated_at) VALUES (?,?,NULL,?)
+                            ON CONFLICT(content_id) DO UPDATE SET folder=excluded.folder,
+                            updated_at=excluded.updated_at""", (cid, folder, now))
+        conn.execute("DELETE FROM external_edits WHERE folder IS NULL AND file_stem IS NULL")
+    return len(content_ids)
+
+
+def set_name(conn, content_id: int, stem: str | None) -> None:
+    """Owner: edit the proposed filename stem; None restores the proposal."""
+    stem = clean_stem(stem) if stem is not None else None
+    with transaction(conn):
+        conn.execute("""INSERT INTO external_edits(content_id,folder,file_stem,updated_at) VALUES (?,NULL,?,?)
+                        ON CONFLICT(content_id) DO UPDATE SET file_stem=excluded.file_stem,
+                        updated_at=excluded.updated_at""", (content_id, stem, utcnow()))
+        conn.execute("DELETE FROM external_edits WHERE folder IS NULL AND file_stem IS NULL")
+
+
+def rename_folder(conn, old: str, new: str) -> dict:
+    """Owner: rename (or merge) a folder and everything below it. Chained renames collapse (A->B, B->C = A->C)."""
+    old, new = clean_folder(old), clean_folder(new)
+    if old == new:
+        return {"renamed": 0}
+    if new.startswith(old + "/"):
+        raise ValueError("a folder cannot be moved inside itself")
+    now = utcnow()
+
+    def moved(path):
+        return new + path[len(old):] if path == old or path.startswith(old + "/") else path
+    with transaction(conn):
+        for frm, to in conn.execute("SELECT from_path, to_path FROM external_folder_renames").fetchall():
+            if moved(to) != to:
+                conn.execute("UPDATE external_folder_renames SET to_path=?, updated_at=? WHERE from_path=?",
+                             (moved(to), now, frm))
+        conn.execute("""INSERT INTO external_folder_renames VALUES (?,?,?) ON CONFLICT(from_path) DO UPDATE SET
+                        to_path=excluded.to_path, updated_at=excluded.updated_at""", (old, new, now))
+        n = 0
+        for cid, folder in conn.execute("SELECT content_id, folder FROM external_edits WHERE folder IS NOT NULL"
+                                        ).fetchall():
+            if moved(folder) != folder:
+                conn.execute("UPDATE external_edits SET folder=?, updated_at=? WHERE content_id=?",
+                             (moved(folder), now, cid))
+                n += 1
+    return {"renamed": 1, "owner_edits_moved": n}
+
+
+def regenerate(conn, data_dir: Path, settings, *, dest_root: str | None = None) -> dict:
+    """Re-apply taxonomy + owner edits and refresh the dry-run copy plan (older AI plans become 'superseded' and
+    can no longer be executed). Uses only stored intelligence: never calls a vision provider."""
+    from ..api.schemas import ExportRequest
+    from ..export.service import plan_export
+    counts = assign(conn, data_dir)
+    last = conn.execute("SELECT dest_root FROM exports WHERE layout='ai_organized' ORDER BY id DESC LIMIT 1"
+                        ).fetchone()
+    dest = dest_root or (last[0] if last else None)
+    out = {"assignment": counts, "plan": None}
+    if dest:
+        eid = plan_export(conn, ExportRequest(dest_root=dest, layout="ai_organized", template=counts["version"],
+                                              dry_run=True), settings)
+        with transaction(conn):
+            conn.execute("""UPDATE exports SET state='superseded' WHERE layout='ai_organized' AND state='planned'
+                            AND id<>? AND job_id IS NULL""", (eid,))
+        out["plan"] = dict(conn.execute("""SELECT id, state, dry_run, dest_root, files_planned, bytes_planned,
+                                         conflicts FROM exports WHERE id=?""", (eid,)).fetchone())
+    return out
+
+
 def destination(conn, content_id: int, version: str | None = None) -> tuple[str, str | None]:
-    """(relative folder, file stem or None) for the export layout 'ai_organized'."""
-    q = "SELECT folder, status, file_stem FROM external_assignments WHERE content_id=?"
-    args: tuple = (content_id,)
-    if version:
-        q += " AND taxonomy_version=?"
-        args += (version,)
-    row = conn.execute(q + " ORDER BY updated_at DESC LIMIT 1", args).fetchone()
+    """(relative folder, file stem or None) for the 'ai_organized' layout (exports and managed archives)."""
+    version = version or active_version(conn)
+    row = conn.execute("SELECT folder, status, file_stem FROM external_assignments WHERE content_id=? AND "
+                       "taxonomy_version=?", (content_id, version)).fetchone()
     if row is None:
         return "Needs Review/Not Analysed", None
     if row["status"] == "human":
         from .. import organization
         info = organization.resolve(conn, [content_id])[content_id]
-        return info["rel_dir"] or "Needs Review", None
+        return info["rel_dir"] or "Needs Review", row["file_stem"]
     if row["status"] == "not_analysed":
-        return "Needs Review/Not Analysed", None
+        return "Needs Review/Not Analysed", row["file_stem"]
     if row["status"] != "assigned" or not row["folder"]:
         return "Needs Review/Unresolved", row["file_stem"]
     return row["folder"], row["file_stem"]
+
+
+def digest_rows(conn):
+    """Inputs of the 'ai_organized' layout, for managed-archive dirty tracking."""
+    version = active_version(conn)
+    yield ("version", version)
+    yield from conn.execute("SELECT content_id, folder, status, file_stem FROM external_assignments "
+                            "WHERE taxonomy_version=? ORDER BY content_id", (version,))
 
 
 # ---------------------------------------------------------------------------------------------- review views
@@ -572,9 +717,9 @@ def taxonomy(data_dir: Path) -> dict | None:
 
 def review_rows(conn, data_dir: Path) -> list[dict]:
     """Every content in the manifest with its assignment, intelligence and duplicate context (bounded: one library)."""
-    tax = taxonomy(data_dir)
-    version = tax["version"] if tax else None
+    version = active_version(conn)
     recs = latest(conn)
+    edits = {r["content_id"]: dict(r) for r in conn.execute("SELECT * FROM external_edits")}
     assigned = {}
     if version:
         for r in conn.execute("SELECT * FROM external_assignments WHERE taxonomy_version=?", (version,)):
@@ -599,7 +744,8 @@ def review_rows(conn, data_dir: Path) -> list[dict]:
             "content_id": cid, "thumb_url": f"/api/thumbs/{cid}", "analysis_status": it["status"],
             "status": st, "folder": a.get("folder"), "reason": a.get("reason") or it.get("reason"),
             "group": exception_group(st, a.get("reason") or it.get("reason"), rec) if st != "unassigned" else None,
-            "file_name": (stem + ext) if stem else None, "original_name": names.get(cid),
+            "file_name": (stem + ext) if stem else None, "file_stem": stem, "original_name": names.get(cid),
+            "edited": {k: edits[cid][k] for k in ("folder", "file_stem") if edits.get(cid, {}).get(k)} or None,
             "duplicates": dups.get(cid, []),
             **({k: rec.get(k) for k in ("description", "primary_subject", "image_type", "category", "subcategory",
                                          "tags", "objects", "context", "alternatives", "uncertainty",

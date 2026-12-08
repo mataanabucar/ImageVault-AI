@@ -20,7 +20,7 @@ from typing import Iterable, NamedTuple
 from .export.paths import _component, capture_datetime, relative_destination, validate_template
 from .export.selection import categories, person
 
-LAYOUTS = ("category", "date", "person", "original", "custom", "organized")
+LAYOUTS = ("category", "date", "person", "original", "custom", "organized", "ai_organized")
 DEFAULT = {"layout": "date", "template": None}
 QUARANTINE_DIR = ".imagevault-quarantine"
 STAGE_PREFIX = ".ivpart-"
@@ -130,6 +130,13 @@ def resolve_destinations(conn, archive, content_ids, *, file_ids: dict[int, int]
             if key not in chosen or (wanted is not None and row["file_id"] == wanted):
                 chosen[key] = row
         for key, row in chosen.items():
+            if req.layout == "ai_organized":     # v0.5.0 Phase 1: external AI proposal + owner edits
+                from .ai import external
+                folder, stem = external.destination(conn, key, getattr(req, "template", None) or None)
+                name = (stem + PurePosixPath(row["name"]).suffix.lower()) if stem else row["name"]
+                out[key] = Destination(_safe_dir(_component(p) for p in folder.split("/")),
+                                       safe_component(_component(name)))
+                continue
             labels = categories(conn, key) if req.layout in ("category", "custom") else []
             who = person(conn, key) if req.layout in ("person", "custom") else "Unknown person"
             rel = PurePosixPath(*relative_destination(req, row, labels[0] if labels else "Uncategorized", who).parts)

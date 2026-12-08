@@ -446,6 +446,13 @@ def _organization_digest(conn, archive, h) -> None:
         layout = org.options(archive)["layout"]
     except (ValueError, KeyError, TypeError):
         layout = None
+    if layout == "ai_organized":            # v0.5.0 Phase 1: active AI assignment + owner edits
+        from ..ai import external
+        for row in external.digest_rows(conn):
+            h.update(repr(tuple(row)).encode())
+            h.update(bytes(1))
+        h.update(bytes([1]))
+        return
     if layout != "organized":
         return
     queries = (

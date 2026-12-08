@@ -512,6 +512,8 @@ def executable_export(conn, export_id):
         raise KeyError(export_id)
     if export["state"] == "completed":
         raise ValueError("Export has already completed")
+    if export["state"] == "superseded":
+        raise ValueError("This plan was superseded by a newer plan; execute the newest one")
     if export["job_id"]:
         job = conn.execute("SELECT state FROM jobs WHERE id=?", (export["job_id"],)).fetchone()
         if job and job["state"] in _ACTIVE_JOBS:

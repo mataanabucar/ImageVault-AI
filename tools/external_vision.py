@@ -9,6 +9,7 @@
   python tools/external_vision.py --lib <dir> categories    # proposed category/subcategory counts
   python tools/external_vision.py --lib <dir> assign        # apply taxonomy.json
   python tools/external_vision.py --lib <dir> preview       # local HTML preview of the proposed organization
+  python tools/external_vision.py --lib <dir> regenerate [--dest D:/Organized]   # assign + fresh dry-run plan
 
 Writes only inside the library data dir. Sources are opened read-only. Nothing is sent anywhere by this tool.
 """
@@ -90,6 +91,7 @@ def categories(conn) -> dict:
 def preview(lib: Path, conn) -> Path:
     """Local HTML: folder tree with counts, thumbnails + proposed filenames, grouped exceptions, duplicates."""
     tax = json.loads((X.work_dir(lib) / "taxonomy.json").read_text(encoding="utf-8"))
+    tax["version"] = X.active_version(conn) or tax["version"]
     out_dir = X.work_dir(lib) / "preview"
     out_dir.mkdir(parents=True, exist_ok=True)
     recs = X.latest(conn)
@@ -180,6 +182,8 @@ def main():
     sub.add_parser("categories")
     sub.add_parser("assign")
     sub.add_parser("preview")
+    r = sub.add_parser("regenerate")
+    r.add_argument("--dest", help="destination root for the dry-run copy plan (default: the last plan's)")
     a = ap.parse_args()
     conn = _conn(a.lib)
     if a.cmd == "prepare":
@@ -203,6 +207,10 @@ def main():
         out = categories(conn)
     elif a.cmd == "assign":
         out = X.assign(conn, a.lib)
+    elif a.cmd == "regenerate":
+        from imagevault.config import Settings
+        app = a.lib.parent.parent if a.lib.parent.name == "libraries" else a.lib
+        out = X.regenerate(conn, a.lib, Settings(data_dir=a.lib, app_dir=app), dest_root=a.dest)
     else:
         out = {"preview": str(preview(a.lib, conn))}
     print(json.dumps(out, indent=1, ensure_ascii=False))

@@ -42,7 +42,7 @@ def _guard(request: Request, settings=Depends(settings_dep)):
 
 
 class Organization(BaseModel):
-    layout: Literal["category", "date", "person", "original", "custom", "organized"] = "date"
+    layout: Literal["category", "date", "person", "original", "custom", "organized", "ai_organized"] = "date"
     template: Optional[str] = Field(None, max_length=512)
     fallback: Optional[str] = Field(None, max_length=512)
     basis: Optional[Literal["categories", "hierarchy"]] = None
