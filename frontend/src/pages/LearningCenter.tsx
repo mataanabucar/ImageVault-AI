@@ -97,7 +97,8 @@ function StartTab({ s, onStarted }: { s: NonNullable<ReturnType<typeof useQuery<
   const [sourceIds, setSourceIds] = useState<number[]>([]);
   const [folder, setFolder] = useState("");
   const [strategy, setStrategy] = useState<Strategy>("balanced");
-  const firstOk = s.teachers.findIndex((t) => t.available);
+  const rec = s.teachers.findIndex((t) => t.available && t.recommended);
+  const firstOk = rec >= 0 ? rec : s.teachers.findIndex((t) => t.available);
   const [teacherIdx, setTeacherIdx] = useState(Math.max(0, firstOk));
   const [batch, setBatch] = useState(8);
   const [maxImages, setMaxImages] = useState(500);

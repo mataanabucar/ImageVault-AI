@@ -368,6 +368,14 @@ def test_api_rejects_non_local_teacher_and_concurrent_runs(slib, monkeypatch):
         r = client.post("/api/learning/runs", json={"strategy": "fast"})
         assert r.status_code == 200 and submitted[0][0] == "autolearn"
         assert submitted[0][1]["config"]["budgets"]["max_images"] == 500
+        # run detail with a real jobs row (regression: selected a non-existent jobs column)
+        conn.execute("INSERT INTO jobs(id,kind,state,params_json,stage,progress_done,progress_total,created_at) "
+                     "VALUES (1,'autolearn','running','{}','teacher',3,8,'2026-01-01T00:00:00Z')")
+        conn.commit()
+        d = client.get(f"/api/learning/runs/{r.json()['run_id']}")
+        assert d.status_code == 200
+        assert d.json()["job"] == {"id": 1, "state": "running", "progress_json": {
+            "stage": "teacher", "done": 3, "total": 8, "message": None}}
 
 
 # ----------------------------------------------------------------------------- activation / rollback

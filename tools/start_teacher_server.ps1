@@ -38,7 +38,7 @@ $key = (Get-Content $keyFile -Raw).Trim()
 $q = { param($x) '"' + $x + '"' }   # Start-Process (PowerShell 5.1) does not quote arguments containing spaces
 $args = @("-m", (& $q (Join-Path $models $Model)), "--mmproj", (& $q (Join-Path $models $Projector)),
           "--host", "127.0.0.1", "--port", "$Port", "-ngl", "99", "-c", "$Context", "-np", "$Parallel",
-          "--no-webui", "--jinja", "--api-key", $key)
+          "--no-webui", "--jinja", "--cache-ram", "0", "--api-key", $key)   # host prompt cache defaults to 8 GiB
 $p = Start-Process -FilePath $server -ArgumentList $args -WorkingDirectory $runtime -WindowStyle Hidden `
      -RedirectStandardError $log -RedirectStandardOutput "$log.out" -PassThru
 Write-Output "llama-server pid $($p.Id) on http://127.0.0.1:$Port (log: $log)"

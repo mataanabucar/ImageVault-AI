@@ -67,8 +67,8 @@ def _teachers(settings) -> list[dict]:
     has4b = (hub / "models--Qwen--Qwen3-VL-4B-Instruct").is_dir() or bool(
         extra and (Path(extra) / "models--Qwen--Qwen3-VL-4B-Instruct").is_dir())
     out.append({"backend": "transformers", "model": "Qwen/Qwen3-VL-4B-Instruct", "available": has4b, "local": True,
-                "recommended": True, "note": "In-process; language model quantized to int8 (W8A8, pure PyTorch) to "
-                                             "fit 8 GB. About 6 s per image; best structured labels measured."})
+                "note": "In-process; language model quantized to int8 (W8A8, pure PyTorch) to fit 8 GB. About 8 s per "
+                        "image; 22/38 on the development benchmark."})
     url = "http://127.0.0.1:8791"
     up = False
     try:
@@ -77,8 +77,10 @@ def _teachers(settings) -> list[dict]:
     except Exception:  # noqa: BLE001
         pass
     out.append({"backend": "llama.cpp", "model": "Qwen3-VL-4B-Instruct-Q4_K_M", "url": url, "available": up,
-                "local": True, "note": "Separate llama-server process on loopback; grammar-constrained JSON. "
-                                       "Start it yourself; ImageVault never launches it."})
+                "local": True, "recommended": True,
+                "note": "Separate llama-server process on loopback (tools/start_teacher_server.ps1); grammar-constrained "
+                        "JSON; about 1.7 s per image with 4 parallel slots; 25/38 on the development benchmark. "
+                        "ImageVault never launches it."})
     return out
 
 
@@ -130,13 +132,15 @@ def run_detail(run_id: int, conn: sqlite3.Connection = Depends(get_conn)):
     r = S.get_run(conn, run_id)
     if not r:
         raise HTTPException(404, "Run not found")
-    job = conn.execute("SELECT id,state,progress_json FROM jobs WHERE id=?", (r["job_id"],)).fetchone() \
-        if r["job_id"] else None
+    row = conn.execute("SELECT id,state,stage,progress_done,progress_total,message FROM jobs WHERE id=?",
+                       (r["job_id"],)).fetchone() if r["job_id"] else None
+    job = None if row is None else {"id": row[0], "state": row[1], "progress_json": {
+        "stage": row[2], "done": row[3], "total": row[4], "message": row[5]}}
     counts = {f"{p}:{s}": n for p, s, n in conn.execute(
         "SELECT provenance,status,count(*) FROM learning_labels WHERE run_id=? GROUP BY 1,2", (run_id,))}
     rounds = {rnd: n for rnd, n in conn.execute(
         "SELECT round,count(*) FROM teacher_labels WHERE run_id=? GROUP BY 1", (run_id,))}
-    return {**r, "job": dict(job) if job else None, "label_counts": counts, "teacher_by_round": rounds,
+    return {**r, "job": job, "label_counts": counts, "teacher_by_round": rounds,
             "models": S.models(conn, run_id)}
 
 

@@ -4,7 +4,7 @@ import { ApiError } from "./client";
 export type Strategy = "fast" | "balanced" | "deep";
 export type Involvement = "minimal" | "balanced" | "careful";
 export type ScopeKind = "library" | "sources" | "new" | "needs_review" | "domains" | "conflicts" | "ids";
-export interface Teacher { backend: string; model: string; available: boolean; note?: string; url?: string; local?: boolean }
+export interface Teacher { backend: string; model: string; available: boolean; note?: string; url?: string; local?: boolean; recommended?: boolean }
 export interface StrategyInfo { first_round: number; per_round: number; verify_pairs: number; algos: string[] }
 export interface RunSummaryRound {
   round: number; selected?: number; labelled?: number; accepted_new?: number; model_id?: number | null; algo?: string;

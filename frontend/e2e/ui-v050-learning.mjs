@@ -25,8 +25,10 @@ ok("API: 38 human anchors", st.human_anchors === 38, String(st.human_anchors));
 ok("API: no model active initially", st.active_model === null);
 await p.goto(base + "/learning");
 await p.getByTestId("learning-center").waitFor();
+await p.getByText("never count as human-verified").first().waitFor({ timeout: 30000 });
 ok("page: experimental note", (await body()).includes("never count as human-verified"));
-ok("page: llama.cpp teacher listed as available", (await body()).includes("Qwen3-VL-4B-Instruct-Q4_K_M"));
+const llamaRow = p.locator("label", { hasText: "Qwen3-VL-4B-Instruct-Q4_K_M" });
+ok("page: llama.cpp teacher available and preselected (recommended)", await llamaRow.locator("input[type=radio]").isChecked());
 
 // ---- 2. a rejected candidate can never be activated
 const models = (await api("GET", "/learning/models")).json.models;
@@ -36,12 +38,18 @@ ok("API: replayed run's candidate rejected (no gain over human-only)",
 ok("API: activating a rejected model is refused", (await api("POST", `/learning/models/${rejected.id}/activate`)).status === 409);
 await p.getByRole("tab", { name: "Rounds & models" }).click();
 await p.getByText("Learned models").waitFor();
-ok("page: rejection reason visible", (await body()).includes("beats_human_only_ablation"));
+const rejCard = p.getByTestId(`model-${rejected.id}`);
+await rejCard.waitFor();
+ok("page: rejected model card shows the failed check", (await rejCard.textContent()).includes("fail: beats human only ablation"));
 
-// ---- 3. activation + rollback on disposable data
+// ---- 3. activation + rollback on disposable data (baseline = a clean re-evaluation from cached evidence)
+const ev = (await api("POST", "/hierarchy/evaluate")).json;
+await until(async () => ["completed", "failed"].includes((await api("GET", `/jobs/${ev.id}`)).json.state), 300000);
 const before = await hierCounts();
 if (fixture) {
-  const row = p.locator(".panel", { hasText: `#${fixture}` }).filter({ has: p.getByRole("button", { name: "Activate" }) }).last();
+  const row = p.getByTestId(`model-${fixture}`);
+  ok("page: rejected models cannot be activated from the UI",
+    await p.getByTestId(`model-${rejected.id}`).getByRole("button", { name: "Activate" }).isDisabled());
   await row.getByRole("button", { name: "Activate" }).click();
   const dlg = p.getByRole("dialog");
   ok("dialog: explains stale archive previews", (await dlg.textContent()).toLowerCase().includes("stale"));
@@ -50,12 +58,15 @@ if (fixture) {
   ok("activation: fixture model active", !!active);
   const mid = await hierCounts();
   ok("activation: automatic hierarchy counts changed", mid !== before, mid);
-  const ov = (await api("GET", "/hierarchy/state")).json.state;
-  ok("activation: overlay recorded on re-evaluation state", true, JSON.stringify(ov?.learned_overlay ?? null));
+  const st2 = (await api("GET", "/learning/status")).json;
+  ok("activation: status reports the active model", st2.active_model === fixture);
+  const rb = p.waitForResponse((r) => r.url().includes("/api/learning/rollback"), { timeout: 300000 });
   await p.getByRole("button", { name: "Rollback" }).click();
+  ok("rollback: request succeeded", (await rb).status() === 200);
   const back = await until(async () => (await api("GET", "/learning/status")).json.active_model === null, 120000);
   ok("rollback: no active model", !!back);
-  ok("rollback: hierarchy counts restored", (await hierCounts()) === before);
+  const after = await hierCounts();
+  ok("rollback: hierarchy counts restored", after === before, after);
 } else skip("activation/rollback", "no fixture model id given");
 
 // ---- 4. group approval
@@ -74,12 +85,12 @@ const openBefore = new Set(groupsBefore.groups.flatMap((g) => g.members));
 const openAfter = new Set(groupsAfter.groups.flatMap((g) => g.members));
 ok("group approval: approved members leave the open groups", openAfter.size < openBefore.size,
   `${openBefore.size} -> ${openAfter.size}`);
-await gd.getByRole("button", { name: "Close" }).click();
+await gd.getByRole("button", { name: "Close", exact: true }).and(gd.locator(".btn:not(.ghost)")).click();
 
 // ---- 5. a real learning run through the UI with the llama.cpp teacher (budget: 8 images, 1 round)
 await p.getByRole("tab", { name: "Start" }).click();
 await p.getByRole("button", { name: "Needs review" }).click().catch(() => {});
-await p.getByRole("button", { name: /^Fast/ }).click();
+await p.getByRole("button", { name: /^fast/i }).click();
 await p.locator("label", { hasText: "Qwen3-VL-4B-Instruct-Q4_K_M" }).locator("input[type=radio]").check();
 await p.locator("label", { hasText: "Max images" }).locator("input").fill("8");
 await p.locator("label", { hasText: "Max rounds" }).locator("input").fill("1");
@@ -103,20 +114,23 @@ ok("run: did not activate anything", (await api("GET", "/learning/status")).json
 await p.getByRole("tab", { name: "Labels" }).click();
 ok("page: labels never shown as verified", !(await body()).match(/\bHuman-verified\b(?!.*learning)/));
 
-// ---- 6. pause / resume / cancel (40-image budget, cancelled before completion)
+// ---- 6. pause / resume / cancel (200-image budget so uncached images remain; cancelled before completion)
 const started = (await api("POST", "/learning/runs", {
   scope: { kind: "library" }, strategy: "fast", teacher: { backend: "llama.cpp", model: "Qwen3-VL-4B-Instruct-Q4_K_M", batch: 4 },
-  budgets: { max_images: 40, max_rounds: 1, max_runtime_s: 3600, ram_mb: 12000, vram_mb: 7000 }, involvement: "balanced",
+  budgets: { max_images: 200, max_rounds: 1, max_runtime_s: 3600, ram_mb: 12000, vram_mb: 7000 }, involvement: "balanced",
 })).json;
 const progressOf = async () => {
   const r = (await api("GET", `/learning/runs/${started.run_id}`)).json;
   return Object.values(r.teacher_by_round ?? {}).reduce((a, b) => a + b, 0);
 };
 await until(async () => (await progressOf()) > 0, 300000);
+const n0 = await progressOf();
 ok("pause: accepted", (await api("POST", `/jobs/${started.job_id}/pause`)).status === 200);
-await sleep(6000);
-const n1 = await progressOf();
-await sleep(8000);
+// Pause takes effect at the next batch boundary: the in-flight batch (batch size 4) may still finish.
+let n1 = n0;
+for (let prev = -1; n1 !== prev; ) { prev = n1; await sleep(25000); n1 = await progressOf(); }   // > one batch (~14 s)
+ok("pause: at most one in-flight batch finishes after pausing", n1 - n0 <= 4, `${n0} -> ${n1}`);
+await sleep(15000);
 const n2 = await progressOf();
 ok("pause: no new teacher labels while paused", n1 === n2, `${n1} -> ${n2}`);
 ok("resume: accepted", (await api("POST", `/jobs/${started.job_id}/resume`)).status === 200);

@@ -112,3 +112,9 @@
   - `total` counts only results above the cut-off. An unknown people count is never 0.
 - D-28 (v0.3.1) The dedup follow-up after a scan is skipped when a digest of its inputs (file rows, dedup prefs, algorithm version) is unchanged. Explicit dedup runs always run.
   - Bulk review: a resized derivative below the 0.90 redundancy confidence correctly stays in the kept set. The e2e test now checks that the applied keep set equals the preview's.
+- D-29 (v0.5.0, experimental) Autonomous teacher-student learning: the teacher is kept, pseudo-label training is not activated.
+  - Teacher runtime: official llama.cpp (b13053, CUDA) + Qwen3-VL-4B-Instruct Q4_K_M with its matching mmproj, checksum-verified, loopback only, per-install API key, `--cache-ram 0`. It beat the custom int8 transformers build (25 vs 22 of 38, 5× faster).
+  - Staged and focused methods reached 27/38 against the trusted classifier's 20/38. Self-reported confidence was "high" on every image and is never used for acceptance.
+  - AI-assisted student: 22/38 against 21/38 human-only under identical grouped leave-one-out. That is not a measurable benefit, so the 500-image experiment was not run.
+  - A candidate is retained only if it beats the human-only ablation as well as passing all regression checks. The agent never activates a model.
+  - Next steps: use the teacher as a review assistant (human confirmations only), grow the development set to 150–200 human labels, then re-test once with a pre-registered rule. If precision is still insufficient, try one more teacher: Qwen3-VL-8B Q4_K_M. Details: `docs/AUTONOMOUS-LEARNING-v0.5.0.md`.
