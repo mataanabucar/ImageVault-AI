@@ -512,7 +512,7 @@ class NamingOptions(BaseModel):
 
 class ExportRequest(BaseModel):
     dest_root: str
-    layout: Literal["category", "date", "person", "original", "custom", "organized"] = "date"   # organized: v0.4.0 primary category -> folder
+    layout: Literal["category", "date", "person", "original", "custom", "organized", "ai_organized"] = "date"   # organized: v0.4.0 primary category -> folder
     template: Optional[str] = None       # for 'custom', e.g. "{year}/{month:02}/{category}/{name}"
     filter: ImageQuery = ImageQuery()
     include_uncertain_duplicates: bool = True   # keep all members of non-confirmed groups

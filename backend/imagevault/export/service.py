@@ -99,6 +99,13 @@ def _plan_item(conn, req, export_id, root, row, occupied, *, omitted=False, chan
         from .. import organization
         info = organization.resolve(conn, [key], file_ids={key: row["id"]})[key]
         desired = root.joinpath(*info["rel_dir"].split("/"), organization.safe_component(_component(row["name"])))
+    elif req.layout == "ai_organized":   # v0.5.0 Phase 1: external AI folder proposal + descriptive name
+        from .. import organization
+        from ..ai import external
+        folder, stem = external.destination(conn, key, req.template or None)
+        name = _component(stem + Path(row["name"]).suffix.lower()) if stem else _component(row["name"])
+        desired = root.joinpath(*(organization.safe_component(_component(p)) for p in folder.split("/")),
+                                organization.safe_component(name))
     else:
         desired = root / relative_destination(req, row, primary, who)
     if not (omitted or changed):
@@ -113,6 +120,9 @@ def _plan_item(conn, req, export_id, root, row, occupied, *, omitted=False, chan
         VALUES(?,?,?,?,?,?,?,?,?,?,?,'original')
     """, (export_id, key, row["id"], row["path"], str(dest), row["blake3"], row["byte_size"],
           "omitted" if omitted else "planned", note, desired.name, desired.name))
+    if req.layout == "ai_organized" and desired.name != _component(row["name"]):
+        conn.execute("UPDATE export_items SET name_source='generated' WHERE export_id=? AND file_id=?",
+                     (export_id, row["id"]))
     if collision:
         conn.execute("UPDATE exports SET conflicts=conflicts+1 WHERE id=?", (export_id,))
     return dest

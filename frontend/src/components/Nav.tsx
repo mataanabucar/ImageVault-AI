@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { Activity, Archive, ChevronDown, ChevronRight, ClipboardCheck, Copy, Cpu, Crosshair, Database, FlaskConical, FolderKanban, GalleryVerticalEnd, HardDrive, LayoutDashboard, Library as LibIcon, PackageCheck, Search, Settings as Cog, ShieldCheck, ShieldOff, Tags, Users } from "lucide-react";
+import { Activity, Archive, ChevronDown, ChevronRight, ClipboardCheck, Copy, Cpu, Crosshair, Database, FlaskConical, FolderKanban, FolderTree, GalleryVerticalEnd, HardDrive, LayoutDashboard, Library as LibIcon, PackageCheck, Search, Settings as Cog, ShieldCheck, ShieldOff, Tags, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useReviewSummary, reviewTotal } from "./useReviewSummary";
 
@@ -11,6 +11,7 @@ export const NAV_GROUPS: Group[] = [
   { id: "workspace", label: "Workspace", items: [
     { to: "/overview", label: "Overview", icon: LayoutDashboard },
     { to: "/projects", label: "Organization projects", icon: FolderKanban },
+    { to: "/organize", label: "AI Organization", icon: FolderTree },
     { to: "/dashboard", label: "Processing activity", icon: Activity },
   ] },
   { id: "explore", label: "Explore", items: [

@@ -821,3 +821,40 @@ CREATE TABLE IF NOT EXISTS hybrid_proposals (
   PRIMARY KEY(run_id, content_id)
 );
 CREATE INDEX IF NOT EXISTS ix_hybrid_proposals ON hybrid_proposals(run_id, decision, review_state);
+
+-- v0.5.0 Phase 1: image intelligence produced by an external (hosted) vision agent that inspected a reduced,
+-- EXIF-stripped copy. Descriptive AI output only: never a human label, never training data, never a folder decision.
+CREATE TABLE IF NOT EXISTS external_analyses (
+  id              INTEGER PRIMARY KEY,
+  content_id      INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  content_hash    TEXT NOT NULL,
+  provider        TEXT NOT NULL,               -- e.g. 'anthropic'
+  model           TEXT NOT NULL,               -- e.g. 'claude-opus-5-5'
+  prompt_version  TEXT NOT NULL,
+  batch           INTEGER,
+  resolution      INTEGER NOT NULL,            -- longest side of the copy the agent saw
+  image_type      TEXT,
+  category        TEXT,                        -- the agent's suggested category (free-form, not the taxonomy)
+  subcategory     TEXT,
+  description     TEXT,
+  tags_json       TEXT NOT NULL DEFAULT '[]',
+  suggested_name  TEXT,
+  uncertainty     TEXT,                        -- 'low' | 'medium' | 'high'
+  record_json     TEXT NOT NULL,               -- the full validated record
+  imported_at     TEXT NOT NULL,
+  UNIQUE(content_hash, provider, model, prompt_version)
+);
+CREATE INDEX IF NOT EXISTS ix_external_analyses_content ON external_analyses(content_id);
+-- Proposed folder assignment derived from external intelligence + a consolidated hierarchy. A proposal only:
+-- human decisions (content_organization, confirmed labels) are never overwritten and nothing is copied from here
+-- without an explicitly approved export.
+CREATE TABLE IF NOT EXISTS external_assignments (
+  content_id      INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  taxonomy_version TEXT NOT NULL,
+  folder          TEXT,                        -- POSIX relative folder; NULL = unresolved
+  status          TEXT NOT NULL,               -- 'assigned' | 'unresolved' | 'not_analysed' | 'human' (a human decision exists)
+  reason          TEXT,
+  file_stem       TEXT,                        -- proposed descriptive filename stem (no extension)
+  updated_at      TEXT NOT NULL,
+  PRIMARY KEY(content_id, taxonomy_version)
+);

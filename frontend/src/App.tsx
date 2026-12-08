@@ -22,6 +22,7 @@ import StoragePage from "./pages/Storage";
 import LibrarySwitcher from "./components/LibrarySwitcher";
 import Nav from "./components/Nav";
 import Overview from "./pages/Overview";
+import Organize from "./pages/Organize";
 import Projects from "./pages/Projects";
 import ProjectWizard from "./pages/ProjectWizard";
 import { AiModelsPage, VerifyPage } from "./pages/Tools";
@@ -65,6 +66,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Navigate to="/overview" replace />} />
           <Route path="/overview" element={<Overview />} />
+          <Route path="/organize" element={<Organize />} />
           <Route path="/projects" element={<Projects />} />
           <Route path="/projects/:id" element={<ProjectWizard />} />
           <Route path="/review" element={<Suspense fallback={<div className="empty">Loading...</div>}><ReviewCenter /></Suspense>} />

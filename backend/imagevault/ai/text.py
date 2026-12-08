@@ -74,9 +74,14 @@ def refresh_index(conn, ids):
         paths = conn.execute(
             "SELECT path FROM files WHERE content_id=? AND status<>'missing' ORDER BY excluded,id LIMIT 32", (cid,)
         )
+        caption = cached_text(conn, cid, "caption", any_model=True)
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='external_analyses'").fetchone():
+            from .external import search_text      # v0.5.0 Phase 1: hosted-agent descriptions + tags
+            extra = search_text(conn, cid)
+            caption = " ".join(p for p in (caption, extra) if p) or None
         conn.execute(
             "INSERT INTO search_fts(rowid,ocr,caption,path,categories,people) VALUES (?,?,?,?,?,?)",
-            (cid, cached_text(conn, cid, "ocr", any_model=True), cached_text(conn, cid, "caption", any_model=True),
+            (cid, cached_text(conn, cid, "ocr", any_model=True), caption,
              "\n".join(row[0] for row in paths), " ".join(row[0] for row in categories),
              " ".join(person_names(conn, cid))),
         )

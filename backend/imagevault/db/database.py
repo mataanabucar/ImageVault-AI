@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-SCHEMA_VERSION = 13  # 13: v0.5.0 hybrid vision intelligence (visual_observations, hybrid_runs, hybrid_proposals); 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
+SCHEMA_VERSION = 14  # 14: v0.5.0 external vision intelligence (external_analyses, external_assignments); 13: v0.5.0 hybrid vision intelligence (visual_observations, hybrid_runs, hybrid_proposals); 2: intelligent file naming; 3: v0.3.0 (content_text, search_fts, saved searches,
                      #    archive verification, category negative prompts, face ignore/scale);
                      # 4: v0.3.1 (structured category rules, category_evidence, decision_plans); 5: v0.4.0 managed archives;
                      # 6: v0.4.0 organization model (primary category overrides, tags, destination mappings);
