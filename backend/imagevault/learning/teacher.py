@@ -442,18 +442,30 @@ class TransformersQwenBackend(TeacherBackend):
         self.torch.cuda.empty_cache()
 
 
+def _teacher_key() -> str | None:
+    """API key of the local teacher server: IMAGEVAULT_TEACHER_KEY_FILE, else the dev runtime default."""
+    import os
+    p = os.environ.get("IMAGEVAULT_TEACHER_KEY_FILE")
+    path = Path(p) if p else Path(__file__).resolve().parents[3] / "data-dev" / "runtime" / "teacher-api-key.txt"
+    try:
+        return path.read_text().strip() or None
+    except OSError:
+        return None
+
+
 class LlamaCppBackend(TeacherBackend):
     """A llama.cpp ``llama-server`` already listening on loopback (started by the user / launcher). Output is
     grammar-constrained to ``json_schema()``. The process is separate, so it cannot affect PyTorch."""
     name = "llama.cpp"
 
     def __init__(self, url: str = "http://127.0.0.1:8791", model_id: str = "Qwen3-VL-4B-Instruct-Q4_K_M",
-                 max_tokens: int = 700, timeout: float = 120.0):
+                 max_tokens: int = 700, timeout: float = 120.0, api_key: str | None = None):
         import httpx
         if not url.startswith(("http://127.0.0.1", "http://localhost")):
             raise ValueError("teacher server must be local (loopback)")
         self.url, self.model_id, self.max_tokens = url.rstrip("/"), model_id, max_tokens
-        self.client = httpx.Client(timeout=timeout)
+        key = api_key or _teacher_key()
+        self.client = httpx.Client(timeout=timeout, headers={"Authorization": f"Bearer {key}"} if key else None)
 
     def _chat(self, messages: list, *, schema: dict | None, max_tokens: int) -> str:
         body: dict = {"messages": messages, "temperature": 0, "max_tokens": max_tokens, "cache_prompt": True}

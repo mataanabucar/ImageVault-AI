@@ -131,7 +131,7 @@ function StartTab({ s, onStarted }: { s: NonNullable<ReturnType<typeof useQuery<
     <div className="col" style={{ gap: 10 }}>
       <div className="row" style={{ flexWrap: "wrap", gap: 14 }}>
         <span>Images: <b>{fmtNum(s.images)}</b></span>
-        <span title="Locked by human decisions or safety rules; the agent never relabels them">Protected: <b>{fmtNum(s.protected)}</b></span>
+        <span title="Held-out evaluation images, their duplicate-group members and near-duplicates. Never labelled, clustered, trained on or used for tuning.">Protected: <b>{fmtNum(s.protected)}</b></span>
         <span>Human anchors: <b>{fmtNum(s.human_anchors)}</b></span>
         <span>Needs a person: <b>{fmtNum(s.pending_review)}</b></span>
       </div>
@@ -157,7 +157,7 @@ function StartTab({ s, onStarted }: { s: NonNullable<ReturnType<typeof useQuery<
             return (
               <button key={k} className={`panel ${strategy === k ? "sel" : ""}`} style={{ textAlign: "left", cursor: "pointer", padding: 8, borderColor: strategy === k ? "var(--accent)" : undefined, background: strategy === k ? "var(--accent-bg)" : undefined }} onClick={() => setStrategy(k)} aria-pressed={strategy === k}>
                 <b style={{ textTransform: "capitalize" }}>{k}</b> <span className="muted">{STRAT_DESC[k]}</span>
-                {i && <div className="muted">First round {fmtNum(i.first_round)} images, then {fmtNum(i.per_round)} per round; {fmtNum(i.verify_pairs)} verification pairs; algorithms: {i.algos.join(", ")}</div>}
+                {i && <div className="muted">First round {fmtNum(i.first_round)} images, then {fmtNum(i.per_round)} per round; {i.verify_pairs ? "verifies disagreements in both option orders" : "no pairwise verification (disagreements are queued)"}; algorithms: {i.algos.join(", ")}</div>}
               </button>
             );
           })}

@@ -429,3 +429,50 @@ def test_activation_refuses_models_that_failed_person_safety(hlib):
     mid = _store_model(conn, status="rejected", person_safety=False)
     with pytest.raises(ValueError):
         ACT.activate(conn, mid)
+
+
+def test_failed_or_interrupted_runs_never_replace_the_trusted_classifier(slib, monkeypatch):
+    from imagevault.learning import activation as ACT
+    settings, conn, replay, _ = slib
+    before = conn.execute("SELECT content_id,root_key,sub_key,status,result_json FROM hierarchy_results "
+                          "ORDER BY 1").fetchall()
+    ctx = NullJobContext(settings.db_path, kind="autolearn")
+    cfg = {"teacher": {"backend": "replay", "path": str(replay), "model": "replay-test"},
+           "budgets": {"max_images": 40, "max_rounds": 2}, "min_new_accepted": 1}
+    agent = AG.Agent(conn, ctx, settings.data_dir, settings.data_dir, cfg)
+    real = agent.train_and_decide
+
+    def crash(rnd):
+        real(rnd)                       # a model is saved for the round ...
+        raise RuntimeError("GPU lost")  # ... and the job dies before the round completes
+    monkeypatch.setattr(agent, "train_and_decide", crash)
+    with pytest.raises(RuntimeError):
+        agent.run()
+    assert ACT.active_model_id(conn) is None
+    assert conn.execute("SELECT count(*) FROM learning_models WHERE status='active'").fetchone()[0] == 0
+    assert conn.execute("SELECT content_id,root_key,sub_key,status,result_json FROM hierarchy_results "
+                        "ORDER BY 1").fetchall() == before
+    rejected = S.save_model(conn, run_id=agent.run_id, rnd=9, target="broad", algo="prototype",
+                            embedding_model=MODEL, params={"spec": E.ModelSpec("prototype").__dict__},
+                            blob=C.dumps(C.Prototype(["a", "b"])), training={}, metrics={}, status="rejected",
+                            decision={"checks": {"person_safety": True}})
+    with pytest.raises(ValueError):
+        ACT.activate(conn, rejected)     # a rejected candidate can never be activated
+
+
+def test_runtime_budget_stops_the_job(slib):
+    settings, conn, replay, _ = slib
+    _, summary = _run(conn, settings, replay, budgets={"max_images": 50, "max_rounds": 3, "max_runtime_s": 0})
+    assert summary["stop_reason"] == "max_runtime"
+    assert conn.execute("SELECT count(*) FROM teacher_labels").fetchone()[0] == 0
+
+
+def test_llamacpp_backend_sends_api_key_and_refuses_non_loopback(tmp_path, monkeypatch):
+    from imagevault.learning import teacher as T
+    key = tmp_path / "k.txt"
+    key.write_text("abc123\n")
+    monkeypatch.setenv("IMAGEVAULT_TEACHER_KEY_FILE", str(key))
+    be = T.LlamaCppBackend("http://127.0.0.1:9")
+    assert be.client.headers["Authorization"] == "Bearer abc123"
+    with pytest.raises(ValueError):
+        T.LlamaCppBackend("http://192.168.1.5:8791")

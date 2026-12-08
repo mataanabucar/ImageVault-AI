@@ -73,7 +73,7 @@ def _teachers(settings) -> list[dict]:
     up = False
     try:
         import httpx
-        up = httpx.get(url + "/health", timeout=0.5).status_code == 200
+        up = httpx.get(url + "/health", timeout=0.5).status_code == 200      # /health needs no key
     except Exception:  # noqa: BLE001
         pass
     out.append({"backend": "llama.cpp", "model": "Qwen3-VL-4B-Instruct-Q4_K_M", "url": url, "available": up,

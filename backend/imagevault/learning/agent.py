@@ -526,6 +526,8 @@ class Agent:
             "person_safety": trans["person_to_no_person"] == 0,
             "bounded_churn": trans["churn"] <= float(self.cfg["max_churn"]),
             "improves_on_retained": res.correct > prev_correct,
+            # pseudo-label training is only kept when the provisional labels themselves add measurable benefit
+            "beats_human_only_ablation": res.correct > abl.correct,
         }
         retained = all(checks.values())
         attributable = res.correct > abl.correct
