@@ -15,7 +15,7 @@ import json
 
 from . import teacher as T
 
-METHODS_VERSION = "methods-v1"
+METHODS_VERSION = "methods-v2"   # v2: bounded evidence strings (stage-1 repetition), fallback
 
 IMAGE_KINDS = {
     "camera_photo": "a camera photograph of a real scene, person or object",
@@ -73,7 +73,7 @@ def _stage2(be, image: bytes, broad: str, extra: str = "") -> dict | None:
 def staged(be, image: bytes, **_) -> tuple[dict | None, dict]:
     s = {"type": "string"}
     schema = {"type": "object", "properties": {
-        "evidence": {"type": "array", "items": s, "maxItems": 4},
+        "evidence": {"type": "array", "items": {"type": "string", "maxLength": 140}, "maxItems": 4},
         "image_kind": {"type": "string", "enum": list(IMAGE_KINDS)},
         "broad_domain": {"type": "string", "enum": list(T.DOMAINS)},
         "alternative": {"type": "string", "enum": list(T.DOMAINS)}},
@@ -84,8 +84,9 @@ def staged(be, image: bytes, **_) -> tuple[dict | None, dict]:
                            f"this is:\n{kinds}\nThen choose the broad_domain:\n{doms}\nand the most plausible "
                            f"alternative domain. Return JSON.", schema, 300)
     obj, _ = T.parse_json(raw)
-    if not obj or obj.get("broad_domain") not in T.DOMAINS:
-        return None, {"stage1": raw[:400]}
+    if not obj or obj.get("broad_domain") not in T.DOMAINS:          # degenerate stage 1: one structured pass
+        r = be.classify(image)
+        return r.label, {"stage1": raw[:400], "fallback": "single", "error": r.error}
     lab = _stage2(be, image, obj["broad_domain"])
     if lab:
         lab["evidence"] = [str(e)[:200] for e in obj.get("evidence", [])][:4] or lab["evidence"]

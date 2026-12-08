@@ -10,9 +10,11 @@ import {
 } from "../api/learning";
 import { Badge, Bar, Dialog, PageHead, Q, errMsg, fmtDur, fmtNum, useToast } from "../components/common";
 import { JobControls } from "../components/jobs";
+import { hybridApi } from "../api/hybrid";
+import HybridTab from "./HybridTab";
 
 type Kind = "ok" | "warn" | "err" | "info" | "accent";
-const TABS = ["Start", "Live run", "Rounds & models", "Labels", "Needs a person", "Group calibration", "History"] as const;
+const TABS = ["Analyze & Improve", "Start", "Live run", "Rounds & models", "Labels", "Needs a person", "Group calibration", "History"] as const;
 type Tab = (typeof TABS)[number];
 const METRICS_NOTE = "Development validation on human-verified learning labels; not a population accuracy estimate.";
 const ACTIVE = ["running", "queued", "paused", "cancelling"];
@@ -51,7 +53,9 @@ const Counts = ({ m }: { m?: Record<string, number> | null }) => (
 );
 
 export default function LearningCenter() {
-  const [tab, setTab] = useState<Tab>("Start");
+  const [tab, setTab] = useState<Tab>("Analyze & Improve");
+  const hybrid = useQuery({ queryKey: ["hybrid", "status"], queryFn: hybridApi.status, refetchInterval: 5000, retry: false });
+  const hybridActive = hybrid.data?.active_run ?? null;
   const [runId, setRunId] = useState<number | null>(null);
   const status = useQuery({ queryKey: ["learning", "status"], queryFn: learningApi.status, refetchInterval: 5000, retry: false });
   const runs = status.data?.runs ?? [];
@@ -68,12 +72,14 @@ export default function LearningCenter() {
       <PageHead title="Autonomous Learning Center">
         <Badge kind="warn" title="Experimental feature">Experimental</Badge>
         {active != null ? <Badge kind="ok">Active model #{active}</Badge> : <Badge>No learned model active</Badge>}
+        {hybridActive != null && <Badge kind="ok">Active hybrid run #{hybridActive}</Badge>}
       </PageHead>
       <div className="notice warn">Experimental. A local AI teacher proposes labels; only labels backed by independent evidence become provisional training data. Nothing here moves, renames or deletes files, and human-confirmed labels always keep precedence.</div>
       <div className="tabs" role="tablist">
         {TABS.map((t) => <button key={t} role="tab" aria-selected={tab === t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>{t}{t === "Needs a person" && status.data?.pending_review ? ` (${fmtNum(status.data.pending_review)})` : ""}</button>)}
       </div>
-      <Q q={status}>{(s) => (
+      {tab === "Analyze & Improve" && <HybridTab />}
+      {tab !== "Analyze & Improve" && <Q q={status}>{(s) => (
         <>
           {tab === "Start" && <StartTab s={s} onStarted={(id) => { setRunId(id); setTab("Live run"); }} />}
           {tab === "Live run" && <LiveTab run={run} />}
@@ -83,7 +89,7 @@ export default function LearningCenter() {
           {tab === "Group calibration" && <GroupsTab />}
           {tab === "History" && <HistoryTab runs={runs} active={active} runId={runId} onPick={(id) => { setRunId(id); setTab("Live run"); }} />}
         </>
-      )}</Q>
+      )}</Q>}
     </div>
   );
 }

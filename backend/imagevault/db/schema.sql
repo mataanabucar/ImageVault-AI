@@ -758,3 +758,66 @@ CREATE TABLE IF NOT EXISTS learning_models (
   deactivated_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_learning_models ON learning_models(target, status);
+
+-- ============================================================================ v13: hybrid vision intelligence
+-- Visual observations from the local vision model, kept apart from manual labels and from experimental training
+-- labels. Keyed by content hash + model + runtime + method version + resolution: observations stay valid when
+-- rules, taxonomy or preferences change and are recomputed only when one of these inputs changes.
+CREATE TABLE IF NOT EXISTS visual_observations (
+  id              INTEGER PRIMARY KEY,
+  content_id      INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  content_hash    TEXT NOT NULL,
+  model           TEXT NOT NULL,
+  runtime         TEXT NOT NULL,               -- e.g. 'llama.cpp b13053'
+  method          TEXT NOT NULL,               -- 'staged' | 'focused' | 'verify_pair' | 'verify_person' ...
+  method_version  TEXT NOT NULL,
+  resolution      INTEGER NOT NULL,            -- longest side of the image the model saw
+  image_source    TEXT NOT NULL,               -- 'thumbnail' | 'original'
+  ok              INTEGER NOT NULL,
+  observation_json TEXT NOT NULL,              -- kind, visible content, broad, specific, attributes, alternatives,
+                                               -- evidence or verification outcome; never a human label
+  broad           TEXT,
+  node            TEXT,
+  seconds         REAL,
+  created_at      TEXT NOT NULL,
+  UNIQUE(content_hash, model, method, method_version, resolution)
+);
+CREATE INDEX IF NOT EXISTS ix_visual_obs_content ON visual_observations(content_id, method);
+-- A hybrid analysis run (job kind 'hybrid'). status: 'running' | 'completed' | 'failed' | 'cancelled' |
+-- 'stopped' (budget) | 'active' | 'rolled_back'. Only an explicit person action makes a completed run active.
+CREATE TABLE IF NOT EXISTS hybrid_runs (
+  id            INTEGER PRIMARY KEY,
+  job_id        INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+  mode          TEXT NOT NULL,                 -- 'fast' | 'balanced' | 'deep'
+  status        TEXT NOT NULL,
+  phase         TEXT,
+  config_json   TEXT NOT NULL,
+  progress_json TEXT,
+  summary_json  TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  activated_at  TEXT,
+  deactivated_at TEXT
+);
+-- Versioned hybrid classification proposals, separate from the trusted classifier until explicitly activated.
+-- decision: 'keep' (no teacher evidence / not escalated) | 'confirm' | 'refine' | 'fill' | 'correct' |
+--           'unresolved' | 'human' (a human decision exists and wins) | 'blocked' (strict exclusion)
+-- review_state: 'auto' | 'approved' | 'rejected' | 'corrected' | 'excluded' (group review; never 'verified')
+CREATE TABLE IF NOT EXISTS hybrid_proposals (
+  run_id         INTEGER NOT NULL REFERENCES hybrid_runs(id) ON DELETE CASCADE,
+  content_id     INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  trusted_node   TEXT,
+  trusted_status TEXT,
+  teacher_node   TEXT,
+  proposed_node  TEXT,
+  decision       TEXT NOT NULL,
+  reason         TEXT,
+  evidence_json  TEXT NOT NULL,                -- observations used, contradictions, alternatives, verification
+  passes         INTEGER NOT NULL DEFAULT 0,
+  review_state   TEXT NOT NULL DEFAULT 'auto',
+  review_node    TEXT,                         -- destination chosen in group review (corrected)
+  review_json    TEXT,                         -- group id, attribute corrections, reviewed_at
+  updated_at     TEXT NOT NULL,
+  PRIMARY KEY(run_id, content_id)
+);
+CREATE INDEX IF NOT EXISTS ix_hybrid_proposals ON hybrid_proposals(run_id, decision, review_state);

@@ -82,6 +82,12 @@ def activate(conn, model_id: int) -> dict:
     previous = active_model_id(conn)
     if previous and previous != model_id:
         rollback(conn)
+    from . import hybrid as HY
+    if HY.active_run_id(conn):                    # one experimental overlay at a time
+        with transaction(conn):
+            conn.execute("DELETE FROM settings WHERE key=?", (HY.ACTIVE_KEY,))
+            conn.execute("UPDATE hybrid_runs SET status='rolled_back', deactivated_at=? WHERE status='active'",
+                         (utcnow(),))
     from ..ai import hierarchy as H
     H.evaluate(conn, need_model=False)            # clean trusted rows first (cached evidence only)
     now = utcnow()

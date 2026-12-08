@@ -975,6 +975,10 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
     overlay = reapply_if_active(conn, content_ids)
     if overlay is not None:
         state["learned_overlay"] = overlay
+    from ..learning.hybrid import reapply_if_active as reapply_hybrid   # v0.5.0: an activated hybrid run
+    hybrid = reapply_hybrid(conn, content_ids)
+    if hybrid is not None:
+        state["hybrid_overlay"] = hybrid
     _cache_put(conn, "hierarchy_state", state)
     if content_ids is None:
         _append_history(conn, state)

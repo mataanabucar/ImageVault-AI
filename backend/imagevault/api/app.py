@@ -17,7 +17,7 @@ from ..safety import SafetyError, hold_app_instance
 from .deps import origin_allowed
 from .routes import (
     ai, archive, archives, backups, categories, duplicates, exclusions, exports, images, jobs, libraries,
-    hierarchy, learning, naming, native, organization, people, projects, review, saved_searches, sources, storage, system, workflow,
+    hierarchy, hybrid, learning, naming, native, organization, people, projects, review, saved_searches, sources, storage, system, workflow,
 )
 
 
@@ -129,7 +129,7 @@ def create_app() -> FastAPI:
 
     for mod in (system, sources, jobs, images, exclusions, duplicates, exports, naming, categories, ai, people,
                 native, libraries, backups, workflow, archive, archives, storage, saved_searches, organization,
-                projects, review, hierarchy, learning):
+                projects, review, hierarchy, learning, hybrid):
         app.include_router(mod.router, prefix="/api")
 
     dist = (PROJECT_ROOT / "frontend" / "dist").resolve()

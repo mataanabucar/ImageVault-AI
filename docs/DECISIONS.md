@@ -118,3 +118,10 @@
   - AI-assisted student: 22/38 against 21/38 human-only under identical grouped leave-one-out. That is not a measurable benefit, so the 500-image experiment was not run.
   - A candidate is retained only if it beats the human-only ablation as well as passing all regression checks. The agent never activates a model.
   - Next steps: use the teacher as a review assistant (human confirmations only), grow the development set to 150–200 human labels, then re-test once with a pre-registered rule. If precision is still insufficient, try one more teacher: Qwen3-VL-8B Q4_K_M. Details: `docs/AUTONOMOUS-LEARNING-v0.5.0.md`.
+- D-30 (v0.5.0, experimental) Hybrid vision intelligence replaces pseudo-label training as the v0.5.0 direction. The local vision model (same llama.cpp + Qwen3-VL-4B Q4_K_M runtime, `--cache-ram 0`) is an extra evidence provider next to the trusted classifier, never a replacement.
+  - Modes: Fast / Balanced / Deep. Bounded passes: staged → focused (on contradiction) → pairwise and person verification → 1024 px re-analysis → resolve or abstain.
+  - Acceptance: changes need agreement between independent methods plus pairwise verification, with no conflict against human references or person rules. Self-reported confidence is never used. Human decisions always win.
+  - Observations are cached by content hash + model + method version, separately from labels. Proposals are versioned per run. Activation is explicit, only for completed runs; rollback is exact.
+  - On General (38 development examples, not independent): deep hybrid 25/31 answered (81%), against 20/29 existing, with 0 regressions. Staged beat focused (29 vs 27), so staged stays primary.
+  - On a fresh iPhone library (485 images, no new labels): Needs Review fell from 64 to 24, 131 proposed changes, 117 queued unresolved. Independent accuracy is pending labels for the frozen 40-image holdout.
+  - Runtime: memory growth is resolved (≤ 6 MB/min at 1–4 slots); 4 slots give 28.7 images/min. Nothing activated. Details: `docs/HYBRID-VISION-v0.5.0.md`.
