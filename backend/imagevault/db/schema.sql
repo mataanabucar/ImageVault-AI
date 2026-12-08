@@ -682,3 +682,79 @@ CREATE TABLE IF NOT EXISTS layout_evidence (
   thumb_path  TEXT,
   updated_at  TEXT NOT NULL
 );
+
+-- v12 (v0.5.0 experimental): autonomous calibration. Human labels stay in calibration_items and are never
+-- copied here as human-verified. Every row records model, prompt version, evidence and learning round.
+CREATE TABLE IF NOT EXISTS learning_runs (
+  id          INTEGER PRIMARY KEY,
+  job_id      INTEGER,
+  status      TEXT NOT NULL,                   -- 'running'|'paused'|'completed'|'stopped'|'failed'|'cancelled'
+  state       TEXT NOT NULL,                   -- state-machine state (learning/agent.py STATES)
+  round       INTEGER NOT NULL DEFAULT 0,
+  config_json TEXT NOT NULL,                   -- scope, strategy, budgets, teacher, involvement
+  progress_json TEXT,                          -- counters for the Learning Center
+  summary_json  TEXT,                          -- per-round evaluation, stop reason
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+-- Raw, validated teacher output (first, independent pass) per image and run.
+CREATE TABLE IF NOT EXISTS teacher_labels (
+  id             INTEGER PRIMARY KEY,
+  run_id         INTEGER REFERENCES learning_runs(id) ON DELETE CASCADE,
+  content_id     INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  content_hash   TEXT,                         -- content identity at labelling time
+  round          INTEGER NOT NULL,
+  backend        TEXT NOT NULL,
+  model          TEXT NOT NULL,
+  prompt_version TEXT NOT NULL,
+  ok             INTEGER NOT NULL,
+  label_json     TEXT,                         -- validated, closed-vocabulary label (teacher.validate)
+  raw_text       TEXT,
+  error          TEXT,
+  seconds        REAL,
+  verification_json TEXT,                      -- focused verification passes (pairwise / person)
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_teacher_content ON teacher_labels(content_id, model, prompt_version);
+-- Provisional / derived labels with provenance. provenance: 'ai_teacher' | 'multi_model' | 'teacher_verified'
+-- | 'human_group' (a person approved a group suggestion) | 'unresolved'. status: 'accepted' | 'rejected' |
+-- 'pending' (queued for a person) | 'superseded'.
+CREATE TABLE IF NOT EXISTS learning_labels (
+  id             INTEGER PRIMARY KEY,
+  run_id         INTEGER REFERENCES learning_runs(id) ON DELETE CASCADE,
+  content_id     INTEGER NOT NULL REFERENCES contents(id) ON DELETE CASCADE,
+  round          INTEGER NOT NULL,
+  provenance     TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  root           TEXT,                         -- broad domain (hierarchy root key)
+  node           TEXT,                         -- destination node key
+  attributes_json TEXT,                        -- attribute values usable for attribute classifiers
+  excluded_fields_json TEXT,                   -- unknown / not-applicable fields (never trained)
+  weight         REAL NOT NULL DEFAULT 0,
+  agreement_json TEXT,                         -- teacher vs trusted classifier vs detectors vs OCR
+  reason         TEXT,
+  teacher_label_id INTEGER REFERENCES teacher_labels(id) ON DELETE SET NULL,
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_learning_labels ON learning_labels(content_id, status);
+CREATE INDEX IF NOT EXISTS ix_learning_labels_run ON learning_labels(run_id, round, provenance);
+-- Versioned experimental classifiers over frozen embeddings. status: 'candidate' | 'retained' | 'rejected' |
+-- 'active' | 'retired'. Only an explicit person action makes a model 'active'.
+CREATE TABLE IF NOT EXISTS learning_models (
+  id             INTEGER PRIMARY KEY,
+  run_id         INTEGER REFERENCES learning_runs(id) ON DELETE SET NULL,
+  round          INTEGER NOT NULL,
+  target         TEXT NOT NULL,                -- 'broad' | 'person_presence' | ...
+  algo           TEXT NOT NULL,
+  embedding_model TEXT NOT NULL,
+  params_json    TEXT NOT NULL,
+  blob           BLOB NOT NULL,
+  training_json  TEXT NOT NULL,                -- counts by provenance / class, training digest
+  metrics_json   TEXT NOT NULL,                -- grouped development validation vs human labels
+  status         TEXT NOT NULL,
+  decision_json  TEXT,                         -- why retained / rejected (regression checks)
+  created_at     TEXT NOT NULL,
+  activated_at   TEXT,
+  deactivated_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_learning_models ON learning_models(target, status);

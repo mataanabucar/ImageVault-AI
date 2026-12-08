@@ -15,7 +15,8 @@ def load_all():
         except ImportError as exc:
             if exc.name != module:
                 logger.warning("Could not load %s: %s", module, exc)
-    for module in ("imagevault.archive.sync", "imagevault.archive.planner", "imagevault.archive.adopt"):   # v0.4.0 managed archives
+    for module in ("imagevault.archive.sync", "imagevault.archive.planner", "imagevault.archive.adopt",
+                   "imagevault.learning.agent"):   # v0.5.0 experimental autonomous learning   # v0.4.0 managed archives
         try:
             import_module(module)
         except ImportError as exc:

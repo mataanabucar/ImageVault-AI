@@ -971,6 +971,10 @@ def evaluate(conn, ctx=None, *, need_model: bool = True, content_ids=None) -> di
     if content_ids is None:
         state["learning_set"] = learning_agreement(conn)
     from .service import _cache_put
+    from ..learning.activation import reapply_if_active      # v0.5.0: an explicitly activated learned overlay
+    overlay = reapply_if_active(conn, content_ids)
+    if overlay is not None:
+        state["learned_overlay"] = overlay
     _cache_put(conn, "hierarchy_state", state)
     if content_ids is None:
         _append_history(conn, state)

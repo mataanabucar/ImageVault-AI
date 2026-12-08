@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
-import { Activity, Archive, ChevronDown, ChevronRight, ClipboardCheck, Copy, Cpu, Crosshair, Database, FolderKanban, GalleryVerticalEnd, HardDrive, LayoutDashboard, Library as LibIcon, PackageCheck, Search, Settings as Cog, ShieldCheck, ShieldOff, Tags, Users } from "lucide-react";
+import { Activity, Archive, ChevronDown, ChevronRight, ClipboardCheck, Copy, Cpu, Crosshair, Database, FlaskConical, FolderKanban, GalleryVerticalEnd, HardDrive, LayoutDashboard, Library as LibIcon, PackageCheck, Search, Settings as Cog, ShieldCheck, ShieldOff, Tags, Users } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { useReviewSummary, reviewTotal } from "./useReviewSummary";
 
-interface Item { to: string; label: string; icon: LucideIcon; badge?: boolean; end?: boolean }
+interface Item { experimental?: boolean; to: string; label: string; icon: LucideIcon; badge?: boolean; end?: boolean }
 interface Group { id: string; label: string; items: Item[] }
 
 export const NAV_GROUPS: Group[] = [
@@ -22,6 +22,7 @@ export const NAV_GROUPS: Group[] = [
   { id: "review", label: "Review", items: [
     { to: "/review", label: "Review center", icon: ClipboardCheck, badge: true },
     { to: "/calibration", label: "Classification calibration", icon: Crosshair },
+    { to: "/learning", label: "Learning Center", icon: FlaskConical, experimental: true },
     { to: "/duplicates", label: "Duplicates", icon: Copy },
     { to: "/exclusions", label: "Exclusions", icon: ShieldOff },
   ] },
@@ -69,6 +70,7 @@ export default function Nav() {
                 {g.items.map((n) => (
                   <NavLink key={n.to} to={n.to} end={n.end} className={({ isActive }) => (isActive ? "active" : "")}>
                     <n.icon size={15} /><span className="nav-label">{n.label}</span>
+                    {n.experimental && <span className="badge warn" style={{ marginLeft: "auto" }}>Experimental</span>}
                     {n.badge && total > 0 && <span className="nav-badge" title="Items waiting for your review" aria-label={`${total} items to review`}>{total > 999 ? "999+" : total}</span>}
                   </NavLink>
                 ))}

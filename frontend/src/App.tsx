@@ -28,6 +28,7 @@ import { AiModelsPage, VerifyPage } from "./pages/Tools";
 
 const ReviewCenter = lazy(() => import("./pages/ReviewCenter"));
 const Calibration = lazy(() => import("./pages/Calibration"));
+const LearningCenter = lazy(() => import("./pages/LearningCenter"));
 
 function TopJob() {
   const jobs = useJobs();
@@ -68,6 +69,7 @@ export default function App() {
           <Route path="/projects/:id" element={<ProjectWizard />} />
           <Route path="/review" element={<Suspense fallback={<div className="empty">Loading...</div>}><ReviewCenter /></Suspense>} />
           <Route path="/calibration" element={<Suspense fallback={<div className="empty">Loading...</div>}><Calibration /></Suspense>} />
+          <Route path="/learning" element={<Suspense fallback={<div className="empty">Loading...</div>}><LearningCenter /></Suspense>} />
           <Route path="/verify" element={<VerifyPage />} />
           <Route path="/models" element={<AiModelsPage />} />
           <Route path="/dashboard" element={<Dashboard />} />
